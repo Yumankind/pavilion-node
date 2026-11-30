@@ -64,6 +64,9 @@ pavilion-node join XXXX-XXXX     # the code from Machines › Add a machine; typ
 pavilion-node service status     # does it start by itself, and is it running? (install | uninstall)
 pavilion-node run                # stay connected and take jobs, in this terminal (one run per computer)
 pavilion-node status             # which pavilion, which machine, the guard and the ceiling
+pavilion-node top                # what this computer does, live: VMs, work, guard, CPU, memory, drives, Gate
+pavilion-node monitor            # macOS: the same in a window and the menu bar (Pavilion Monitor)
+pavilion-node status --json      # the same as JSON; --follow prints one line every 2 s
 pavilion-node inventory          # what this machine reports
 pavilion-node exposure           # can a sandbox reach this machine's services?
 pavilion-node storage /Volumes/VMs/pavilion   # keep VM data on an external APFS drive (macOS)
@@ -71,6 +74,10 @@ pavilion-node pause              # take no pavilion work at all (and stop runnin
 pavilion-node resume             # …you say so, here; nothing the pavilion sends can undo a pause
 pavilion-node version
 ```
+
+**Watching it work (optional).** For a computer with a person at it. `top` and the Pavilion Monitor window only read:
+they open no port, show no keys or job output, and can't start or stop anything (`pause` does that). Most machines run
+unwatched and never need either. More in [docs/DESIGN.md](docs/DESIGN.md#watching-it-work-top-and-pavilion-monitor).
 
 **Load the firewall rule once per machine.** The node runs no jobs until a sandbox can reach nothing on this computer
 (`pavilion-node exposure` checks, over IPv4 and IPv6); the installer prints the command. **Without a ceiling file the

@@ -13,6 +13,8 @@ pub mod adapters;
 pub mod catalog;
 pub mod provenance;
 pub mod resident;
+pub mod warm;
+pub mod warmvm;
 pub mod schema;
 pub mod store;
 pub mod vm;
@@ -32,6 +34,7 @@ use vm::Kind;
 #[cfg(test)]
 pub const TASKS: &[&str] = &["image.generate", "image.edit", "video.generate", "video.from_image", "music.generate", "audio.generate", "speech", "speech.clone", "speech.transcribe", "upscale"];
 const POLL: Duration = Duration::from_secs(3);
+const POLL_WARM: Duration = Duration::from_secs(1);
 const MAX_OUTPUTS: usize = 16;
 const MAX_OUTPUT_BYTES: u64 = 50 * 1024 * 1024;
 /// How long a job waits for memory to free up before it fails.
@@ -65,7 +68,8 @@ pub(crate) fn level_now() -> (Level, String) {
     if shared > own { (shared, "the guard's last reading".into()) } else { (own, why) }
 }
 /// Stops the running media job's processes (the node is stopping).
-pub fn kill_running() { kill_group_hard(PGID.load(Ordering::Relaxed)); resident::kill_now(); }
+/// (Warm re-encoding VMs go with every pavilion VM in the sweep that follows; their folders go here.)
+pub fn kill_running() { kill_group_hard(PGID.load(Ordering::Relaxed)); resident::kill_now(); warm::kill_now(); warmvm::clear_leftovers(); }
 
 /// Whether what the inventory says about media changed since the last call (availability, verification, the loaded
 /// model): the link sends the inventory again when it did.
@@ -427,19 +431,27 @@ async fn run_job(gate: &Arc<Gate>, job: &Value, ctl: &Arc<Ctl>, dir: &Path) -> R
         boot_disk_ok(boot_free_mb()).map_err(Stop::Requeue)?;
         // One generation at a time: a server kept for another model gives its memory back first.
         if resident::current().await.is_some() && resident::current().await != adapter.resident() { resident::evict().await; }
+        // Voice models kept loaded for a conversation stay for each other; any other model unloads them first.
+        if adapter.warm().is_none() { warm::evict_all().await; warmvm::evict_all("another model is about to run").await; }
         evict_resident().await;
+        // A voice model already loaded holds its memory: counting it as used and asking for as much again would wait
+        // for room it doesn't need.
+        let held = match adapter.warm() { Some(k) => warm::has(k).await, None => false };
         let since = Instant::now();
-        loop {
+        while !held {
             match memory().map(|(a, t, s, p)| headroom_ok(a, t, s, p, e.m.memory_gb)) {
                 None | Some(Ok(())) => break,
                 Some(Err(why)) if since.elapsed() > MEMORY_WAIT => return Err(Stop::Requeue(why)),
-                Some(Err(_)) => { ctl.stage("waiting for memory"); tokio::time::sleep(Duration::from_secs(5)).await; if ctl.stopped() { return Err(Stop::from(ctl)); } }
+                Some(Err(why)) => { ctl.stage("waiting for memory"); crate::monitor::waiting("media", id, &format!("{task} · {model}"), &why); tokio::time::sleep(Duration::from_secs(5)).await; if ctl.stopped() { return Err(Stop::from(ctl)); } }
             }
         }
+        if since.elapsed() > Duration::from_secs(1) { crate::monitor::begin("media", id, &format!("{task} · {model}")); }
     }
 
-    // Inputs: fetched into this job's folder, re-encoded in a VM; only the re-encoded files go further.
+    // Inputs: fetched into this job's folder, re-encoded in a VM; only the re-encoded files go further. A Talk-mode
+    // recording uses the VM kept for its person's conversation (warmvm.rs); everything else a throwaway one.
     let refs = inputs["references"].as_array().cloned().unwrap_or_default();
+    let talk = warmvm::Key::of_job(&gate.pav, job);
     let mut ready_refs = vec![];
     if !refs.is_empty() {
         ctl.stage("re-encoding inputs");
@@ -452,7 +464,10 @@ async fn run_job(gate: &Arc<Gate>, job: &Value, ctl: &Arc<Ctl>, dir: &Path) -> R
             let ctype = gate.fetch(id, asset, &raw.join(i.to_string()), vm::MAX_INPUT_BYTES).await.map_err(Stop::Failed)?;
             let want = role_kind(role).ok_or_else(|| Stop::Failed(format!("unknown role {role}")))?;
             if Kind::of_media_type(&ctype) != Some(want) { return Err(Stop::Failed(format!("the {role} reference must be {}; {asset} is {ctype}", match want { Kind::Image => "an image", Kind::Audio => "audio", Kind::Video => "a video" }))); }
-            let (path, seconds) = vm::reencode(id, &raw, &clean_dir, i, want, role == "mask").await.map_err(Stop::Failed)?;
+            let (path, seconds) = match &talk {
+                Some(k) if want == Kind::Audio && role == "source_audio" => warmvm::reencode(k, id, &raw, &clean_dir, i, ctl).await?,
+                _ => vm::reencode(id, &raw, &clean_dir, i, want, role == "mask").await.map_err(Stop::Failed)?,
+            };
             ready_refs.push(Input { role: role.into(), path, seconds, transcript: r["transcript"].as_str().map(|t| t.chars().take(4000).collect()) });
         }
         let _ = std::fs::remove_dir_all(&raw); // the raw files are never read on the host
@@ -514,6 +529,7 @@ async fn handle(gate: Arc<Gate>, job: Value) {
     if !(id.starts_with("mj_") && id.len() <= 27 && id[3..].chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())) { eprintln!("media: a job with a bad id; ignored"); return; }
     eprintln!("media: {id} · {} · {}", job["task"].as_str().unwrap_or(""), job["model"].as_str().unwrap_or(""));
     let _busy = BusyGuard::take();
+    crate::monitor::begin("media", &id, &format!("{} · {}", job["task"].as_str().unwrap_or(""), job["model"].as_str().unwrap_or("")));
     let dir = job_dir(&id);
     let _ = std::fs::remove_dir_all(&dir);
     if let Err(e) = std::fs::create_dir_all(&dir) { let _ = gate.post(&format!("/jobs/{id}/done"), &json!({ "ok": false, "error": format!("making the job folder: {e}") })).await; return; }
@@ -525,6 +541,8 @@ async fn handle(gate: Arc<Gate>, job: Value) {
     let started = Instant::now();
     let r = run_job(&gate, &job, &ctl, &dir).await;
     rep.abort();
+    // A stopped Talk-mode job takes its conversation's re-encoding VM with it (the next turn starts one again).
+    if ctl.stopped() { if let Some(k) = warmvm::Key::of_job(&gate.pav, &job) { warmvm::evict(&k, "its job was stopped").await; } }
     let peak = ctl.peak_mib.load(Ordering::Relaxed);
     let body = match &r {
         Ok((result, assets)) => {
@@ -539,6 +557,8 @@ async fn handle(gate: Arc<Gate>, job: Value) {
         Err(Stop::Failed(e)) => { eprintln!("media: {id} failed: {e}"); json!({ "ok": false, "error": clean(e) }) }
         Err(Stop::Requeue(why)) => { eprintln!("media: {id} given back to the queue: {why}"); json!({ "requeue": true, "why": clean(why) }) }
     };
+    let (state, note) = match &r { Ok(_) => ("done", String::new()), Err(Stop::Canceled) => ("stopped", String::new()), Err(Stop::Failed(e)) => ("failed", clean(e)), Err(Stop::Requeue(why)) => ("requeued", clean(why)) };
+    crate::monitor::end("media", &id, state, &note);
     if let Err(e) = gate.post(&format!("/jobs/{id}/done"), &body).await { eprintln!("media: reporting {id}: {e}"); }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -547,12 +567,22 @@ async fn handle(gate: Arc<Gate>, job: Value) {
 pub async fn run_loop() {
     // Job folders left by a node that stopped mid-job.
     let _ = std::fs::remove_dir_all(crate::platform::media_dir().join("jobs"));
+    warmvm::clear_leftovers();
     let mut quiet_until = Instant::now();
     let mut refused: Option<String> = None; // why the ceiling refuses media jobs, said once each time it changes
     loop {
-        tokio::time::sleep(POLL).await;
+        // While a voice model is loaded (a conversation in Talk mode), work is asked for every second: a turn's next job
+        // starts sooner.
+        tokio::time::sleep(if warm::any().await { POLL_WARM } else { POLL }).await;
         resident::reap_idle(catalog::ram_gb()).await;
-        if level_now().0 >= Level::Red || Instant::now() < quiet_until { continue; }
+        warm::reap_idle().await;
+        warmvm::reap_idle().await;
+        let red = level_now().0 >= Level::Red;
+        // Memory short: voice models and re-encoding VMs kept for a conversation give theirs back (the next turn starts
+        // them again).
+        if red && warm::any().await { warm::evict_all().await; }
+        if red && warmvm::any().await { warmvm::evict_all("the guard is red").await; }
+        if red || Instant::now() < quiet_until { continue; }
         // The local ceiling's `jobs:` section (ceiling.rs): no asking for media work while it refuses media jobs.
         let why = crate::ceiling::load_jobs().and_then(|j| j.allows_kind("media")).err();
         if why != refused { if let Some(w) = &why { eprintln!("media: not asking for work: {w}"); } else { eprintln!("media: the ceiling allows media jobs again"); } refused = why; }
@@ -645,6 +675,7 @@ pub async fn verify(id: &str) -> anyhow::Result<()> {
     let r = run_plan(a, &p, e.hub.as_deref(), Duration::from_secs(a.timeout_s(&p, e.m.timeout_s).min(1200)), &ctl).await;
     let secs = t0.elapsed().as_secs_f64();
     if a.resident().is_some() { resident::evict().await; }
+    warm::evict_all().await;
     let result = match r { Ok(r) => r, Err(Stop::Canceled) => anyhow::bail!("stopped"), Err(Stop::Failed(e)) | Err(Stop::Requeue(e)) => anyhow::bail!("{id} didn't work here: {e}") };
     let files = adapters::files(&p.out);
     if files.is_empty() { anyhow::bail!("{id} made nothing"); }

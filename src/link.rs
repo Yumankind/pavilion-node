@@ -48,6 +48,8 @@ pub async fn run_forever() -> Result<()> {
     let swept = sandbox::sweep().await;
     if !swept.is_empty() { eprintln!("stopped {} sandbox(es) left over from an earlier run: {}", swept.len(), swept.join(", ")); }
     // Stopping the node (Ctrl-C, or a service stop) removes its sandboxes, warm ones included.
+    // What this computer does, for the monitor on this computer (monitor.rs): an owner-only file, no port.
+    crate::monitor::spawn_writer();
     tokio::spawn(async {
         #[cfg(unix)]
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal handler");
@@ -56,6 +58,7 @@ pub async fn run_forever() -> Result<()> {
         #[cfg(windows)]
         crate::platform::windows::wait_for_stop().await;
         crate::media::kill_running();
+        crate::monitor::clear();
         let n = sandbox::sweep().await.len();
         eprintln!("stopping: removed {n} sandbox(es)");
         std::process::exit(0);
@@ -75,8 +78,8 @@ pub async fn run_forever() -> Result<()> {
     let mut backoff = 1u64;
     loop {
         match session(running.clone()).await {
-            Ok(()) => backoff = 1,
-            Err(e) => eprintln!("link: {e}"),
+            Ok(()) => { backoff = 1; crate::monitor::link_down("the Gate closed the link"); }
+            Err(e) => { eprintln!("link: {e}"); crate::monitor::link_down(&e.to_string()); }
         }
         // A model call's frames go on the socket that is gone: stop them (the Gate has failed them already).
         crate::relay::cancel_all("machine_offline", "the machine's link dropped");
@@ -101,14 +104,17 @@ async fn session(running: Arc<Mutex<HashMap<String, Running>>>) -> Result<()> {
     let (ws, _) = tokio_tungstenite::connect_async(req).await.map_err(|e| anyhow!("connecting: {e}"))?;
     let (mut tx, mut rx) = ws.split();
     eprintln!("connected to {} as {} ({})", st.pavilion, st.name, st.machine);
+    crate::monitor::link_up();
     crate::roles::nudge(); // renew host roles at once after a reconnect
 
     tx.send(Message::text(json!({ "t": "hello", "lastSeq": st.last_seq }).to_string())).await?;
     let send_inventory = |x: &Exposure| { let x = exposure_json(x); async move { let mut inv = crate::inventory::collect().await; inv["sandbox_exposure"] = x; json!({ "t": "inventory", "inventory": inv }).to_string() } };
     // Report what this machine is first, then check what its sandboxes can reach. No jobs until that check is clean.
     tx.send(Message::text(send_inventory(&Exposure::default()).await)).await?;
-    let mut exposure = check_exposure().await;
-    tx.send(Message::text(send_inventory(&exposure).await)).await?;
+    // The probe runs a container (~10 s): in its own task, so the Gate's messages (a stream opened now) are read meanwhile.
+    // Until it answers, `exposure` is unchecked, so jobs are refused as before.
+    let mut exposure = Exposure::default();
+    let mut probing: Option<tokio::task::JoinHandle<Exposure>> = Some(tokio::spawn(check_exposure()));
     let mut recheck = tokio::time::interval(Duration::from_secs(60));
     // Media models change when one is verified, added or its drive comes and goes, and with the loaded model: checked
     // every 15 s, sent only when something changed.
@@ -130,16 +136,28 @@ async fn session(running: Arc<Mutex<HashMap<String, Running>>>) -> Result<()> {
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     let mut watch = guard::Watch::default();
     let mut last_level = Level::Green;
+    // The software list (software.rs, docs/MACHINES.md §4b): on connect, whenever a package database changes (checked
+    // every 15 minutes), and at least daily. Devices on the network (lan.rs): only when switched on here, every 15 minutes.
+    let mut soft = tokio::time::interval(Duration::from_secs(900));
+    let (mut soft_fp, mut soft_at): (String, Option<std::time::Instant>) = (String::new(), None);
     let mut st = st;
+    // A probe of what a sandbox can reach (on connect, then again when ports change) runs in its own task, so this loop
+    // keeps reading the Gate (found 30 Nov: a stream opened right after connecting waited ~12 s for it).
 
     loop {
         tokio::select! {
+            done = async { probing.as_mut().expect("checked by the guard").await }, if probing.is_some() => {
+                probing = None;
+                if let Ok(e) = done { exposure = e; tx.send(Message::text(send_inventory(&exposure).await)).await?; }
+            }
             m = rx.next() => {
                 let Some(m) = m else { return Ok(()) };
                 let m = m?;
                 let Message::Text(t) = m else { if let Message::Close(_) = m { return Ok(()) } continue };
                 let Ok(v) = serde_json::from_str::<Value>(&t) else { continue };
-                if crate::devices::incoming(&v) {
+                if crate::sims::incoming(&v, || crate::sims::ctx_from_state(&out_tx)) {
+                    // a simulator or emulator action (sims.rs, MACHINES.md §4d): checked, then done one at a time
+                } else if crate::devices::incoming(&v) {
                     // a device action: checked, asked and done in devices/ (one at a time)
                 } else if v["t"] == "event" && v["event"]["t"] == "job" {
                     handle_job(&mut st, &v["event"], &running, &out_tx, last_level, &exposure).await;
@@ -163,10 +181,23 @@ async fn session(running: Arc<Mutex<HashMap<String, Running>>>) -> Result<()> {
                         level: last_level, out: out_tx.clone(), bases: crate::relay::Bases::from_config(&cfg), settings: crate::relay::settings_from(&cfg), timing: Default::default() };
                     tokio::spawn(async move { crate::relay::handle(&v, cx).await });
                 } else if v["t"] == "still.lease" {
-                    // A glimpse asks for low-rate stills of an agent's screen (CONSOLE-REDESIGN §8 step 13). No sandbox here
-                    // has a display yet (MACHINES §8 phase 2), so this node says so at once rather than staying silent.
+                    // A glimpse asks for low-rate stills of an agent's screen (CONSOLE-REDESIGN §8 step 13): the display of
+                    // the sandbox that runs the lease's turn, when it has one (screen.rs), else `still.none` with why.
                     // It never answers with the host's own screen (that is devices/, owner-only, with its preview).
-                    if let Some(a) = still_answer(&v) { let _ = out_tx.send(a); }
+                    let out = out_tx.clone();
+                    tokio::spawn(async move { if let Some(a) = crate::screen::answer(&v).await { let _ = out.send(a); } });
+                } else if v["t"] == "stream.open" {
+                    // A member opened a live stream of an agent's screen (docs/STREAMS.md): sent on its own socket to its relay.
+                    tokio::spawn(async move { crate::monitor::stream_opened(); crate::stream::open(v).await; crate::monitor::stream_closed(); });
+                } else if v["t"] == "screen.sources" {
+                    // An owner picks what of this computer's own screen to watch (docs/STREAMS.md §2b): its displays and
+                    // windows, names and sizes only, and only while the ceiling says `screen: watch: on` (stream.rs).
+                    let out = out_tx.clone();
+                    tokio::spawn(async move { if let Some(a) = crate::stream::sources(&v).await { let _ = out.send(a); } });
+                } else if v["t"] == "turn.stop" {
+                    // An operator stopped an agent's turn (docs/STREAMS.md §4c). Only a turn this node runs now, by its
+                    // id: anything else is refused here (roles.rs `stop_turn`). Its result then goes back as usual.
+                    tokio::spawn(crate::roles::stop_turn(v));
                 } else if v["t"] == "model.cancel" {
                     crate::relay::cancel(v["id"].as_str().unwrap_or_default(), v["reason"].as_str().map(|r| match r { "client-gone" => "the caller went away", "deadline" => "the call ran past its deadline", "stopped" => "the owner stopped it", _ => "cancelled" }).unwrap_or("cancelled"));
                 }
@@ -174,6 +205,16 @@ async fn session(running: Arc<Mutex<HashMap<String, Running>>>) -> Result<()> {
             Some(v) = out_rx.recv() => { tx.send(Message::text(v.to_string())).await?; }
             _ = ping.tick() => { tx.send(Message::text(r#"{"t":"ping"}"#)).await?; }
             _ = full.tick() => { tx.send(Message::text(send_inventory(&exposure).await)).await?; }
+            _ = soft.tick() => {
+                let fp = tokio::task::spawn_blocking(crate::software::fingerprint).await.unwrap_or_default();
+                if fp != soft_fp || soft_at.map_or(true, |t| t.elapsed() > Duration::from_secs(86_400)) {
+                    (soft_fp, soft_at) = (fp, Some(std::time::Instant::now()));
+                    let out = out_tx.clone();
+                    tokio::spawn(async move { if let Ok(sw) = tokio::task::spawn_blocking(crate::software::collect).await { let _ = out.send(json!({ "t": "software", "software": sw })); } });
+                }
+                let out = out_tx.clone();
+                tokio::spawn(async move { if let Some(lan) = crate::lan::collect().await { let _ = out.send(json!({ "t": "lan", "lan": lan })); } });
+            }
             _ = reap.tick() => { let n = sandbox::reap_warm(false).await; if n > 0 { eprintln!("removed {n} warm sandbox(es) idle past their time"); } }
             _ = media_check.tick() => {
                 if crate::media::inventory_changed() { tx.send(Message::text(send_inventory(&exposure).await)).await?; }
@@ -182,9 +223,8 @@ async fn session(running: Arc<Mutex<HashMap<String, Running>>>) -> Result<()> {
                 // Probe again when the set of listening ports changes (a new dev server, Screen Sharing turned on…), and
                 // while the last probe couldn't run at all (Apple container not up yet after a restart): jobs stay
                 // refused until one succeeds, so without this a slow start would keep the machine idle until the next run.
-                if (sandbox::exposed_ports() != exposure.ports || !exposure.checked) && running.lock().await.is_empty() {
-                    exposure = check_exposure().await;
-                    tx.send(Message::text(send_inventory(&exposure).await)).await?;
+                if probing.is_none() && (sandbox::exposed_ports() != exposure.ports || !exposure.checked) && running.lock().await.is_empty() {
+                    probing = Some(tokio::spawn(check_exposure()));
                 }
             }
             _ = tick.tick() => {
@@ -196,6 +236,7 @@ async fn session(running: Arc<Mutex<HashMap<String, Running>>>) -> Result<()> {
                     tx.send(Message::text(json!({ "t": "pressure", "level": lvl, "why": why, "sample": s }).to_string())).await?;
                     last_level = lvl;
                 }
+                crate::monitor::guard_level(lvl, &why, growth);
                 crate::media::set_level(lvl);
                 crate::relay::on_level(lvl);
                 shed(lvl, &why, &running).await;
@@ -206,30 +247,6 @@ async fn session(running: Arc<Mutex<HashMap<String, Running>>>) -> Result<()> {
                 if let Some(m) = crate::live::tick(line) { tx.send(Message::text(m.to_string())).await?; }
             }
         }
-    }
-}
-
-/// The answer to a keyframe lease (`still.lease`, gate/src/stills.ts): `still.none`, with why, for the lease and agent it
-/// names. A sandbox display and its capture are MACHINES §8 phase 2; until then there is never a picture to send.
-fn still_answer(v: &Value) -> Option<Value> {
-    let lease = v["lease"].as_str().filter(|s| s.len() <= 40)?;
-    let agent = v["agent"].as_str().filter(|s| s.len() <= 80)?;
-    Some(json!({ "t": "still.none", "lease": lease, "agent": agent,
-        "why": "this machine's sandboxes have no display yet (MACHINES §8 phase 2): only the agent's terminal text exists" }))
-}
-
-#[cfg(test)]
-mod still_tests {
-    use super::*;
-    #[test]
-    fn a_lease_is_answered_with_none_for_its_lease_and_agent() {
-        let a = still_answer(&json!({ "t": "still.lease", "lease": "lse_0123456789abcdef", "agent": "shop", "ttl_ms": 6000 })).unwrap();
-        assert_eq!(a["t"], "still.none");
-        assert_eq!(a["lease"], "lse_0123456789abcdef");
-        assert_eq!(a["agent"], "shop");
-        assert!(a["why"].as_str().unwrap().contains("phase 2"));
-        assert!(still_answer(&json!({ "t": "still.lease", "agent": "shop" })).is_none());
-        assert!(still_answer(&json!({ "t": "still.lease", "lease": "x".repeat(41), "agent": "shop" })).is_none());
     }
 }
 
@@ -249,9 +266,19 @@ async fn shed(lvl: Level, why: &str, running: &Arc<Mutex<HashMap<String, Running
     for job in victims { eprintln!("guard: stopping {job} ({why})"); sandbox::stop(&job).await; }
 }
 
+/// The kind of a job (`agent`, `command`, `cli`), for the monitor, from its payload; `job` when it can't be read.
+fn ev_kind(payload: &str) -> String {
+    unb64(payload).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|e| e["kind"].as_str().filter(|k| k.len() <= 12).map(String::from)).unwrap_or_else(|| "job".into())
+}
+
 async fn handle_job(st: &mut State, ev: &Value, running: &Arc<Mutex<HashMap<String, Running>>>, out: &mpsc::UnboundedSender<Value>, level: Level, exposure: &Exposure) {
     let (payload, sig) = (ev["payload"].as_str().unwrap_or_default(), ev["sig"].as_str().unwrap_or_default());
-    let report = |job: &str, status: &str, extra: Value| { let mut m = json!({ "t": "job", "job": job, "status": status }); if let (Some(o), Some(e)) = (m.as_object_mut(), extra.as_object()) { o.extend(e.clone()); } let _ = out.send(m); };
+    let kind = ev_kind(payload);
+    let report = |job: &str, status: &str, extra: Value| {
+        // The monitor on this computer (monitor.rs) sees the same as the pavilion: running, and how each one ended.
+        if status == "running" { crate::monitor::begin(&kind, job, ""); } else { crate::monitor::end(&kind, job, status, extra["note"].as_str().unwrap_or("")); }
+        let mut m = json!({ "t": "job", "job": job, "status": status }); if let (Some(o), Some(e)) = (m.as_object_mut(), extra.as_object()) { o.extend(e.clone()); } let _ = out.send(m);
+    };
     // Signed by the pavilion's key pinned when joining; for this machine; newer than anything seen; not expired.
     if !verify_pavilion(&st.pavilion_key, payload, sig) { eprintln!("refused a job with a bad signature"); return; }
     let Ok(env) = unb64(payload).map_err(|e| e.to_string()).and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|e| e.to_string())) else { return };
@@ -321,6 +348,8 @@ async fn handle_job(st: &mut State, ev: &Value, running: &Arc<Mutex<HashMap<Stri
     if let (Some(s), Some(a)) = (&slot, &agent) { if let Err(why) = crate::accounts::take(s, &job, a.harness) { report(&job, "refused", json!({ "note": why })); return; } }
     running.lock().await.insert(job.clone(), Running { started_ms: now, memory_mib });
     report(&job, "running", json!({}));
+    let what = match (&agent, &cli_job) { (Some(a), _) => a.harness.to_string(), (_, Some(c)) => c.image.clone(), _ => spec.image.clone() };
+    crate::monitor::begin(&kind, &job, &what);
     let (gate, pavilion, out, running) = (st.gate.clone(), st.pavilion.clone(), out.clone(), running.clone());
     let key = match state::key() { Ok(k) => k, Err(e) => { report(&job, "failed", json!({ "note": e.to_string() })); return; } };
     if let Some(c) = cli_job {
@@ -328,6 +357,7 @@ async fn handle_job(st: &mut State, ev: &Value, running: &Arc<Mutex<HashMap<Stri
         tokio::spawn(async move {
             let msg = crate::cli::run(c, &gate, &pavilion, key).await;
             running.lock().await.remove(&job);
+            crate::monitor::end("cli", &job, msg["status"].as_str().unwrap_or("done"), msg["note"].as_str().unwrap_or(""));
             let _ = out.send(msg);
         });
         return;
@@ -348,6 +378,7 @@ async fn handle_job(st: &mut State, ev: &Value, running: &Arc<Mutex<HashMap<Stri
             }
             Err(e) => json!({ "t": "job", "job": job, "status": "failed", "note": e.to_string() }),
         };
+        crate::monitor::end(&kind, &job, msg["status"].as_str().unwrap_or("done"), msg["note"].as_str().unwrap_or(""));
         let _ = out.send(msg);
     });
 }

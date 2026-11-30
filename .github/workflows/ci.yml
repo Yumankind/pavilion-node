@@ -10,6 +10,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked
+      - run: cd screen-core && cargo test
+      - run: cd screen-guest && cargo build --locked
       - run: cargo build --release --locked
   secrets:
     runs-on: ubuntu-latest

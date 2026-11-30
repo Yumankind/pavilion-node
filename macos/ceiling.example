@@ -28,3 +28,10 @@ devices:
 #  # (container image inspect shows it): a tag like :1 can later be pointed at a different image.
 #  images:
 #    - pavilion-dev:1
+
+# This Mac's own screen (docs/STREAMS.md step 4). Off unless listed here. watch: the pavilion's owners may watch it live
+# from the console; macOS shows its recording sign and Pavilion Node a "being watched" item in the menu bar, whose Stop
+# ends it at once. control: they may also drive it with the mouse and keys (needs Accessibility for Pavilion Node).
+#screen:
+#  watch: on
+#  control: off

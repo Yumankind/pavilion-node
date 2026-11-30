@@ -1,0 +1,687 @@
+//! Actions on this machine's iOS simulators and Android emulators (docs/MACHINES.md §4d): start, stop, a screenshot,
+//! open a link, install an app build from the pavilion, launch an app installed that way.
+//!
+//! Each one is a typed message the pavilion signs with its key (pinned when this machine joined), on the node socket:
+//!   Gate → node  {t: "sim.action", payload, sig}   payload = base64url of
+//!                {v: 1, pavilion, machine, id: "sac_…", action, device: "sim_…" | "avd_…", args, by, issuedAt, expiresAt}
+//!                signed over `pavilion-sim-action-v1\n<payload>` (its own prefix: a job's signature never passes here)
+//!   node → Gate  {t: "sim.result", id, status: running | done | failed | refused, note?, app?, asset?, running?}
+//!   A screenshot goes up as `PUT /p/:pav/node/sims/:id/shot` (PNG), and an app build comes down from
+//!   `GET /p/:pav/node/sims/:id/build`, both signed with this machine's key and taken by the Gate only for that action.
+//!
+//! The node checks everything before it runs anything: the signature, this machine, not expired, never seen before
+//! (remembered on disk), a known action with exactly its arguments, and this machine's own ceiling in config.json
+//! (`"simulators": "off"` switches them all off; `"simulator_actions": [...]` lists the ones it takes: by default start,
+//! stop, screenshot and open a link; install and launch run an app on this Mac as its user, so the owner adds them here). Each action maps to
+//! one fixed argument list (`xcrun simctl …`, `emulator -avd …`, `adb -s emulator-NNNN …`), never a shell on this
+//! machine. The pavilion names a device by the inventory's hashed id; its UDID or AVD name never leaves this machine,
+//! and is scrubbed from any error sent back. An app build is an untrusted file: size and hash as the signed message
+//! says, its archive read here first (no links, no `..`, no absolute paths, one `.app`, bounded sizes) before anything
+//! unpacks it, and it is unpacked in the node's own folder, never at a path from the message. One action at a time;
+//! every one is written to `sims/history.jsonl`.
+use crate::signing::{sha256, signed_headers, unb64};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio::io::AsyncReadExt;
+
+pub const ACTIONS: [&str; 6] = ["boot", "shutdown", "screenshot", "open_url", "install", "launch"];
+/// What a machine takes when config.json doesn't list `simulator_actions`: never install or launch (MACHINES.md §4d).
+pub const DEFAULT_ACTIONS: [&str; 4] = ["boot", "shutdown", "screenshot", "open_url"];
+/// The pavilion's own file limit: an app build is never bigger.
+pub const MAX_BUILD: u64 = 50 << 20;
+const MAX_SHOT: usize = 15 << 20;
+/// What an app build may unpack to, and how many files.
+const MAX_UNPACKED: u64 = 1 << 30;
+const MAX_ENTRIES: usize = 20_000;
+/// A message lives at most this long (the Gate gives 2 minutes; a little room for clocks).
+const MAX_LIFE_MS: u64 = 16 * 60_000;
+
+/* ================================================================ the machine's own ceiling (config.json) */
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ceiling { pub on: bool, pub actions: Vec<String>, pub problem: Option<String> }
+/// `"simulators": "on"` (the default) or `"off"`; `"simulator_actions"` lists which of the six it takes. Without that
+/// list, DEFAULT_ACTIONS: an app installed or launched runs on this Mac as its user (an iOS simulator is no sandbox;
+/// an emulator's app reaches this Mac's 127.0.0.1 as 10.0.2.2), so the owner turns those on here. Anything else: off, with why.
+pub fn ceiling(cfg: &Value) -> Ceiling {
+    let all = || DEFAULT_ACTIONS.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let off = |why: &str| Ceiling { on: false, actions: vec![], problem: Some(why.to_string()) };
+    match &cfg["simulators"] {
+        Value::Null => {}
+        Value::String(s) if s == "on" => {}
+        Value::String(s) if s == "off" => return Ceiling { on: false, actions: vec![], problem: None },
+        _ => return off("config.json: simulators is \"on\" or \"off\"; anything else switches them off"),
+    }
+    match &cfg["simulator_actions"] {
+        Value::Null => Ceiling { on: true, actions: all(), problem: None },
+        Value::Array(a) => {
+            let mut v = vec![];
+            for x in a {
+                match x.as_str().filter(|s| ACTIONS.contains(s)) { Some(s) => { if !v.iter().any(|y| y == s) { v.push(s.to_string()); } } None => return off(&format!("config.json: simulator_actions lists only {}", ACTIONS.join(", "))) }
+            }
+            Ceiling { on: !v.is_empty(), actions: v, problem: None }
+        }
+        _ => off("config.json: simulator_actions is a list"),
+    }
+}
+/// What the inventory says, so the Gate doesn't ask for what this machine refuses. `v` is this protocol's version.
+pub fn report(cfg: &Value) -> Value { let c = ceiling(cfg); json!({ "v": 1, "on": c.on, "actions": c.actions }) }
+
+/* ================================================================ the message: checked before anything runs */
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Platform { Ios, Android }
+#[derive(Debug, Clone, PartialEq)]
+pub enum Op { Boot, Shutdown, Screenshot, OpenUrl(String), Install { asset: String, size: u64, sha256: String, launch: bool }, Launch(String) }
+#[derive(Debug, Clone, PartialEq)]
+pub struct Act { pub id: String, pub action: String, pub device: String, pub platform: Platform, pub op: Op, pub by: String, pub expires_ms: u64 }
+
+pub fn verify_sig(pavilion_key_b64: &str, payload_b64: &str, sig_b64: &str) -> bool {
+    use ed25519_dalek::{Verifier, VerifyingKey};
+    let (Ok(pk), Ok(sig)) = (unb64(pavilion_key_b64), unb64(sig_b64)) else { return false };
+    let (Ok(pk), Ok(sig)) = (<[u8; 32]>::try_from(pk.as_slice()), ed25519_dalek::Signature::from_slice(&sig)) else { return false };
+    let msg = format!("pavilion-sim-action-v1\n{payload_b64}");
+    VerifyingKey::from_bytes(&pk).map(|k| k.verify(msg.as_bytes(), &sig).is_ok()).unwrap_or(false)
+}
+
+pub fn id_ok(s: &str) -> bool { s.len() == 24 && s.starts_with("sac_") && s[4..].bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) }
+fn device_ok(s: &str) -> Option<Platform> {
+    let p = if s.starts_with("sim_") { Platform::Ios } else if s.starts_with("avd_") { Platform::Android } else { return None };
+    (s.len() == 16 && s[4..].bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))).then_some(p)
+}
+/// An https link with no login in it, in characters that need no quoting anywhere (it is quoted for the emulator's
+/// shell anyway, and a `'` is never one of them).
+pub fn url_ok(u: &str) -> bool {
+    let Some(rest) = u.strip_prefix("https://") else { return false };
+    let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..host_end];
+    u.len() <= 2048 && !authority.is_empty() && !authority.contains('@') && authority.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b))
+        && u.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&()*+,;=%".contains(&b))
+}
+/// A bundle id (com.example.App) or a package name (com.example.app).
+pub fn app_ok(a: &str, p: &Platform) -> bool {
+    let parts: Vec<&str> = a.split('.').collect();
+    a.len() <= 155 && parts.len() >= 2 && parts.iter().all(|x| !x.is_empty() && match p {
+        Platform::Ios => x.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+        Platform::Android => x.as_bytes()[0].is_ascii_alphabetic() && x.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+    })
+}
+fn asset_ok(a: &str) -> bool { a.len() == 28 && a.starts_with("ast_") && a[4..].bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) }
+
+/// The message's content, checked: for this pavilion and machine, alive, an action this ceiling allows, exactly its arguments.
+pub fn check(env: &Value, pavilion: &str, machine: &str, now_ms: u64, c: &Ceiling) -> Result<Act, String> {
+    if env["v"] != 1 { return Err("an unknown version of a simulator action".into()); }
+    let id = env["id"].as_str().filter(|s| id_ok(s)).ok_or("the action has no valid id")?.to_string();
+    if env["pavilion"] != pavilion || env["machine"] != machine { return Err("meant for another machine".into()); }
+    let exp = env["expiresAt"].as_u64().unwrap_or(0);
+    if now_ms > exp { return Err("it expired before it arrived".into()); }
+    if exp > now_ms + MAX_LIFE_MS { return Err("it claims to live longer than any action may".into()); }
+    let action = env["action"].as_str().filter(|a| ACTIONS.contains(a)).ok_or("an action this node doesn't know")?;
+    if !c.on { return Err(c.problem.clone().unwrap_or_else(|| "simulator actions are switched off on this machine (config.json)".into())); }
+    if !c.actions.iter().any(|a| a == action) { return Err(format!("{action} is switched off on this machine (config.json simulator_actions)")); }
+    let device = env["device"].as_str().unwrap_or_default().to_string();
+    let platform = device_ok(&device).ok_or("the device is a sim_… or avd_… id")?;
+    let args = env["args"].as_object().cloned().unwrap_or_default();
+    let keys = |allowed: &[&str]| -> Result<(), String> { match args.keys().find(|k| !allowed.contains(&k.as_str())) { Some(k) => Err(format!("{action} takes no {}", k.chars().take(30).collect::<String>())), None => Ok(()) } };
+    let s = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    let op = match action {
+        "boot" => { keys(&[])?; Op::Boot }
+        "shutdown" => { keys(&[])?; Op::Shutdown }
+        "screenshot" => { keys(&[])?; Op::Screenshot }
+        "open_url" => { keys(&["url"])?; let u = s("url"); if !url_ok(&u) { return Err("url is an https link, without a login or quotes in it".into()); } Op::OpenUrl(u) }
+        "install" => {
+            keys(&["asset", "size", "sha256", "launch"])?;
+            let (asset, sha) = (s("asset"), s("sha256"));
+            let size = args.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+            if !asset_ok(&asset) { return Err("asset is an ast_… id".into()); }
+            if size == 0 || size > MAX_BUILD { return Err("an app build is 1 byte to 50 MB".into()); }
+            if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) { return Err("sha256 is the build's hash".into()); }
+            let launch = match args.get("launch") { None => true, Some(Value::Bool(b)) => *b, _ => return Err("launch is true or false".into()) };
+            // Launching after an install is a launch: only when this machine takes launches too.
+            let launch = launch && c.actions.iter().any(|a| a == "launch");
+            Op::Install { asset, size, sha256: sha, launch }
+        }
+        "launch" => { keys(&["app"])?; let a = s("app"); if !app_ok(&a, &platform) { return Err("app is a bundle id or package name, like com.example.app".into()); } Op::Launch(a) }
+        _ => unreachable!(),
+    };
+    Ok(Act { id, action: action.to_string(), device, platform, op, by: env["by"].as_str().unwrap_or("").chars().take(80).collect(), expires_ms: exp })
+}
+
+/* ================================================================ which device, and the fixed argument lists */
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Target { Ios { udid: String }, Android { avd: String, serial: Option<String> } }
+pub fn udid_ok(u: &str) -> bool { u.len() == 36 && u.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') }
+pub fn avd_ok(a: &str) -> bool { !a.is_empty() && a.len() <= 100 && !a.starts_with(['-', '.']) && a.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) }
+
+/// The simulator the id names, from `xcrun simctl list devices -j`.
+pub fn find_sim(list: &Value, id: &str) -> Option<String> {
+    list["devices"].as_object()?.values().flat_map(|l| l.as_array().cloned().unwrap_or_default())
+        .filter_map(|d| d["udid"].as_str().map(String::from)).find(|u| udid_ok(u) && crate::hardware::sim_id(u) == id)
+}
+
+/// One program and its arguments. Never a shell here; the emulator's own shell gets only checked, quoted values.
+pub fn argv(op: &Op, t: &Target, tools: &Tools, file: Option<&Path>) -> Result<Vec<String>, String> {
+    let p = |x: &Path| x.to_string_lossy().to_string();
+    let file = || file.ok_or_else(|| "no file for this action".to_string());
+    let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+    Ok(match t {
+        Target::Ios { udid } => {
+            if !udid_ok(udid) { return Err("not a simulator".into()); }
+            let x = tools.xcrun.clone().ok_or("Xcode's command-line tools aren't here")?;
+            let mut a = vec![p(&x), "simctl".into()];
+            match op {
+                Op::Boot => a.extend(v(&["boot", udid])),
+                Op::Shutdown => a.extend(v(&["shutdown", udid])),
+                Op::Screenshot => a.extend(v(&["io", udid, "screenshot", "--type=png", &p(file()?)])),
+                Op::OpenUrl(u) => a.extend(v(&["openurl", udid, u])),
+                Op::Install { .. } => a.extend(v(&["install", udid, &p(file()?)])),
+                Op::Launch(app) => a.extend(v(&["launch", udid, app])),
+            }
+            a
+        }
+        Target::Android { avd, serial } => {
+            if !avd_ok(avd) { return Err("not an emulator".into()); }
+            if let Op::Boot = op {
+                let e = tools.emulator.clone().ok_or("the Android emulator isn't here (Android SDK › emulator)")?;
+                return Ok(vec![p(&e), "-avd".into(), avd.clone()]);
+            }
+            let s = serial.clone().filter(|s| crate::hardware::emulator_serial_ok(s)).ok_or("the emulator isn't running: start it first")?;
+            let mut a = vec![p(tools.adb.as_ref().ok_or("adb isn't here (Android SDK › platform-tools)")?), "-s".into(), s];
+            match op {
+                Op::Boot => unreachable!(),
+                Op::Shutdown => a.extend(v(&["emu", "kill"])),
+                Op::Screenshot => a.extend(v(&["exec-out", "screencap", "-p"])),
+                // adb joins these into one command for the emulator's shell: the link is single-quoted, and url_ok never lets a quote in.
+                Op::OpenUrl(u) => { if !url_ok(u) { return Err("not a link".into()); } a.extend(v(&["shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", &format!("'{u}'")])) }
+                Op::Install { .. } => a.extend(v(&["install", "-r", &p(file()?)])),
+                Op::Launch(app) => { if !app_ok(app, &Platform::Android) { return Err("not a package name".into()); } a.extend(v(&["shell", "monkey", "-p", app, "-c", "android.intent.category.LAUNCHER", "1"])) }
+            }
+            a
+        }
+    })
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Tools { pub xcrun: Option<PathBuf>, pub adb: Option<PathBuf>, pub emulator: Option<PathBuf> }
+fn tools() -> Tools {
+    let sdk = crate::software::android_sdk_root();
+    Tools {
+        xcrun: Some(PathBuf::from("/usr/bin/xcrun")).filter(|p| cfg!(target_os = "macos") && p.is_file()),
+        adb: crate::hardware::adb(),
+        emulator: sdk.map(|r| r.join("emulator/emulator")).filter(|p| p.is_file()),
+    }
+}
+
+/* ================================================================ an app build: read before anything unpacks it */
+
+#[derive(Debug, PartialEq)]
+pub struct Archive { pub names: Vec<String>, pub unpacked: u64 }
+fn u16le(b: &[u8], i: usize) -> Option<u64> { b.get(i..i + 2).map(|x| u16::from_le_bytes([x[0], x[1]]) as u64) }
+fn u32le(b: &[u8], i: usize) -> Option<u64> { b.get(i..i + 4).map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]) as u64) }
+
+/// A ZIP archive, read from its central directory and checked against each local header: no encryption, no ZIP64,
+/// stored or deflated only, no links or device files, no absolute paths, no `..`, no backslashes, no two names that
+/// differ only by case, bounded counts and sizes, and no entry that claims to grow more than 1000 times.
+pub fn inspect_zip(b: &[u8]) -> Result<Archive, String> {
+    let bad = |w: &str| Err(format!("the app build isn't a usable archive: {w}"));
+    if b.len() < 22 || b[..4] != [0x50, 0x4b, 0x03, 0x04] { return bad("not a ZIP file"); }
+    let from = b.len().saturating_sub(22 + 65_535);
+    let Some(e) = (from..=b.len() - 22).rev().find(|&i| b[i..i + 4] == [0x50, 0x4b, 0x05, 0x06]) else { return bad("no end record") };
+    let (disk, cd_disk, n_disk, n, cd_size, cd_off) = (u16le(b, e + 4).unwrap(), u16le(b, e + 6).unwrap(), u16le(b, e + 8).unwrap(), u16le(b, e + 10).unwrap(), u32le(b, e + 12).unwrap(), u32le(b, e + 16).unwrap());
+    if disk != 0 || cd_disk != 0 || n_disk != n { return bad("split archives aren't taken"); }
+    if n == 0xffff || cd_off == 0xffff_ffff || cd_size == 0xffff_ffff { return bad("ZIP64 archives aren't taken"); }
+    if n as usize > MAX_ENTRIES { return bad("too many files"); }
+    if cd_off + cd_size > e as u64 { return bad("the directory is out of place"); }
+    let (mut at, mut names, mut lower, mut total) = (cd_off as usize, vec![], std::collections::HashSet::new(), 0u64);
+    for _ in 0..n {
+        if b.get(at..at + 4) != Some(&[0x50, 0x4b, 0x01, 0x02]) { return bad("a damaged directory entry"); }
+        let made_by = u16le(b, at + 4).unwrap();
+        let (flags, method, csize, usize_, nlen, xlen, clen) = (u16le(b, at + 8).unwrap(), u16le(b, at + 10).unwrap(), u32le(b, at + 20).unwrap(), u32le(b, at + 24).unwrap(), u16le(b, at + 28).unwrap() as usize, u16le(b, at + 30).unwrap() as usize, u16le(b, at + 32).unwrap() as usize);
+        let (ext, local) = (u32le(b, at + 38).unwrap(), u32le(b, at + 42).unwrap() as usize);
+        let Some(name) = b.get(at + 46..at + 46 + nlen) else { return bad("a damaged name") };
+        let Ok(name) = std::str::from_utf8(name) else { return bad("a name that isn't text") };
+        if flags & 1 != 0 { return bad("encrypted files aren't taken"); }
+        if method != 0 && method != 8 { return bad("a compression this node doesn't read"); }
+        if (made_by >> 8) == 3 { let kind = (ext >> 16) & 0o170000; if kind != 0 && kind != 0o100000 && kind != 0o040000 { return bad("it has links or special files"); } }
+        if !name_ok(name) { return bad("a file name that climbs out, starts at the root, or has odd characters"); }
+        if !lower.insert(name.to_lowercase()) { return bad("two files with the same name"); }
+        if csize > MAX_BUILD || usize_ > MAX_UNPACKED || (usize_ > 1_000_000 && usize_ > csize.saturating_mul(1000)) { return bad("a file that claims to grow too much"); }
+        if method == 0 && csize != usize_ { return bad("a stored file with two sizes"); }
+        total += usize_;
+        if total > MAX_UNPACKED { return bad("it would unpack to more than 1 GB"); }
+        // The local header names the same file, and its data lies before the directory.
+        if b.get(local..local + 4) != Some(&[0x50, 0x4b, 0x03, 0x04]) { return bad("a damaged file header"); }
+        let (ln, lx) = (u16le(b, local + 26).unwrap_or(0) as usize, u16le(b, local + 28).unwrap_or(0) as usize);
+        if b.get(local + 30..local + 30 + ln) != Some(name.as_bytes()) { return bad("a file whose two headers disagree"); }
+        if (local + 30 + ln + lx) as u64 + csize > cd_off { return bad("a file that runs into the directory"); }
+        names.push(name.to_string());
+        at += 46 + nlen + xlen + clen;
+    }
+    Ok(Archive { names, unpacked: total })
+}
+fn name_ok(n: &str) -> bool {
+    !n.is_empty() && n.len() <= 1024 && !n.starts_with('/') && !n.contains('\\') && !n.contains(':') && !n.chars().any(|c| c.is_control())
+        && n.trim_end_matches('/').split('/').all(|p| !p.is_empty() && p != "." && p != "..")
+}
+/// A zipped simulator build: one `Name.app/` at the top, everything inside it. Returns `Name.app`.
+pub fn app_dir_of(a: &Archive) -> Result<String, String> {
+    let tops: std::collections::BTreeSet<&str> = a.names.iter().map(|n| n.split('/').next().unwrap_or("")).collect();
+    let top = match tops.into_iter().collect::<Vec<_>>().as_slice() { [t] => t.to_string(), _ => return Err("the zip holds one .app and nothing beside it".into()) };
+    if !top.ends_with(".app") || top.len() > 200 || !top.bytes().all(|b| b.is_ascii_alphanumeric() || b" ._-+".contains(&b)) { return Err("the zip holds one .app (a simulator build) and nothing beside it".into()); }
+    if !a.names.iter().any(|n| n == &format!("{top}/Info.plist")) { return Err("the .app has no Info.plist".into()); }
+    Ok(top)
+}
+/// An .apk: a ZIP with AndroidManifest.xml at its top.
+pub fn apk_ok(a: &Archive) -> Result<(), String> {
+    if a.names.iter().any(|n| n == "AndroidManifest.xml") { Ok(()) } else { Err("that isn't an Android app (.apk): no AndroidManifest.xml".into()) }
+}
+/// After unpacking: every path a real file or folder under `root`, no links, sizes as read.
+fn walk_ok(root: &Path, max_files: usize, max_bytes: u64) -> Result<(), String> {
+    let (mut files, mut bytes, mut stack) = (0usize, 0u64, vec![root.to_path_buf()]);
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).map_err(|e| e.to_string())?.flatten() {
+            let m = std::fs::symlink_metadata(e.path()).map_err(|e| e.to_string())?;
+            if m.file_type().is_symlink() { return Err("the build unpacked a link".into()); }
+            if m.is_dir() { stack.push(e.path()); } else if m.is_file() { bytes += m.len(); } else { return Err("the build unpacked a special file".into()); }
+            files += 1;
+            if files > max_files + 64 || bytes > max_bytes { return Err("the build unpacked more than it said".into()); }
+        }
+    }
+    Ok(())
+}
+
+/* ================================================================ running: bounded, scrubbed */
+
+/// Runs one argument list: no shell, stdin closed, a time limit, stdout up to `max` bytes. Err: why, in a few words.
+async fn exec(a: &[String], secs: u64, max: usize) -> Result<Vec<u8>, String> {
+    let (prog, rest) = a.split_first().ok_or("nothing to run")?;
+    let mut c = tokio::process::Command::new(prog);
+    c.args(rest).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).env("LC_ALL", "C").kill_on_drop(true);
+    let mut child = c.spawn().map_err(|e| format!("couldn't start {}: {e}", Path::new(prog).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default()))?;
+    let (mut out, mut err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    let work = async {
+        let (mut o, mut e) = (vec![], vec![]);
+        let (mut to, mut te) = ((&mut out).take(max as u64 + 1), (&mut err).take(8_000));
+        let (r1, _) = tokio::join!(to.read_to_end(&mut o), te.read_to_end(&mut e));
+        r1.map_err(|x| x.to_string())?;
+        let st = child.wait().await.map_err(|x| x.to_string())?;
+        Ok::<_, String>((st, o, e))
+    };
+    let (st, o, e) = tokio::time::timeout(Duration::from_secs(secs), work).await.map_err(|_| format!("it took longer than {secs} s"))??;
+    if o.len() > max { return Err("it answered with more than expected".into()); }
+    if !st.success() { let e = String::from_utf8_lossy(&e); return Err(e.lines().map(str::trim).filter(|l| !l.is_empty()).last().unwrap_or("it failed").chars().take(300).collect()); }
+    Ok(o)
+}
+/// Words that go back to the pavilion: the device's UDID or AVD name, its serial and this machine's folders taken out.
+pub fn scrub(s: &str, secret: &[&str]) -> String {
+    let mut t: String = s.chars().filter(|c| !c.is_control()).take(400).collect();
+    for x in secret.iter().filter(|x| x.len() >= 3) { t = t.replace(x, "…"); }
+    if let Ok(h) = std::env::var("HOME") { if h.len() > 3 { t = t.replace(&h, "~"); } }
+    t.chars().take(300).collect()
+}
+
+/* ================================================================ one action */
+
+pub struct Ctx { pub gate: String, pub pavilion: String, pub machine: String, pub pavilion_key: String, pub key: ed25519_dalek::SigningKey, pub out: tokio::sync::mpsc::UnboundedSender<Value> }
+pub fn dir() -> PathBuf { crate::state::dir().join("sims") }
+fn now_ms() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64 }
+static QUEUE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// A socket message: `{t: "sim.action", payload, sig}`. true if it was one (then handled in the background).
+pub fn incoming(v: &Value, ctx: impl FnOnce() -> Option<Ctx>) -> bool {
+    if v["t"] != "sim.action" { return false; }
+    let (Some(p), Some(s)) = (v["payload"].as_str().filter(|p| p.len() <= 16_000), v["sig"].as_str().filter(|s| s.len() <= 200)) else { return true };
+    let Some(c) = ctx() else { return true };
+    let (p, s) = (p.to_string(), s.to_string());
+    tokio::spawn(async move { let _turn = QUEUE.lock().await; handle(&c, &p, &s).await; });
+    true
+}
+
+async fn handle(c: &Ctx, payload: &str, sig: &str) {
+    let history = crate::devices::History::at(&dir());
+    let send = |id: &str, status: &str, extra: Value| { let mut m = json!({ "t": "sim.result", "id": id, "status": status }); if let (Some(o), Some(e)) = (m.as_object_mut(), extra.as_object()) { o.extend(e.clone()); } let _ = c.out.send(m); };
+    if !verify_sig(&c.pavilion_key, payload, sig) { eprintln!("sims: refused an action with a bad signature"); history.add(json!({ "at": now_ms(), "status": "refused", "error": "bad signature" })); return; }
+    let Some(env) = unb64(payload).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { return };
+    let id = env["id"].as_str().filter(|s| id_ok(s)).unwrap_or_default().to_string();
+    let cfg = crate::state::config();
+    let act = match check(&env, &c.pavilion, &c.machine, now_ms(), &ceiling(&cfg)) {
+        Ok(a) => a,
+        Err(why) => {
+            history.add(json!({ "at": now_ms(), "act": id, "status": "refused", "error": why }));
+            // Said once, for an id never seen: a replay is dropped quietly.
+            if !id.is_empty() && crate::devices::Seen::at(&dir()).first_time(&id, now_ms() / 1000 + 900, now_ms() / 1000).unwrap_or(false) { send(&id, "refused", json!({ "note": why })); }
+            return;
+        }
+    };
+    // Single use: from here on this id is spent, whatever happens, even across restarts.
+    match crate::devices::Seen::at(&dir()).first_time(&act.id, act.expires_ms / 1000, now_ms() / 1000) { Ok(true) => {} _ => return }
+    if crate::state::paused() { send(&act.id, "refused", json!({ "note": "this machine's owner paused the node" })); return; }
+    send(&act.id, "running", json!({}));
+    let base = json!({ "at": now_ms(), "act": act.id, "action": act.action, "device": act.device, "by": act.by });
+    let log = |extra: Value| { let mut b = base.clone(); if let (Some(o), Some(e)) = (b.as_object_mut(), extra.as_object()) { o.extend(e.clone()); } history.add(b); };
+    match run(c, &act).await {
+        Ok(extra) => { log(json!({ "status": "done" })); send(&act.id, "done", extra); }
+        Err(why) => { log(json!({ "status": "failed", "error": why })); send(&act.id, "failed", json!({ "note": why })); }
+    }
+    let _ = std::fs::remove_dir_all(dir().join("work").join(&act.id));
+}
+
+/// Finds the device, does the one thing, and says what came of it.
+async fn run(c: &Ctx, act: &Act) -> Result<Value, String> {
+    let tools = tools();
+    let work = dir().join("work").join(&act.id);
+    std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+    #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(dir(), std::fs::Permissions::from_mode(0o700)); }
+    let mut names: Vec<String> = vec![];
+    let target = match act.platform {
+        Platform::Ios => {
+            let x = tools.xcrun.clone().ok_or("this machine has no Xcode")?;
+            let list = exec(&[x.to_string_lossy().to_string(), "simctl".into(), "list".into(), "devices".into(), "-j".into()], 30, 4_000_000).await?;
+            let list: Value = serde_json::from_slice(&list).map_err(|_| "simctl's list didn't read")?;
+            let udid = find_sim(&list, &act.device).ok_or("no simulator with that id here any more")?;
+            // The name a person gave it (often theirs) is scrubbed from errors too, like the UDID.
+            names = list["devices"].as_object().map(|o| o.values().flat_map(|l| l.as_array().cloned().unwrap_or_default()).filter(|d| d["udid"] == udid.as_str()).filter_map(|d| d["name"].as_str().map(String::from)).collect()).unwrap_or_default();
+            Target::Ios { udid }
+        }
+        Platform::Android => {
+            let avd = crate::hardware::avd_dirs().into_iter().map(|(n, _)| n).find(|n| avd_ok(n) && crate::hardware::avd_id(n) == act.device).ok_or("no emulator with that id here any more")?;
+            let serial = match &tools.adb { Some(a) => { let a = a.to_string_lossy().to_string(); let avd2 = avd.clone(); tokio::task::spawn_blocking(move || crate::hardware::running_emulators(&a)).await.unwrap_or_default().into_iter().find(|(_, n)| *n == avd2).map(|(s, _)| s) } None => None };
+            Target::Android { avd, serial }
+        }
+    };
+    let mut secrets: Vec<String> = match &target { Target::Ios { udid } => vec![udid.clone()], Target::Android { avd, serial } => [Some(avd.clone()), serial.clone()].into_iter().flatten().collect() };
+    secrets.extend(names);
+    let sref: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    let scrubbed = |e: String| scrub(&e, &sref);
+    match &act.op {
+        Op::Boot => {
+            if let Target::Android { serial: Some(_), .. } = &target { return Ok(json!({ "note": "it was already running", "running": true })); }
+            let a = argv(&act.op, &target, &tools, None)?;
+            if let Target::Android { avd, .. } = &target {
+                // The emulator keeps running after this: its own process group, nothing read from it, waited on so it never lingers as a zombie.
+                let mut cmd = tokio::process::Command::new(&a[0]);
+                cmd.args(&a[1..]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+                #[cfg(unix)] cmd.process_group(0);
+                let mut child = cmd.spawn().map_err(|e| scrubbed(format!("couldn't start the emulator: {e}")))?;
+                tokio::spawn(async move { let _ = child.wait().await; });
+                // Up to 3 minutes for it to show in adb.
+                let adb = tools.adb.clone().map(|p| p.to_string_lossy().to_string());
+                for _ in 0..60 {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    if let Some(adb) = adb.clone() { let avd = avd.clone(); if tokio::task::spawn_blocking(move || crate::hardware::running_emulators(&adb)).await.unwrap_or_default().iter().any(|(_, n)| *n == avd) { return Ok(json!({ "running": true })); } }
+                }
+                return Ok(json!({ "note": "started; it is still starting up", "running": true }));
+            }
+            match exec(&a, 120, 64_000).await {
+                Ok(_) => Ok(json!({ "running": true })),
+                Err(e) if e.contains("current state: Booted") => Ok(json!({ "note": "it was already running", "running": true })),
+                Err(e) => Err(scrubbed(e)),
+            }
+        }
+        Op::Shutdown => match exec(&argv(&act.op, &target, &tools, None)?, 60, 64_000).await {
+            Ok(_) => Ok(json!({ "running": false })),
+            Err(e) if e.contains("current state: Shutdown") => Ok(json!({ "note": "it wasn't running", "running": false })),
+            Err(e) => Err(scrubbed(e)),
+        },
+        Op::OpenUrl(_) => { exec(&argv(&act.op, &target, &tools, None)?, 30, 64_000).await.map_err(scrubbed)?; Ok(json!({})) }
+        Op::Screenshot => {
+            let file = work.join("shot.png");
+            let a = argv(&act.op, &target, &tools, Some(&file))?;
+            let png = match &target {
+                Target::Ios { .. } => { exec(&a, 60, 64_000).await.map_err(scrubbed)?; let m = std::fs::metadata(&file).map_err(|_| "no picture came")?; if m.len() as usize > MAX_SHOT { return Err("the picture is too big".into()); } std::fs::read(&file).map_err(|e| e.to_string())? }
+                Target::Android { .. } => exec(&a, 60, MAX_SHOT).await.map_err(scrubbed)?,
+            };
+            if png.len() < 24 || png[..8] != [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a] { return Err("the picture isn't a PNG".into()); }
+            let asset = gate(c, "PUT", &format!("/p/{}/node/sims/{}/shot", c.pavilion, act.id), "image/png", png).await?;
+            Ok(json!({ "asset": asset["asset"] }))
+        }
+        Op::Install { asset: _, size, sha256: want, launch } => {
+            if let Target::Android { serial: None, .. } = &target { return Err("the emulator isn't running: start it first".into()); }
+            let bytes = fetch_build(c, &act.id, *size).await?;
+            let got: String = sha256(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+            if bytes.len() as u64 != *size || got != *want { return Err("the build isn't the one that was asked for (size or hash differs)".into()); }
+            let ar = inspect_zip(&bytes)?;
+            let app = match &target {
+                Target::Ios { .. } => {
+                    let top = app_dir_of(&ar)?;
+                    let free = crate::guard::sample().disk_free_mib;
+                    if free < (ar.unpacked >> 20) + 2048 { return Err("not enough free disk here to unpack it".into()); }
+                    let zip = work.join("build.zip");
+                    crate::state::write_private(&zip, &bytes).map_err(|e| e.to_string())?;
+                    let out = work.join("app");
+                    std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+                    // ditto unpacks what inspect_zip has read: no links, nothing outside `out`. Then checked again on disk.
+                    exec(&["/usr/bin/ditto".into(), "-x".into(), "-k".into(), "--norsrc".into(), "--noextattr".into(), "--noacl".into(), zip.to_string_lossy().to_string(), out.to_string_lossy().to_string()], 180, 64_000).await.map_err(|e| format!("couldn't unpack it: {}", scrubbed(e)))?;
+                    walk_ok(&out, ar.names.len() * 2, ar.unpacked)?;
+                    let app_path = out.join(&top);
+                    let id = exec(&["/usr/bin/plutil".into(), "-extract".into(), "CFBundleIdentifier".into(), "raw".into(), "-o".into(), "-".into(), app_path.join("Info.plist").to_string_lossy().to_string()], 10, 1_000).await
+                        .ok().map(|b| String::from_utf8_lossy(&b).trim().to_string()).filter(|a| app_ok(a, &Platform::Ios)).ok_or("the .app has no usable bundle id")?;
+                    exec(&argv(&act.op, &target, &tools, Some(&app_path))?, 300, 64_000).await.map_err(|e| scrubbed(e))?;
+                    id
+                }
+                Target::Android { .. } => {
+                    apk_ok(&ar)?;
+                    let apk = work.join("build.apk");
+                    crate::state::write_private(&apk, &bytes).map_err(|e| e.to_string())?;
+                    let adb_s = |rest: &[&str]| { let mut a = argv(&Op::Shutdown, &target, &tools, None).unwrap_or_default(); a.truncate(3); a.extend(rest.iter().map(|s| s.to_string())); a };
+                    let before = exec(&adb_s(&["shell", "pm", "list", "packages", "-3"]), 30, 1_000_000).await.unwrap_or_default();
+                    exec(&argv(&act.op, &target, &tools, Some(&apk))?, 300, 64_000).await.map_err(|e| scrubbed(e))?;
+                    let after = exec(&adb_s(&["shell", "pm", "list", "packages", "-3"]), 30, 1_000_000).await.unwrap_or_default();
+                    let pk = |t: &[u8]| String::from_utf8_lossy(t).lines().filter_map(|l| l.trim().strip_prefix("package:").map(String::from)).collect::<std::collections::BTreeSet<_>>();
+                    let new: Vec<String> = pk(&after).difference(&pk(&before)).cloned().collect();
+                    match new.as_slice() { [one] if app_ok(one, &Platform::Android) => one.clone(), _ => aapt_package(&apk).await.unwrap_or_default() }
+                }
+            };
+            if app.is_empty() { return Ok(json!({ "note": "installed; its package name couldn't be read, so it wasn't launched" })); }
+            remember(&act.device, &app);
+            if *launch { exec(&argv(&Op::Launch(app.clone()), &target, &tools, None)?, 60, 64_000).await.map_err(|e| format!("installed, but it didn't launch: {}", scrubbed(e)))?; }
+            Ok(json!({ "app": app, "launched": launch }))
+        }
+        Op::Launch(app) => {
+            if !installed(&act.device).iter().any(|a| a == app) { return Err("only an app installed here from the pavilion can be launched".into()); }
+            exec(&argv(&act.op, &target, &tools, None)?, 60, 64_000).await.map_err(scrubbed)?;
+            Ok(json!({ "app": app }))
+        }
+    }
+}
+
+/// The package name of an .apk, from the SDK's own aapt2 when it is here (a re-install adds no new package to compare).
+async fn aapt_package(apk: &Path) -> Option<String> {
+    let bt = crate::software::android_sdk_root()?.join("build-tools");
+    let mut vs: Vec<PathBuf> = std::fs::read_dir(bt).ok()?.flatten().map(|e| e.path().join("aapt2")).filter(|p| p.is_file()).collect();
+    vs.sort();
+    let out = exec(&[vs.pop()?.to_string_lossy().to_string(), "dump".into(), "packagename".into(), apk.to_string_lossy().to_string()], 30, 1_000).await.ok()?;
+    Some(String::from_utf8_lossy(&out).trim().to_string()).filter(|a| app_ok(a, &Platform::Android))
+}
+
+fn installed_path() -> PathBuf { dir().join("installed.json") }
+fn installed(device: &str) -> Vec<String> {
+    std::fs::read(installed_path()).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| v[device].as_array().cloned()).unwrap_or_default().iter().filter_map(|x| x.as_str().map(String::from)).collect()
+}
+fn remember(device: &str, app: &str) {
+    let mut v = std::fs::read(installed_path()).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).filter(|v| v.is_object()).unwrap_or_else(|| json!({}));
+    let mut l = installed(device); l.retain(|a| a != app); l.push(app.to_string());
+    if l.len() > 50 { l.drain(..l.len() - 50); }
+    v[device] = json!(l);
+    let _ = crate::state::write_private(&installed_path(), &serde_json::to_vec(&v).unwrap_or_default());
+}
+
+/* ================================================================ the Gate, signed with this machine's key */
+
+fn gate_parts(c: &Ctx) -> Result<(reqwest::Client, String), String> {
+    let url = reqwest::Url::parse(&c.gate).map_err(|e| e.to_string())?;
+    let host = url.host_str().unwrap_or_default().to_string() + &url.port().map(|p| format!(":{p}")).unwrap_or_default();
+    Ok((reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(180)).build().map_err(|e| e.to_string())?, host))
+}
+async fn gate(c: &Ctx, method: &str, path: &str, ctype: &str, body: Vec<u8>) -> Result<Value, String> {
+    let (http, host) = gate_parts(c)?;
+    let mut rb = http.request(method.parse().unwrap(), format!("{}{path}", c.gate.trim_end_matches('/')));
+    for (k, v) in signed_headers(&c.key, &host, method, path, &body) { rb = rb.header(k, v); }
+    if !body.is_empty() { rb = rb.header("content-type", ctype).body(body); }
+    let r = rb.send().await.map_err(|e| format!("the pavilion: {e}"))?;
+    let status = r.status();
+    let v: Value = r.json().await.unwrap_or(json!({}));
+    if !status.is_success() { return Err(format!("the pavilion didn't take it: {}", v["error"].as_str().unwrap_or(status.as_str()).chars().take(200).collect::<String>())); }
+    Ok(v)
+}
+/// The action's app build, read up to the size the signed message named and never more.
+async fn fetch_build(c: &Ctx, id: &str, size: u64) -> Result<Vec<u8>, String> {
+    let (http, host) = gate_parts(c)?;
+    let path = format!("/p/{}/node/sims/{id}/build", c.pavilion);
+    let mut rb = http.get(format!("{}{path}", c.gate.trim_end_matches('/')));
+    for (k, v) in signed_headers(&c.key, &host, "GET", &path, b"") { rb = rb.header(k, v); }
+    let mut r = rb.send().await.map_err(|e| format!("the pavilion: {e}"))?;
+    if !r.status().is_success() { return Err(format!("the pavilion didn't give the build ({})", r.status())); }
+    let mut out = Vec::with_capacity(size.min(MAX_BUILD) as usize);
+    while let Some(chunk) = r.chunk().await.map_err(|e| format!("reading the build: {e}"))? {
+        if out.len() as u64 + chunk.len() as u64 > size.min(MAX_BUILD) { return Err("the build is bigger than it should be".into()); }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+/// The context for one message, from what this node keeps.
+pub fn ctx_from_state(out: &tokio::sync::mpsc::UnboundedSender<Value>) -> Option<Ctx> {
+    let st = crate::state::load().ok()?;
+    Some(Ctx { gate: st.gate, pavilion: st.pavilion, machine: st.machine, pavilion_key: st.pavilion_key, key: crate::state::key().ok()?, out: out.clone() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::signing::b64;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    fn env(action: &str, args: Value) -> Value {
+        json!({ "v": 1, "pavilion": "pav", "machine": "mch_a", "id": "sac_0123456789abcdef0123", "action": action, "device": "sim_0123456789ab", "args": args, "by": "Ana", "issuedAt": 1_000, "expiresAt": 100_000 })
+    }
+    fn all() -> Ceiling { ceiling(&json!({ "simulator_actions": ACTIONS })) }
+
+    #[test]
+    fn the_ceiling_is_on_by_default_and_strict_about_mistakes() {
+        // Install and launch run an app on this Mac as its user: off until the owner lists them here.
+        assert_eq!(ceiling(&json!({})), Ceiling { on: true, actions: vec!["boot".into(), "shutdown".into(), "screenshot".into(), "open_url".into()], problem: None });
+        assert!(check(&env("install", json!({ "asset": "ast_0123456789abcdef01234567", "size": 10, "sha256": "a".repeat(64) })), "pav", "mch_a", 5_000, &ceiling(&json!({}))).unwrap_err().contains("switched off"));
+        assert!(check(&env("launch", json!({ "app": "com.example.app" })), "pav", "mch_a", 5_000, &ceiling(&json!({}))).unwrap_err().contains("switched off"));
+        assert_eq!(all().actions.len(), 6);
+        assert_eq!(report(&json!({})), json!({ "v": 1, "on": true, "actions": DEFAULT_ACTIONS }));
+        assert!(!ceiling(&json!({ "simulators": "off" })).on);
+        assert!(!ceiling(&json!({ "simulators": "yes" })).on && ceiling(&json!({ "simulators": "yes" })).problem.is_some());
+        assert_eq!(ceiling(&json!({ "simulator_actions": ["screenshot", "boot"] })).actions, vec!["screenshot", "boot"]);
+        assert!(!ceiling(&json!({ "simulator_actions": ["screenshot", "rm"] })).on);
+        assert_eq!(report(&json!({ "simulator_actions": [] })), json!({ "v": 1, "on": false, "actions": [] }));
+    }
+
+    #[test]
+    fn a_message_is_checked_before_anything_runs() {
+        let ok = check(&env("open_url", json!({ "url": "https://example.com/a?b=1&c=2" })), "pav", "mch_a", 5_000, &all()).unwrap();
+        assert_eq!(ok.op, Op::OpenUrl("https://example.com/a?b=1&c=2".into()));
+        assert_eq!(ok.platform, Platform::Ios);
+        let no = |e: Value, now: u64| check(&e, "pav", "mch_a", now, &all()).unwrap_err();
+        assert!(no(env("boot", json!({})), 200_000).contains("expired"));
+        assert!(no(env("rm", json!({})), 5_000).contains("doesn't know"));
+        assert!(no(env("boot", json!({ "udid": "X" })), 5_000).contains("takes no udid"));
+        assert!(no(env("open_url", json!({ "url": "http://example.com" })), 5_000).contains("https"));
+        assert!(no(env("open_url", json!({ "url": "https://x.com/'; reboot; '" })), 5_000).contains("https"));
+        assert!(no(env("open_url", json!({ "url": "https://user:pw@x.com/" })), 5_000).contains("https"));
+        assert!(no(env("launch", json!({ "app": "com.x; rm -rf /" })), 5_000).contains("bundle id"));
+        assert!(no(env("install", json!({ "asset": "ast_0123456789abcdef01234567", "size": 60 << 20, "sha256": "0".repeat(64) })), 5_000).contains("50 MB"));
+        let mut e = env("boot", json!({})); e["machine"] = json!("mch_b");
+        assert!(no(e, 5_000).contains("another machine"));
+        let mut e = env("boot", json!({})); e["expiresAt"] = json!(10_000_000);
+        assert!(no(e, 5_000).contains("longer"));
+        let mut e = env("boot", json!({})); e["device"] = json!("../../etc");
+        assert!(no(e, 5_000).contains("sim_"));
+        assert!(check(&env("install", json!({ "asset": "ast_0123456789abcdef01234567", "size": 10, "sha256": "a".repeat(64) })), "pav", "mch_a", 5_000, &ceiling(&json!({ "simulator_actions": ["screenshot"] }))).unwrap_err().contains("switched off"));
+        assert!(check(&env("boot", json!({})), "pav", "mch_a", 5_000, &ceiling(&json!({ "simulators": "off" }))).unwrap_err().contains("switched off"));
+    }
+
+    #[test]
+    fn the_signature_has_its_own_prefix() {
+        let k = SigningKey::from_bytes(&[7u8; 32]);
+        let pk = b64(k.verifying_key().as_bytes());
+        let payload = b64(serde_json::to_vec(&env("boot", json!({}))).unwrap().as_slice());
+        let sig = b64(&k.sign(format!("pavilion-sim-action-v1\n{payload}").as_bytes()).to_bytes());
+        assert!(verify_sig(&pk, &payload, &sig));
+        let job_sig = b64(&k.sign(format!("pavilion-job-v1\n{payload}").as_bytes()).to_bytes());
+        assert!(!verify_sig(&pk, &payload, &job_sig));
+        assert!(!verify_sig(&pk, &(payload.clone() + "A"), &sig));
+    }
+
+    #[test]
+    fn fixed_argument_lists_never_a_shell_here() {
+        let t = Tools { xcrun: Some("/usr/bin/xcrun".into()), adb: Some("/sdk/platform-tools/adb".into()), emulator: Some("/sdk/emulator/emulator".into()) };
+        let ios = Target::Ios { udid: "5A0C1E2D-0000-4000-8000-123456789ABC".into() };
+        assert_eq!(argv(&Op::Boot, &ios, &t, None).unwrap(), ["/usr/bin/xcrun", "simctl", "boot", "5A0C1E2D-0000-4000-8000-123456789ABC"]);
+        assert_eq!(argv(&Op::Screenshot, &ios, &t, Some(Path::new("/n/shot.png"))).unwrap()[2..5], ["io", "5A0C1E2D-0000-4000-8000-123456789ABC", "screenshot"]);
+        assert_eq!(argv(&Op::OpenUrl("https://a.b/?x=1&y=2".into()), &ios, &t, None).unwrap()[2..], ["openurl", "5A0C1E2D-0000-4000-8000-123456789ABC", "https://a.b/?x=1&y=2"]);
+        let off = Target::Android { avd: "Pixel_8".into(), serial: None };
+        assert_eq!(argv(&Op::Boot, &off, &t, None).unwrap(), ["/sdk/emulator/emulator", "-avd", "Pixel_8"]);
+        assert!(argv(&Op::Screenshot, &off, &t, None).unwrap_err().contains("start it first"));
+        let on = Target::Android { avd: "Pixel_8".into(), serial: Some("emulator-5554".into()) };
+        assert_eq!(argv(&Op::OpenUrl("https://a.b/?x=1&y=2".into()), &on, &t, None).unwrap().last().unwrap(), "'https://a.b/?x=1&y=2'");
+        assert_eq!(argv(&Op::Launch("com.example.app".into()), &on, &t, None).unwrap()[3..6], ["shell", "monkey", "-p"]);
+        assert_eq!(argv(&Op::Shutdown, &on, &t, None).unwrap(), ["/sdk/platform-tools/adb", "-s", "emulator-5554", "emu", "kill"]);
+        assert!(argv(&Op::Boot, &Target::Android { avd: "-wipe-data".into(), serial: None }, &t, None).is_err());
+        assert!(argv(&Op::Shutdown, &Target::Android { avd: "x".into(), serial: Some("1.2.3.4:5555".into()) }, &t, None).is_err());
+        assert!(argv(&Op::Boot, &Target::Ios { udid: "--set".into() }, &t, None).is_err());
+        assert_eq!(scrub("Invalid device: 5A0C1E2D-0000 in /Users/x", &["5A0C1E2D-0000"]), "Invalid device: … in /Users/x");
+    }
+
+    /// A ZIP written by hand: (name, data, unix mode).
+    fn zip(entries: &[(&str, &[u8], u32)]) -> Vec<u8> {
+        let (mut out, mut cd) = (vec![], vec![]);
+        for (name, data, mode) in entries {
+            let off = out.len() as u32;
+            out.extend([0x50, 0x4b, 0x03, 0x04, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            out.extend((data.len() as u32).to_le_bytes()); out.extend((data.len() as u32).to_le_bytes());
+            out.extend((name.len() as u16).to_le_bytes()); out.extend(0u16.to_le_bytes());
+            out.extend(name.as_bytes()); out.extend(*data);
+            cd.extend([0x50, 0x4b, 0x01, 0x02, 20, 3, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            cd.extend((data.len() as u32).to_le_bytes()); cd.extend((data.len() as u32).to_le_bytes());
+            cd.extend((name.len() as u16).to_le_bytes()); cd.extend([0, 0, 0, 0, 0, 0, 0, 0]);
+            cd.extend((mode << 16).to_le_bytes()); cd.extend(off.to_le_bytes()); cd.extend(name.as_bytes());
+        }
+        let (cd_off, n) = (out.len() as u32, entries.len() as u16);
+        out.extend(&cd);
+        out.extend([0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0]); out.extend(n.to_le_bytes()); out.extend(n.to_le_bytes());
+        out.extend((cd.len() as u32).to_le_bytes()); out.extend(cd_off.to_le_bytes()); out.extend([0, 0]);
+        out
+    }
+
+    #[test]
+    fn app_builds_are_read_before_anything_unpacks_them() {
+        let good = zip(&[("Demo.app/", b"", 0o040755), ("Demo.app/Info.plist", b"<plist/>", 0o100644), ("Demo.app/Demo", b"\xcf\xfa\xed\xfe", 0o100755)]);
+        let a = inspect_zip(&good).unwrap();
+        assert_eq!(app_dir_of(&a).unwrap(), "Demo.app");
+        assert!(apk_ok(&a).is_err());
+        let no = |b: Vec<u8>| inspect_zip(&b).unwrap_err();
+        assert!(no(zip(&[("Demo.app/../../.ssh/authorized_keys", b"x", 0o100644)])).contains("climbs"));
+        assert!(no(zip(&[("/etc/passwd", b"x", 0o100644)])).contains("climbs"));
+        assert!(no(zip(&[("Demo.app\\..\\x", b"x", 0o100644)])).contains("climbs"));
+        assert!(no(zip(&[("Demo.app/link", b"/Users", 0o120777)])).contains("links"));
+        assert!(no(zip(&[("Demo.app/a", b"x", 0o100644), ("Demo.app/A", b"y", 0o100644)])).contains("same name"));
+        assert!(no(b"not a zip at all, just text".to_vec()).contains("ZIP"));
+        let mut cut = good.clone(); cut.truncate(cut.len() - 30);
+        assert!(inspect_zip(&cut).is_err());
+        assert!(app_dir_of(&inspect_zip(&zip(&[("Demo.app/Info.plist", b"x", 0o100644), ("other.txt", b"x", 0o100644)])).unwrap()).is_err());
+        assert!(app_dir_of(&inspect_zip(&zip(&[("Demo/Info.plist", b"x", 0o100644)])).unwrap()).is_err());
+        assert!(apk_ok(&inspect_zip(&zip(&[("AndroidManifest.xml", b"\x03\x00", 0o100644), ("classes.dex", b"dex", 0o100644)])).unwrap()).is_ok());
+        // Two headers that disagree about a name: refused (what one unpacker reads must be what was checked).
+        let mut liar = zip(&[("Demo.app/Info.plist", b"x", 0o100644)]);
+        liar[30] = b'X';
+        assert!(inspect_zip(&liar).unwrap_err().contains("disagree"));
+    }
+
+    #[test]
+    fn simulators_are_found_by_their_hashed_id_only() {
+        let u = "5A0C1E2D-0000-4000-8000-123456789ABC";
+        let list = json!({ "devices": { "com.apple.CoreSimulator.SimRuntime.iOS-26-1": [ { "udid": "11111111-0000-4000-8000-000000000000" }, { "udid": u } ] } });
+        assert_eq!(find_sim(&list, &crate::hardware::sim_id(u)).as_deref(), Some(u));
+        assert_eq!(find_sim(&list, "sim_000000000000"), None);
+        assert!(url_ok("https://example.com") && !url_ok("https://") && !url_ok("https://a b") && !url_ok("javascript:alert(1)") && !url_ok("https://a.com/\"x"));
+        assert!(app_ok("com.example.My-App", &Platform::Ios) && !app_ok("com.example.My-App", &Platform::Android) && app_ok("com.example.my_app", &Platform::Android) && !app_ok("example", &Platform::Ios));
+    }
+}

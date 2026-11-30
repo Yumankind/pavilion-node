@@ -1,7 +1,7 @@
 //! The local ceiling (docs/MACHINES.md §3): limits set by whoever installed the node, which the cloud can never raise.
 //! The file is owned by root (Administrators on Windows): the node reads it, and refuses to trust it if anyone else
 //! could have written it. Two sections are read here, each on its own, so a mistake in one never changes the other:
-//! `devices:` (docs/DEVICES.md §3b) and `jobs:` (docs/MACHINES.md §3).
+//! `devices:` (docs/DEVICES.md §3b), `jobs:` (docs/MACHINES.md §3) and `screen:` (docs/STREAMS.md step 4).
 //!
 //! ```text
 //! # /Library/Application Support/pavilion-node/ceiling   (macOS; /etc/pavilion-node/ceiling on Linux,
@@ -16,6 +16,9 @@
 //!   images:                                 # the only images a sandbox may run; no images line means any
 //!     - pavilion-dev:1
 //!     - docker.io/library/alpine@sha256:…   # pinned by digest: what the docs recommend
+//! screen:
+//!   watch: on                               # the pavilion's owners may watch this computer's own screen live
+//!   control: off                            # and drive it (mouse and keys); needs `watch: on`
 //! ```
 //!
 //! Devices: no file, `devices: none`, an unreadable or untrusted file, or any mistake in the section all mean no devices.
@@ -383,6 +386,54 @@ impl Jobs {
     }
 }
 
+/* ---------- screen: whether this computer's own screen may be watched live, and driven ---------- */
+
+/// The `screen:` section (docs/STREAMS.md step 4, D3). Both off unless the file says so: no file, no section, a file
+/// the node can't trust, or any mistake in the section all mean off.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Screen { pub watch: bool, pub control: bool }
+
+/// Reads the `screen:` section. Strict: only `watch` and `control`, each `on` or `off`, once; `control: on` needs
+/// `watch: on`; `screen: off` is the same as no section.
+pub fn parse_screen(text: &str) -> Result<Screen, String> {
+    let (mut sc, mut inside, mut seen) = (Screen::default(), false, false);
+    let mut keys: BTreeSet<String> = BTreeSet::new();
+    for raw in text.lines() {
+        let line = raw.split(" #").next().unwrap_or("");
+        let line = if line.trim_start().starts_with('#') { "" } else { line };
+        if line.trim().is_empty() { continue; }
+        if !(line.starts_with(' ') || line.starts_with('\t')) {
+            let (k, v) = line.split_once(':').map(|(k, v)| (k.trim(), v.trim())).unwrap_or((line.trim(), ""));
+            if k == "watch" || k == "control" { return Err(format!("{k}: belongs under screen:, indented")); }
+            inside = k == "screen";
+            if inside {
+                if seen { return Err("screen: appears twice".into()); }
+                seen = true;
+                if v == "off" || v == "none" { inside = false; } else if !v.is_empty() { return Err(format!("screen: {v:?}: write `screen: off` or a section below it")); }
+            }
+            continue;
+        }
+        if !inside { continue; }
+        let (k, v) = line.trim().split_once(':').ok_or_else(|| format!("{:?} should be `setting: on` or `off`", line.trim()))?;
+        let (k, v) = (k.trim(), v.trim());
+        if !keys.insert(k.to_string()) { return Err(format!("{k}: appears twice under screen:")); }
+        let on = match v { "on" => true, "off" => false, _ => return Err(format!("{k}: {v:?} should be on or off")) };
+        match k { "watch" => sc.watch = on, "control" => sc.control = on, _ => return Err(format!("{k:?} isn't a screen setting (watch, control)")) }
+    }
+    if sc.control && !sc.watch { return Err("control: on needs watch: on".into()); }
+    Ok(sc)
+}
+
+/// This computer's screen switches now, or why they're off when the file couldn't be used.
+pub fn load_screen() -> (Screen, Option<String>) {
+    let p = path();
+    let Ok(text) = std::fs::read_to_string(&p) else { return (Screen::default(), None) };
+    let parsed = parse_screen(&text);
+    if matches!(parsed, Ok(Screen { watch: false, .. })) { return (Screen::default(), None); }
+    if let Err(why) = trusted(&p) { return (Screen::default(), Some(why)); }
+    match parsed { Ok(s) => (s, None), Err(why) => (Screen::default(), Some(format!("the screen: section of {} has a mistake ({why}), so the screen is off", p.display()))) }
+}
+
 /// What the network of a job's sandbox is. Not set in the ceiling: it is always this (sandbox.rs).
 pub const NETWORK: &str = "network: each sandbox gets a host-only network of its own, no DNS, and only this node's broker to talk to, which passes on just what the job's grants allow, through the Gate (cli jobs get no network at all); no LAN and no direct internet, and the ceiling can't open either; jobs wait until a check finds none of this computer's own services reachable from a sandbox";
 
@@ -399,7 +450,13 @@ pub fn status_line() -> String {
         (None, false) => format!("devices: {} (pavilion-node devices status)", c.devices.capabilities.iter().cloned().collect::<Vec<_>>().join(", ")),
     };
     let file = if path().exists() { path().display().to_string() } else { format!("no file at {}", path().display()) };
-    format!("ceiling ({file}): {jobs} · {NETWORK} · {devices}")
+    let screen = match load_screen() {
+        (_, Some(p)) => format!("screen: off ({p})"),
+        (Screen { watch: true, control: true }, None) => "screen: owners may watch and drive it".into(),
+        (Screen { watch: true, .. }, None) => "screen: owners may watch it".into(),
+        _ => "screen: off".into(),
+    };
+    format!("ceiling ({file}): {jobs} · {NETWORK} · {devices} · {screen}")
 }
 
 /// Minutes after midnight, this computer's local time.
@@ -492,7 +549,8 @@ mod tests {
         let text = include_str!("../macos/ceiling.example");
         assert_eq!(parse_jobs(text).unwrap(), None);
         let at = text.find("\n#jobs:").unwrap() + 1;
-        let on = format!("{}{}", &text[..at], text[at..].lines().map(|l| l.strip_prefix('#').unwrap_or(l)).collect::<Vec<_>>().join("\n"));
+        let end = text.find("\n# This Mac's own screen").unwrap_or(text.len()); // the screen: section after it has its own test
+        let on = format!("{}{}", &text[..at], text[at..end].lines().map(|l| l.strip_prefix('#').unwrap_or(l)).collect::<Vec<_>>().join("\n"));
         let j = parse_jobs(&on).unwrap().unwrap();
         assert_eq!(j.kinds, Some(set(&["agent", "command", "media"])));
         assert!(j.allows_image("pavilion-dev:1").is_ok() && j.allows_image("docker.io/library/alpine:3.22").is_err());
@@ -604,6 +662,20 @@ mod tests {
         println!("{line}");
         assert!(line.starts_with("ceiling (no file at /nonexistent/pavilion-ceiling): job kinds: all · images: "), "{line}");
         assert!(!line.contains("images: any"), "{line}");
-        assert!(line.contains(NETWORK) && line.ends_with("devices: none"));
+        assert!(line.contains(NETWORK) && line.contains("devices: none · ") && line.ends_with("screen: off"));
+    }
+
+    #[test]
+    fn the_screen_is_off_unless_the_file_says_so() {
+        assert_eq!(parse_screen(""), Ok(Screen::default()));
+        assert_eq!(parse_screen("devices: none\n"), Ok(Screen::default()));
+        assert_eq!(parse_screen("screen:\n  watch: on\n"), Ok(Screen { watch: true, control: false }));
+        assert_eq!(parse_screen("screen:\n  watch: on   # mine\n  control: on\njobs: none\n"), Ok(Screen { watch: true, control: true }));
+        assert_eq!(parse_screen("screen: off\n"), Ok(Screen::default()));
+        for bad in ["screen:\n  control: on\n", "screen:\n  watch: yes\n", "screen:\n  watch: on\n  watch: on\n", "screen:\n  look: on\n", "watch: on\n", "screen: on\n", "screen:\n  watch: on\nscreen:\n  watch: on\n"] {
+            assert!(parse_screen(bad).is_err(), "{bad}");
+        }
+        // The example file has it commented out: off.
+        assert_eq!(parse_screen(include_str!("../macos/ceiling.example")), Ok(Screen::default()));
     }
 }

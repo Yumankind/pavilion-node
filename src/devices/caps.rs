@@ -212,8 +212,7 @@ impl BleItem {
 /// environmental sensing, battery.
 pub fn reading(characteristic: &str, bytes: &[u8]) -> Value {
     let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    let c = characteristic.to_ascii_lowercase();
-    let parsed = (c.len() == 36 && c.starts_with("0000") && c.ends_with("-0000-1000-8000-00805f9b34fb")).then(|| super::standards::gatt::decode(&c[4..8], bytes)).flatten();
+    let parsed = super::standards::gatt::decode_characteristic(characteristic, bytes);
     json!({ "hex": hex, "parsed": parsed })
 }
 

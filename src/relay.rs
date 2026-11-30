@@ -249,7 +249,7 @@ impl Registry {
         m.insert(id.to_string(), cancel);
         Some(Slot(self.clone(), id.to_string()))
     }
-    #[cfg(test)]
+    /// Calls running now (the monitor on this computer shows the count, monitor.rs).
     pub fn running(&self) -> usize { self.m.lock().unwrap().len() }
     /// `model.cancel` from the Gate.
     pub fn cancel(&self, id: &str, why: &str) -> bool {

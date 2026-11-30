@@ -22,7 +22,8 @@
 //! each envelope. The broker counts the tokens of every call it makes on the slot from the provider's own `usage`, as
 //! the answer passes: at 80% it warns the pavilion, at a turn's budget it refuses the turn's next call and the pavilion
 //! stops the job, at the day's budget the slot rests until midnight UTC. Today's count is in the slot's report
-//! (`used_today`, `used_day`); the label and the state are still all the pavilion learns about the account.
+//! (`used_today`, `used_day`), and so is the plan's own usage as the provider's answers said it (`plan`, plan_usage.rs:
+//! percentages and reset times); about the account itself the pavilion still learns only the label and the state.
 //!
 //! Phase 0 keeps a Claude slot's token in `accounts.json` beside the node's key, and a Codex or Gemini slot's sign-in in
 //! its own folder (`slots/<id>/`, 0700) beside it, all readable only by this user, as the key is; the Keychain (and the
@@ -75,6 +76,9 @@ pub struct Slot {
     pub tokens_today: u64,
     #[serde(default)]
     pub tokens_day: String,
+    /// The plan's own usage as the provider's last answer said it (plan_usage.rs): percentages and reset times only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<crate::plan_usage::Reading>,
 }
 
 /// A slot's token budgets for one job (WORK-ROUTING §12): per turn and per day (UTC); `None` for none.
@@ -123,6 +127,7 @@ pub fn report(slots: &[Slot], in_use: &HashMap<String, String>, now: u64) -> Val
         "slot": s.id, "harness": s.harness, "label": s.label, "state": state_of(s, in_use.contains_key(&s.id), now),
         "limited_until": s.limited_until.filter(|u| *u > now), "last_used_at": s.last_used_at, "last_limited_at": s.last_limited_at,
         "used_today": if s.tokens_day == today { s.tokens_today } else { 0 }, "used_day": today,
+        "plan": s.plan.as_ref().map(crate::plan_usage::report),
     })).collect())
 }
 
@@ -208,6 +213,8 @@ pub fn door_for(slot: &str, job: &str) -> Option<SlotDoor> { door(slot).map(|d| 
 #[derive(Default)]
 pub struct TokenTap { line: String, whole: Vec<u8>, seen: [u64; 4] }
 impl TokenTap {
+    /// The answer's first MB, as it passed: a Gemini quota answer is read from it (plan_usage.rs).
+    pub fn body(&self) -> &[u8] { &self.whole }
     pub fn feed(&mut self, b: &[u8]) {
         if self.whole.len() < 1 << 20 { self.whole.extend_from_slice(&b[..b.len().min((1 << 20) - self.whole.len())]); }
         self.line.push_str(&String::from_utf8_lossy(b));
@@ -295,6 +302,10 @@ pub fn limited(slot: &str, until_ms: Option<u64>) {
 pub fn used(slot: &str) {
     let now = now_ms();
     let _ = change(|v| { if let Some(s) = v.iter_mut().find(|s| s.id == slot) { s.last_used_at = Some(now); if s.limited_until.is_some_and(|u| u <= now) { s.limited_until = None; } } Ok(()) });
+}
+/// The provider's answer said how much of the plan is used (plan_usage.rs): kept as the slot's latest reading.
+pub fn plan_read(slot: &str, r: crate::plan_usage::Reading) {
+    let _ = change(|v| { if let Some(s) = v.iter_mut().find(|s| s.id == slot) { s.plan = Some(crate::plan_usage::merge(s.plan.as_ref(), r)); } Ok(()) });
 }
 /// The provider refused the token (401): signed out until the person signs in again here.
 pub fn signed_out(slot: &str) {

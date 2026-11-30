@@ -67,7 +67,7 @@ pub async fn body_capped(r: reqwest::Response, max: usize, what: &str) -> Result
 }
 
 /// Text from a device, cleaned for an agent: no control characters, at most `n` characters.
-pub fn clean(s: &str, n: usize) -> String { s.chars().filter(|c| !c.is_control()).take(n).collect() }
+pub use pavilion_standards::text::clean;
 
 /// Unix seconds of an ISO 8601 / RFC 3339 time (`2026-11-13T09:30:00.123+00:00`, `…Z`). None if it isn't one.
 pub fn unix_time(s: &str) -> Option<u64> {

@@ -211,16 +211,33 @@ fn capabilities(gpus: &Value, tools: &Value, models: &Value, sandboxes: &Value, 
     c.sort(); c.dedup(); c
 }
 
+/// What the hardware adds for placement (§17): phones, emulators, cameras, printers, a dev board on a serial port.
+fn hardware_capabilities(hw: &Value) -> Vec<String> {
+    let mut c = vec![];
+    let has = |k: &str| hw["phones"][k].as_array().is_some_and(|a| !a.is_empty());
+    if has("ios_simulators") { c.push("ios-sim".to_string()); }
+    if has("ios_devices") { c.push("ios-device".into()); }
+    if has("android_emulators") { c.push("android-emu".into()); }
+    if has("android_devices") { c.push("android-device".into()); }
+    if hw["peripherals"]["cameras"].as_array().is_some_and(|a| !a.is_empty()) { c.push("camera".into()); }
+    if hw["peripherals"]["printers"].as_array().is_some_and(|a| !a.is_empty()) { c.push("printer".into()); }
+    if hw["usb"].as_array().is_some_and(|a| a.iter().any(|d| d["kind"] == "dev-board" || d["kind"] == "serial")) { c.push("usb-serial".into()); }
+    c
+}
+
 pub async fn collect() -> Value {
     let s = crate::guard::sample();
     let limits = crate::guard::Limits::defaults(&s);
     let (g, t, sb) = (gpus(), tools(), sandboxes());
+    let hw = tokio::task::spawn_blocking(crate::hardware::collect).await.unwrap_or(Value::Null);
+    let caps_hw = hardware_capabilities(&hw);
     let cfg = crate::state::config();
     let runtimes = model_runtimes(&crate::relay::Bases::from_config(&cfg)).await;
     let m = local_models(&runtimes);
     let relay = crate::relay::settings_from(&cfg);
     let agent = crate::agent::resolved().await;
     let harnesses: Vec<&str> = agent.as_ref().map(|(_, h)| h.clone()).unwrap_or_default();
+    let mut caps = capabilities(&g, &t, &m, &sb, &harnesses); caps.extend(caps_hw); caps.sort(); caps.dedup();
     json!({
         "os": os(), "cpu": cpu(),
         "memory_mib": s.mem_total_mib,
@@ -231,7 +248,7 @@ pub async fn collect() -> Value {
         // The model relay (relay.rs): the runtimes' raw answers, and what the owner allows on this machine.
         "model_runtimes": runtimes,
         "model_relay": { "on": relay.on, "slots": relay.slots, "offered": relay.only },
-        "capabilities": capabilities(&g, &t, &m, &sb, &harnesses),
+        "capabilities": caps,
         "agent_image": agent.as_ref().map(|(i, _)| json!(i)).unwrap_or(Value::Null),
         "slots": { "vm_budget_mib": limits.vm_budget_mib(&s), "small_1gib": crate::guard::slots(&s, &limits, 1024), "large_3gib": crate::guard::slots(&s, &limits, 3072),
                    "small_now": crate::guard::slots_now(&s, &limits, 1024, 0), "large_now": crate::guard::slots_now(&s, &limits, 3072, 0), "vm_storage": s.storage,
@@ -247,7 +264,32 @@ pub async fn collect() -> Value {
         // This node sends live lines (live.rs): until this connection's first one, the router places nothing here.
         "live_lines": 1,
         "node": env!("CARGO_PKG_VERSION"),
+        // Since 0.2.2 (docs/MACHINES.md §4): swap, uptime and load; phones, simulators and developer tools; cameras and
+        // printers; USB devices; disks; network links. Models and kinds only (hardware.rs). The software list and LAN
+        // devices are their own messages (software.rs, lan.rs).
+        "swap": { "total_mib": s.swap_total_mib, "used_mib": s.swap_used_mib }, "memory_free_pct": s.mem_free_pct,
+        "phones": hw["phones"], "dev_tools": hw["dev_tools"], "peripherals": hw["peripherals"], "usb": hw["usb"], "disks": hw["disks"],
+        "network": hw["network"], "uptime_s": hw["uptime_s"], "load": hw["load"],
+        // Since 0.2.2: which simulator and emulator actions this machine takes (sims.rs, MACHINES.md §4d; config.json can switch them off).
+        "sim_actions": crate::sims::report(&cfg),
     })
+}
+
+/// `pavilion-node inventory [software|lan]`: exactly what goes to the pavilion. Nothing is sent from here.
+pub async fn cli(what: Option<&str>) -> anyhow::Result<()> {
+    match what {
+        None => {
+            println!("{}", serde_json::to_string_pretty(&collect().await)?);
+            eprintln!("(the software list goes as its own message: pavilion-node inventory software; devices on the network: pavilion-node inventory lan)");
+        }
+        Some("software") => println!("{}", serde_json::to_string_pretty(&tokio::task::spawn_blocking(crate::software::collect).await?)?),
+        Some("lan") => match crate::lan::collect().await {
+            Some(v) => println!("{}", serde_json::to_string_pretty(&v)?),
+            None => println!("Off. Devices on this network are listed only when you switch it on here: \"lan_discovery\": \"on\" in config.json (passive: the neighbour table and Bonjour, no scanning)."),
+        },
+        Some(x) => anyhow::bail!("pavilion-node inventory [software|lan], not {x}"),
+    }
+    Ok(())
 }
 
 #[cfg(test)]

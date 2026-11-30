@@ -98,12 +98,20 @@ growing {} MiB/min is amber, {} MiB/min while high is red", self.swap_high_pct, 
     }
 }
 
+/// Development and test builds only: `PAVILION_DISK_FLOOR_MIB` sets the free-disk floor, so an end-to-end suite can run
+/// a real node on a nearly full build disk (gate/test/e2e/streams-e2e.mjs). A release ignores it, as it ignores
+/// `PAVILION_CEILING` (ceiling.rs): anything that can set the environment must not be able to lower the guard.
+fn test_disk_floor() -> Option<u64> {
+    if !cfg!(debug_assertions) { return None; }
+    std::env::var("PAVILION_DISK_FLOOR_MIB").ok()?.parse().ok().filter(|&m: &u64| m >= 1024)
+}
+
 impl Limits {
     pub fn defaults(s: &Sample) -> Limits {
         Limits {
             owner_reserve_mib: (s.mem_total_mib / 4).max(4096),
             os_reserve_mib: 2048,
-            disk_floor_mib: (s.disk_total_mib / 20).max(10 * 1024),
+            disk_floor_mib: test_disk_floor().unwrap_or((s.disk_total_mib / 20).max(10 * 1024)),
             swap: SwapRule::default(),
         }
     }

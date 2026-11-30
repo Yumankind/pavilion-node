@@ -168,7 +168,7 @@ pub fn start_args(rt: &Runtime, name: &str, net: Option<&str>, work: &Path, j: &
         }
     }
     a.extend(s(&["--read-only", "--tmpfs", "/tmp", "--label", &format!("pavilion.job={}", j.job), "--label", &format!("pavilion.project={}", j.project),
-        "--entrypoint", "sleep", &j.image, &(j.timeout_s + 120).to_string()]));
+        "--label", &sandbox::node_label(), "--entrypoint", "sleep", &j.image, &(j.timeout_s + 120).to_string()]));
     a
 }
 /// `exec -w /work <name> <command> <argv…>`: an array to the program, never `sh -c`.

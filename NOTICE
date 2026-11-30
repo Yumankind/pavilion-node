@@ -2,3 +2,9 @@ pavilion-node
 Copyright 2026 Yumankind
 
 This product includes software developed at Yumankind.
+
+H.264 for sandbox streams (docs/STREAMS.md step 7) uses Cisco's openh264 binary. It is not part of this product: the
+node downloads it from Cisco to this computer only when its owner switches it on (`pavilion-node h264 on`), and the
+owner can switch it off again (`pavilion-node h264 off`).
+OpenH264 Video Codec provided by Cisco Systems, Inc.
+Cisco's licence for it, which applies to its use: licenses/openh264-BINARY_LICENSE.txt (also `pavilion-node h264 license`).

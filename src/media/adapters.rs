@@ -73,6 +73,9 @@ pub trait Adapter: Sync {
     fn timeout_s(&self, _p: &Plan, manifest: u64) -> u64 { manifest }
     /// The server this runner keeps (resident.rs), if it's one.
     fn resident(&self) -> Option<&'static str> { None }
+    /// The voice worker that keeps its model loaded between jobs (warm.rs), if it has one here: other voice models don't
+    /// unload it, and a job finding it loaded needs no new memory.
+    fn warm(&self) -> Option<&'static str> { None }
     /// A run that isn't a list of commands (a job sent to a server); when given, `steps` isn't used.
     fn custom<'a>(&'a self, _p: &'a Plan, _ctl: &'a super::Ctl, _deadline: std::time::Instant) -> Option<BoxFuture<'a, Result<Option<Value>, super::Stop>>> { None }
 }
@@ -272,6 +275,30 @@ impl Adapter for Kokoro {
             "--speed".into(), format!("{speed:.2}"), "--output_path".into(), Plan::s(&p.out), "--file_prefix".into(), "speech".into(), "--audio_format".into(), "wav".into(), "--join_audio".into()]])
     }
     fn finish(&self, p: &Plan) -> Result<Option<Value>, String> { one_wav(p, "speech") }
+    fn warm(&self) -> Option<&'static str> { cfg!(target_os = "macos").then_some("kokoro") }
+    fn custom<'a>(&'a self, p: &'a Plan, ctl: &'a super::Ctl, deadline: std::time::Instant) -> Option<BoxFuture<'a, Result<Option<Value>, super::Stop>>> {
+        let spec = warm_spec(p, "kokoro", "mlx_audio.tts.generate")?;
+        Some(Box::pin(async move {
+            let text = p.prompt();
+            if text.trim().is_empty() { return Err(super::Stop::Failed("there's no text to speak".into())); }
+            let voice = Self::voice(p);
+            let lang = if voice.starts_with('b') { "b" } else { "a" };
+            let speed = p.param("speed").as_f64().unwrap_or(1.0).clamp(0.5, 2.0);
+            super::warm::call(spec, &json!({ "text": text, "voice": voice, "lang": lang, "speed": speed, "out": Plan::s(&p.out) }), ctl, deadline).await?;
+            self.finish(p).map_err(super::Stop::Failed)
+        }))
+    }
+}
+
+/// A voice model's worker kept loaded (warm.rs), on a Mac: its tool environment's python, the model by its repo, and
+/// the runner's own offline environment with the model cache its weights are in.
+fn warm_spec(p: &Plan, kind: &'static str, program: &str) -> Option<super::warm::Spec> {
+    if !cfg!(target_os = "macos") { return None; }
+    let python = super::warm::tool_python(p.bins.get(program)?)?;
+    let model = p.model_ref().ok()?;
+    // …/hub/models--org--name/snapshots/<revision>
+    let hub = p.weights.as_ref().and_then(|w| w.ancestors().nth(3)).map(Path::to_path_buf);
+    Some(super::warm::Spec { kind, python, model, env: super::runner_env(p, hub.as_deref()) })
 }
 
 /// mlx-audio writes <prefix>.wav, or <prefix>_000.wav and on: one file is renamed to <prefix>.wav, several kept in order.
@@ -341,6 +368,21 @@ impl Adapter for MlxWhisper {
     fn finish(&self, p: &Plan) -> Result<Option<Value>, String> { merge_parts(p) }
     // Three times the recording plus half a minute, between one minute and half an hour.
     fn timeout_s(&self, p: &Plan, _manifest: u64) -> u64 { transcribe_timeout(p) }
+    fn warm(&self) -> Option<&'static str> { cfg!(target_os = "macos").then_some("whisper") }
+    fn custom<'a>(&'a self, p: &'a Plan, ctl: &'a super::Ctl, deadline: std::time::Instant) -> Option<BoxFuture<'a, Result<Option<Value>, super::Stop>>> {
+        let spec = warm_spec(p, "whisper", "mlx_whisper")?;
+        Some(Box::pin(async move {
+            let task = p.param("task").as_str().filter(|t| *t == "translate").unwrap_or("transcribe");
+            for (i, (chunk, _)) in p.chunks.iter().enumerate() {
+                let mut j = json!({ "audio": Plan::s(chunk), "out": Plan::s(&p.work.join("parts").join(format!("part-{i:03}.json"))), "task": task });
+                if let Some(l) = p.inputs["language"].as_str() { j["language"] = json!(l); }
+                let hint = p.prompt();
+                if !hint.is_empty() { j["prompt"] = json!(hint); }
+                super::warm::call(spec.clone(), &j, ctl, deadline).await?;
+            }
+            self.finish(p).map_err(super::Stop::Failed)
+        }))
+    }
 }
 
 /// Joins the transcript of each piece (parts/part-NNN.json: `text`, and `segments` or `sentences` with start/end) into

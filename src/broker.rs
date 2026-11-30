@@ -47,9 +47,15 @@ pub struct Broker {
 }
 
 /// Counts one slot call's tokens when its answer ends (WORK-ROUTING §12), and sends the budget reports that are due.
-struct Meter { tap: crate::accounts::TokenTap, door: Arc<crate::accounts::SlotDoor>, job: String }
+/// `quota`: the answer is the Gemini CLI's own `retrieveUserQuota`, read for the plan's usage when it ends (plan_usage.rs).
+struct Meter { tap: crate::accounts::TokenTap, door: Arc<crate::accounts::SlotDoor>, job: String, quota: bool }
 impl Drop for Meter {
     fn drop(&mut self) {
+        if self.quota {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+            if let Some(r) = crate::plan_usage::from_gemini_quota(self.tap.body(), now) { crate::accounts::plan_read(&self.door.slot, r); }
+            return;
+        }
         let n = self.tap.total();
         if n == 0 { return; }
         for m in crate::accounts::count(&self.door, n) { crate::live::report(&self.job, m); }
@@ -367,7 +373,8 @@ impl Broker {
     /// refreshed here first when it is near its end), straight to the provider. Only that provider's exact model calls
     /// (slot_auth.rs `allowed`), on its one host: never a token, profile, usage or history endpoint, and never another
     /// provider's. The reply's status, the provider's own rate-limit headers and a 429's own error say whether the slot
-    /// is now limited or signed out (accounts.rs); nothing else is read.
+    /// is now limited or signed out (accounts.rs); the same headers, and the Gemini CLI's own quota answer, say how much
+    /// of the plan is used (plan_usage.rs: percentages and resets only); each answer's `usage` is counted. Nothing else.
     async fn slot_call(&self, req: Request<Incoming>, p: &'static crate::slot_auth::Provider, host: &str, rest: &str, query: &str) -> Response<Body> {
         use crate::slot_auth::{allowed, allowed_words, credential, AuthErr};
         let Some(door) = self.slot.as_ref() else { return text(StatusCode::FORBIDDEN, "Blocked by the node: this job has no account slot.\n".into()) };
@@ -444,6 +451,10 @@ impl Broker {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
         let mut out = Response::builder().status(status);
         for (k, v) in res.headers() { if !["connection", "transfer-encoding", "content-length", "set-cookie"].contains(&k.as_str()) { out = out.header(k, v); } }
+        // The plan's own usage, from the same answer's rate-limit headers (plan_usage.rs): percentages and resets only.
+        if let Some(r) = crate::plan_usage::from_headers(p.harness, res.headers().iter().filter_map(|(k, v)| v.to_str().ok().map(|v| (k.as_str(), v))), now) {
+            crate::accounts::plan_read(&door.slot, r);
+        }
         if let Some(l) = crate::live::limit_from(status, res.headers().iter().filter_map(|(k, v)| v.to_str().ok().map(|v| (k.as_str(), v)))) {
             // A Codex or Gemini 429 says its reset in its own error: read that (64 KB at most), and pass it on unchanged.
             let mut err = Vec::new();
@@ -469,7 +480,8 @@ impl Broker {
             crate::accounts::used(&door.slot);
         }
         // The tokens are counted from the answer's own usage as it passes, and added up when it ends (or is dropped).
-        let mut meter = Meter { tap: crate::accounts::TokenTap::default(), door: door.clone(), job: self.job.clone() };
+        let quota = p.harness == "gemini-cli" && rest == "/v1internal:retrieveUserQuota" && status == 200;
+        let mut meter = Meter { tap: crate::accounts::TokenTap::default(), door: door.clone(), job: self.job.clone(), quota };
         let stream = futures_util::StreamExt::map(res.bytes_stream(), move |r| { if let Ok(b) = &r { meter.tap.feed(b); } r }).map_ok(Frame::data).map_err(std::io::Error::other);
         out.body(BodyExt::boxed(StreamBody::new(stream))).unwrap()
     }
@@ -976,7 +988,10 @@ mod tests {
                     let Ok((stream, _)) = up.accept().await else { break };
                     tokio::spawn(async move {
                         let svc = hyper::service::service_fn(|_req: Request<Incoming>| async move {
+                            let reset = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 3600).to_string();
                             Ok::<_, std::convert::Infallible>(Response::builder().status(200).header("content-type", "application/json")
+                                .header("anthropic-ratelimit-unified-status", "allowed").header("anthropic-ratelimit-unified-5h-utilization", "0.25")
+                                .header("anthropic-ratelimit-unified-5h-reset", reset).header("anthropic-ratelimit-unified-7d-utilization", "0.6")
                                 .body(Full::new(Bytes::from(r#"{"type":"message","content":[],"usage":{"input_tokens":500,"output_tokens":100,"cache_read_input_tokens":300}}"#))).unwrap())
                         });
                         let _ = hyper::server::conn::http1::Builder::new().serve_connection(hyper_util::rt::TokioIo::new(stream), svc).await;
@@ -1004,6 +1019,11 @@ mod tests {
             assert!(seen[2].1.contains("per-turn token budget is used (1800 of 1000)") && !seen[2].1.contains("429") && !seen[2].1.to_lowercase().contains("rate"), "{seen:?}");
             assert_eq!(crate::accounts::current()[0]["used_today"], 1800);
             assert_eq!(crate::accounts::current()[0]["state"], "ready", "a spent turn is the turn's, not the slot's");
+            // The plan's own usage, from the same answers' headers (plan_usage.rs): percentages and resets, nothing else.
+            let plan = &crate::accounts::current()[0]["plan"];
+            assert_eq!((plan["status"].as_str(), plan["windows"][0]["window"].as_str(), plan["windows"][0]["used_pct"].as_f64()), (Some("allowed"), Some("PT5H"), Some(25.0)), "{plan}");
+            assert_eq!((plan["windows"][1]["window"].as_str(), plan["windows"][1]["used_pct"].as_f64(), plan["windows"][1]["resets_at"].is_null()), (Some("P7D"), Some(60.0), true), "{plan}");
+            assert!(plan["windows"][0]["resets_at"].as_str().is_some_and(|t| t.ends_with('Z')) && !plan.to_string().contains(FAKE), "{plan}");
             task.abort();
             crate::accounts::clear_budget("job_budget");
         }));
@@ -1039,7 +1059,12 @@ mod tests {
                             (r.status(429).header("content-type", "application/json"), if kind == "codex" { r#"{"error":{"type":"usage_limit_reached","plan_type":"plus","resets_at":4102444800}}"#.to_string() }
                                 else { r#"[{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"120s"}]}}]"#.to_string() })
                         } else if body.contains("expired") { (r.status(401), String::new()) }
-                        else if kind == "codex" { (r.status(200).header("content-type", "text/event-stream"), "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":700,\"output_tokens\":50}}}\n\n".into()) }
+                        else if kind == "codex" { (r.status(200).header("content-type", "text/event-stream").header("x-codex-primary-used-percent", "40").header("x-codex-primary-window-minutes", "300")
+                            .header("x-codex-secondary-used-percent", "12").header("x-codex-secondary-window-minutes", "10080"), "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":700,\"output_tokens\":50}}}\n\n".into()) }
+                        else if path.ends_with(":retrieveUserQuota") {
+                            let t = crate::slot_auth::rfc3339(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64 + 3_600_000);
+                            (r.status(200).header("content-type", "application/json"), serde_json::json!({ "buckets": [{ "modelId": "gemini-2.5-pro", "remainingFraction": 0.3, "resetTime": t, "tokenType": "REQUESTS" }] }).to_string())
+                        }
                         else { (r.status(200), "data: {\"response\":{\"usageMetadata\":{\"promptTokenCount\":300,\"candidatesTokenCount\":20,\"thoughtsTokenCount\":5}}}\n\n".into()) };
                         Ok::<_, std::convert::Infallible>(r.body(Full::new(Bytes::from(out))).unwrap())
                     } });
@@ -1087,6 +1112,8 @@ mod tests {
             let kept = std::fs::read_to_string(crate::slot_auth::codex_auth(&crate::accounts::home_of(&id))).unwrap();
             assert!(kept.contains("rt-refreshed") && !kept.contains("rt-fake-original"), "the refreshed sign-in is kept on the host");
             assert_eq!(crate::accounts::current()[0]["used_today"], 750, "Codex's own usage counted");
+            let plan = &crate::accounts::current()[0]["plan"];
+            assert_eq!((plan["windows"][0]["window"].as_str(), plan["windows"][0]["used_pct"].as_f64(), plan["windows"][1]["window"].as_str()), (Some("PT5H"), Some(40.0), Some("P7D")), "{plan}");
             // Fresh now: the next call doesn't refresh again.
             let r = c.get(format!("{base}/models?client_version=0.153.4")).send().await.unwrap();
             assert_eq!(r.status(), 200);
@@ -1148,11 +1175,19 @@ mod tests {
             assert!(log[0].starts_with("POST /token") && log[0].contains("grant_type=refresh_token") && log[0].contains("client_secret=fake-secret") && log[0].contains("refresh_token=1%2F%2Ffake-refresh"), "{log:?}");
             assert!(log[1].starts_with("POST /v1internal:streamGenerateContent?alt=sse") && log[1].contains("authorization=Bearer ya29.refreshed") && !log[1].contains("placeholder"), "{log:?}");
             assert_eq!(crate::accounts::current()[0]["used_today"], 325);
+            // The Gemini CLI's own quota call passes, and its answer is the plan's reading (one window per model); it
+            // counts no tokens.
+            let r = c.post(format!("{base}/v1internal:retrieveUserQuota")).body(r#"{"project":"p"}"#).send().await.unwrap();
+            assert_eq!(r.status(), 200); let _ = r.text().await;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let plan = &crate::accounts::current()[0]["plan"];
+            assert_eq!((plan["windows"][0]["model"].as_str(), plan["windows"][0]["used_pct"].as_f64(), plan["windows"][0]["window"].is_null()), (Some("gemini-2.5-pro"), Some(70.0), true), "{plan}");
+            assert_eq!(crate::accounts::current()[0]["used_today"], 325);
             for (m, path) in [("POST", "/v1internal:onboardUser"), ("POST", "/v1internal:recordCodeAssistMetrics"), ("GET", "/v1internal:generateContent"), ("POST", "/v1beta/models/gemini-2.5-pro:generateContent")] {
                 let r = c.request(m.parse().unwrap(), format!("{base}{path}")).body("{}").send().await.unwrap();
                 assert_eq!(r.status(), 403, "{m} {path}");
             }
-            assert_eq!(seen.lock().unwrap().len(), 2);
+            assert_eq!(seen.lock().unwrap().len(), 3, "the refresh, the model call and the quota call; none of the refused ones");
             let r = c.post(format!("{base}/v1internal:generateContent")).body(r#"{"spent":1}"#).send().await.unwrap();
             assert_eq!(r.status(), 429);
             let st = crate::accounts::current();

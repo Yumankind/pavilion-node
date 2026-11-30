@@ -10,9 +10,13 @@
 //!   pavilion-node login claude|codex   the same as `accounts add` (it says so): the vault path for plan logins is
 //!                             retired (onboard.rs, ONBOARDING §6)
 //!   pavilion-node run         stay connected; run jobs in fresh sandboxes; guard memory and disk; host the Steward and orchestrators (roles.rs)
-//!   pavilion-node inventory   print exactly what this machine reports
+//!   pavilion-node inventory [software|lan]   print exactly what this machine reports (its software list and LAN devices go separately)
 //!   pavilion-node guard       memory, disk, level and slots right now
 //!   pavilion-node status      which pavilion this machine belongs to
+//!   pavilion-node status --json [--follow]   everything this computer does for the pavilion, as JSON, read only:
+//!                             VMs, work, guard, CPU, memory, drives, network, Gate link (monitor.rs, MACHINES.md §5d)
+//!   pavilion-node top         the same, live in the terminal
+//!   pavilion-node monitor     macOS: the same in a window and the menu bar (Pavilion Monitor.app, inside Pavilion Node.app)
 //!   pavilion-node storage [folder]   where VM images and disks live, e.g. a folder on an external drive
 //!   pavilion-node models …    the media model catalog, where models live, add and verify one (media/store.rs)
 //!   pavilion-node wsl …       Windows: install, check or remove the WSL distro jobs run in (sandbox/wsl.rs)
@@ -23,26 +27,40 @@
 //!   pavilion-node devices status|history|scan …   device actions on this computer (devices/, docs/DEVICES.md)
 //!   pavilion-node bridge add <broker> … | code | status | run | remove   a LAN broker's plugs and sensors as connected
 //!                             devices, with this machine as their gateway (bridge.rs, docs/IOT.md step 6)
+//!   pavilion-node h264 on|off|status|license   Cisco's openh264 for H.264 sandbox streams, downloaded from Cisco
+//!                             only when the owner switches it on (openh264.rs, docs/STREAMS.md step 7)
 mod accounts;
 mod bridge;
 mod mqtt_ws;
 mod agent;
 mod broker;
+mod bzip2;
 mod ceiling;
 mod cli;
 mod devices;
 mod guard;
+mod hardware;
 mod inventory;
+mod lan;
+mod probe;
+mod software;
 mod link;
 mod live;
 mod media;
+mod monitor;
 mod onboard;
+mod openh264;
+mod plan_usage;
 mod platform;
 mod project;
 mod relay;
 mod roles;
+mod rtc;
 mod sandbox;
+mod screen;
+mod stream;
 mod signing;
+mod sims;
 mod slot_auth;
 mod state;
 
@@ -62,7 +80,7 @@ async fn main() {
         "login" => onboard::login(&std::env::args().skip(2).collect::<Vec<_>>()).await,
         "accounts" => accounts::cli(&std::env::args().skip(2).collect::<Vec<_>>()).await,
         "run" => run().await,
-        "inventory" => { println!("{}", serde_json::to_string_pretty(&inventory::collect().await).unwrap()); Ok(()) }
+        "inventory" => inventory::cli(std::env::args().nth(2).as_deref()).await,
         "guard" => { guard_now(); Ok(()) }
         "storage" => storage(std::env::args().nth(2)).await,
         "exposure" => exposure().await,
@@ -71,6 +89,10 @@ async fn main() {
         "devices" => devices::cli(&std::env::args().skip(2).collect::<Vec<_>>()).await,
         "bridge" => bridge::cli(&std::env::args().skip(2).collect::<Vec<_>>()).await,
         "cli-tools" => cli::cli(&std::env::args().skip(2).collect::<Vec<_>>()),
+        "h264" => openh264::cli(&std::env::args().skip(2).collect::<Vec<_>>()).await,
+        "status" if std::env::args().skip(2).any(|a| a == "--json") => monitor::status_json(std::env::args().skip(2).any(|a| a == "--follow")).await,
+        "top" => monitor::top().await,
+        "monitor" => open_monitor(),
         "status" => state::load().map(|s| println!("{} · pavilion {} · machine {} · last event {}\n{}\n{}", s.name, s.pavilion, s.machine, s.last_seq, guard::SwapRule::configured().describe(), ceiling::status_line())),
         #[cfg(windows)]
         "wsl" => sandbox::wsl::cli(&std::env::args().skip(2).collect::<Vec<_>>()).await,
@@ -80,7 +102,7 @@ async fn main() {
         "service" => platform::service::cli(&std::env::args().skip(2).collect::<Vec<_>>()),
         #[cfg(not(windows))]
         "wsl" => Err(anyhow!("`{cmd}` is for Windows")),
-        _ => { eprintln!("usage: pavilion-node version | pause | resume | join [<CODE> [--gate <url>] | <link>] | login claude|codex | accounts [add claude <label>|disable|enable|remove <label>] | run | inventory | guard | status | storage [folder] | exposure | models [storage|add|verify] | project push|pull <project> <folder> | devices status|history|scan … | bridge add <broker>|code|status|run|remove | cli-tools [list|add|remove] | service [install|uninstall|status]{}",
+        _ => { eprintln!("usage: pavilion-node version | pause | resume | join [<CODE> [--gate <url>] | <link>] | login claude|codex | accounts [add claude <label>|disable|enable|remove <label>] | run | inventory [software|lan] | guard | status [--json [--follow]] | top | monitor | storage [folder] | exposure | models [storage|add|verify] | project push|pull <project> <folder> | devices status|history|scan … | bridge add <broker>|code|status|run|remove | cli-tools [list|add|remove] | h264 [on|off|status|license] | service [install|uninstall|status]{}",
             if cfg!(windows) { " | wsl [install <rootfs.tar>|status|remove]" } else { "" }); std::process::exit(2) }
     };
     if let Err(e) = r { eprintln!("error: {e:#}"); std::process::exit(1); }
@@ -102,6 +124,16 @@ fn pause(on: bool) -> Result<()> {
     } else {
         match std::fs::remove_file(&f) { Ok(()) => println!("Resumed: this computer takes pavilion work again."), Err(_) => println!("It wasn't paused.") }
     }
+    Ok(())
+}
+
+/// Opens the monitor window (macOS): Pavilion Monitor.app beside this binary in Pavilion Node.app. It only reads.
+fn open_monitor() -> Result<()> {
+    if !cfg!(target_os = "macos") { bail!("the monitor window is macOS only for now; `pavilion-node top` shows the same in a terminal"); }
+    let exe = std::env::current_exe()?;
+    let app = exe.parent().and_then(|d| d.parent()).map(|c| c.join("Helpers/Pavilion Monitor.app")).filter(|a| a.is_dir())
+        .ok_or_else(|| anyhow!("no Pavilion Monitor.app beside {} (it comes with Pavilion Node.app); `pavilion-node top` shows the same in a terminal", exe.display()))?;
+    if !std::process::Command::new("open").arg(&app).status()?.success() { bail!("couldn't open {}", app.display()); }
     Ok(())
 }
 

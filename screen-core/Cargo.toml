@@ -1,0 +1,9 @@
+[package]
+name = "pavilion-screen-core"
+version = "0.1.0"
+edition = "2021"
+description = "A screen's pictures for Cloud Pavilion's live streams: Xvfb's XWD screen file, tiles and our own JPEG encoder. No dependencies."
+license = "Apache-2.0"
+publish = false
+
+[dependencies]

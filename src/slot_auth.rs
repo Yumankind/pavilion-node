@@ -180,7 +180,7 @@ pub fn jwt_exp_ms(jwt: &str) -> Option<u64> {
 }
 /// ISO 8601 / RFC 3339 in UTC to the second, as Codex writes `last_refresh`.
 pub fn rfc3339(ms: u64) -> String { format!("{}:{:02}Z", crate::accounts::iso(ms), ms / 1000 % 60) }
-fn rfc3339_ms(s: &str) -> Option<u64> {
+pub(crate) fn rfc3339_ms(s: &str) -> Option<u64> {
     // 2026-11-21T10:00:00.123Z or …+00:00: enough to tell whether it is 8 days old.
     let b = s.as_bytes(); if b.len() < 19 { return None; }
     let n = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();

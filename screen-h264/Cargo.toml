@@ -1,0 +1,21 @@
+[package]
+name = "pavilion-h264"
+version = "0.1.0"
+edition = "2021"
+description = "Runs inside a Cloud Pavilion sandbox beside pavilion-screen: loads Cisco's openh264 (downloaded by the machine's owner) and turns screen frames into H.264 (docs/STREAMS.md step 7)."
+license = "Apache-2.0"
+publish = false
+
+# No dependencies, no standard library: a small dynamically linked program built with Rust's own linker (build.sh in
+# screen-guest), so the sandbox's own C library and dynamic loader can load Cisco's library for it.
+[dependencies]
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

@@ -31,10 +31,29 @@ jobs:
           if [ "${{ matrix.musl }}" = true ]; then export CC="musl-gcc"; fi
           cargo build --release --locked --target ${{ matrix.target }}
           mkdir -p out && cp "target/${{ matrix.target }}/release/${{ matrix.file }}" out/
+          # Linux: the screen guest too (screen-guest/, docs/STREAMS.md step 2), which the node copies into its sandboxes.
+          if [ "${{ matrix.musl }}" = true ]; then
+            (cd screen-guest && cargo build --release --locked --target ${{ matrix.target }})
+            arch=$(echo "${{ matrix.target }}" | cut -d- -f1)
+            cp "screen-guest/target/${{ matrix.target }}/release/pavilion-screen" "out/pavilion-screen-linux-$arch"
+            # pavilion-h264 (screen-h264/, STREAMS step 7): loads Cisco's openh264 inside a sandbox, linked by rust-lld
+            # against stand-ins for glibc's libc.so.6 and libdl.so.2 (as screen-guest/build.sh does).
+            LLD="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/rust-lld"
+            S="$PWD/h264-stub"; mkdir -p "$S"
+            case $arch in aarch64) LD_SO=/lib/ld-linux-aarch64.so.1;; x86_64) LD_SO=/lib64/ld-linux-x86-64.so.2;; esac
+            rustc --edition 2021 --crate-type lib --emit obj -C panic=abort -C relocation-model=pic --target ${{ matrix.target }} -o "$S/c.o" screen-h264/stub/stubs.rs
+            rustc --edition 2021 --crate-type lib --emit obj -C panic=abort -C relocation-model=pic --cfg dl --target ${{ matrix.target }} -o "$S/dl.o" screen-h264/stub/stubs.rs
+            "$LLD" -flavor gnu -shared -soname libc.so.6 -o "$S/libc.so.6" "$S/c.o"
+            "$LLD" -flavor gnu -shared -soname libdl.so.2 -o "$S/libdl.so.2" "$S/dl.o"
+            (cd screen-h264 && CC= RUSTFLAGS="-C linker=rust-lld -C link-self-contained=no -C target-feature=-crt-static -C relocation-model=pic \
+              -C link-arg=--dynamic-linker=$LD_SO -C link-arg=$S/libc.so.6 -C link-arg=$S/libdl.so.2 -C link-arg=-znow -C link-arg=-zrelro \
+              -C link-arg=--hash-style=both -C link-arg=--no-undefined" cargo build --release --locked --target ${{ matrix.target }})
+            cp "screen-h264/target/${{ matrix.target }}/release/pavilion-h264" "out/pavilion-h264-linux-$arch"
+          fi
           ./out/${{ matrix.file }} version || true
       - uses: actions/upload-artifact@v4
         with:
           name: pavilion-node-${{ matrix.target }}
-          path: out/${{ matrix.file }}
+          path: out/
           if-no-files-found: error
           retention-days: 14

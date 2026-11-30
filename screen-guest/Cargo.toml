@@ -1,0 +1,18 @@
+[package]
+name = "pavilion-screen"
+version = "0.1.0"
+edition = "2021"
+description = "Runs inside a Cloud Pavilion sandbox or cloud computer: reads Xvfb's screen, finds the 64x64 tiles that changed and writes them as JPEGs for a live stream (docs/STREAMS.md step 2)."
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+pavilion-screen-core = { path = "../screen-core" }
+
+# Small and static: built for Linux with musl and Rust's own linker (build.sh), copied into each sandbox by the node.
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

@@ -1,5 +1,6 @@
 #!/bin/bash
-# Builds "Pavilion Node.app": the node plus its device helper, in one signed bundle, so macOS gives camera, microphone,
+# Builds "Pavilion Node.app": the node plus its device helper and the monitor window (Contents/Helpers/Pavilion
+# Monitor.app, docs/MACHINES.md §5d), in one signed bundle, so macOS gives camera, microphone,
 # screen, Bluetooth, Local Network and location permission to "Pavilion Node" (docs/DEVICES.md §4, docs/MACHINES.md §5).
 #
 #   node/macos/build-app.sh                  build and sign (ad hoc) into $OUT (default: $CARGO_TARGET_DIR or node/target)
@@ -38,19 +39,29 @@ else
   NODE_BIN="$TARGET_DIR/$PROFILE/pavilion-node"
 fi
 
-echo "2/4 the device helper (Swift)"
+echo "2/4 the device helper and the monitor (Swift)"
 CACHE="$OUT/swift-module-cache"; mkdir -p "$CACHE"
 if [ "${UNIVERSAL:-0}" = 1 ]; then
   for arch in arm64 x86_64; do
     CLANG_MODULE_CACHE_PATH="$CACHE" swiftc -O -swift-version 5 -target "$arch-apple-macos14" -module-cache-path "$CACHE" \
-      "$NODE_DIR/macos/helper/main.swift" -o "$OUT/pavilion-devices-$arch"
+      "$NODE_DIR"/macos/helper/*.swift -o "$OUT/pavilion-devices-$arch"
   done
   lipo -create -output "$OUT/pavilion-devices" "$OUT/pavilion-devices-arm64" "$OUT/pavilion-devices-x86_64"
   rm -f "$OUT/pavilion-devices-arm64" "$OUT/pavilion-devices-x86_64"
 else
   CLANG_MODULE_CACHE_PATH="$CACHE" swiftc -O -swift-version 5 -target "$(uname -m)-apple-macos14" -module-cache-path "$CACHE" \
-    "$NODE_DIR/macos/helper/main.swift" -o "$OUT/pavilion-devices"
+    "$NODE_DIR"/macos/helper/*.swift -o "$OUT/pavilion-devices"
 fi
+
+# The monitor (macos/monitor/MonitorApp.swift): its own small app inside this one, so the node's identity, and the
+# permissions macOS gave it, stay exactly as they are. It only runs `pavilion-node status --json --follow`.
+MON_ARCHS=$([ "${UNIVERSAL:-0}" = 1 ] && echo "arm64 x86_64" || uname -m)
+for arch in $MON_ARCHS; do
+  CLANG_MODULE_CACHE_PATH="$CACHE" swiftc -O -parse-as-library -swift-version 5 -target "$arch-apple-macos14" -module-cache-path "$CACHE" \
+    "$NODE_DIR/macos/monitor/MonitorApp.swift" -o "$OUT/pavilion-monitor-$arch"
+done
+lipo -create -output "$OUT/pavilion-monitor" $(for a in $MON_ARCHS; do echo "$OUT/pavilion-monitor-$a"; done)
+for a in $MON_ARCHS; do rm -f "$OUT/pavilion-monitor-$a"; done
 
 echo "3/4 the bundle"
 rm -rf "$APP"
@@ -63,14 +74,29 @@ fi
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 cp "$NODE_BIN" "$APP/Contents/MacOS/pavilion-node"
 cp "$OUT/pavilion-devices" "$APP/Contents/MacOS/pavilion-devices"
+MON="$APP/Contents/Helpers/Pavilion Monitor.app"
+mkdir -p "$MON/Contents/MacOS"
+cp "$NODE_DIR/macos/monitor/Info.plist" "$MON/Contents/Info.plist"
+if [ -n "${VERSION:-}" ]; then plutil -replace CFBundleShortVersionString -string "$VERSION" "$MON/Contents/Info.plist"; plutil -replace CFBundleVersion -string "$VERSION" "$MON/Contents/Info.plist"; fi
+printf 'APPL????' > "$MON/Contents/PkgInfo"
+cp "$OUT/pavilion-monitor" "$MON/Contents/MacOS/pavilion-monitor"
 # The firewall rule that keeps job VMs away from this Mac's services, so `pavilion-node exposure` can name it.
 mkdir -p "$APP/Contents/Resources/pf" && cp "$NODE_DIR/pf/install.sh" "$NODE_DIR/pf/pavilion.conf" "$APP/Contents/Resources/pf/"
+# The screen guest the node copies into its Linux sandboxes (screen-guest/, docs/STREAMS.md step 2): from GUEST_DIR (the
+# release's CI builds), else built here when Rust has the musl targets, else left out (streams then compare on the Mac).
+G="${GUEST_DIR:-}"
+if [ -z "$G" ] && rustup target list --installed 2>/dev/null | grep -q aarch64-unknown-linux-musl; then G="$TARGET_DIR/guest"; "$NODE_DIR/screen-guest/build.sh" "$G" >/dev/null; fi
+# Beside it pavilion-h264 (step 7: it loads Cisco's openh264 in a sandbox, once the owner downloads it), and Cisco's terms.
+mkdir -p "$APP/Contents/Resources/licenses" && cp "$NODE_DIR/licenses/"* "$APP/Contents/Resources/licenses/"
+if [ -n "$G" ]; then for a in aarch64 x86_64; do for p in pavilion-screen pavilion-h264; do [ -f "$G/$p-linux-$a" ] && cp "$G/$p-linux-$a" "$APP/Contents/Resources/"; done; done; else echo "note: no screen guest in the app (rustup target add aarch64-unknown-linux-musl x86_64-unknown-linux-musl)"; fi
 
 echo "4/4 signing ($([ "$SIGN" = - ] && echo 'ad hoc' || echo "$SIGN"))"
 ENT="$NODE_DIR/macos/node.entitlements"
 TS=--timestamp=none; [ "$SIGN" = - ] || TS=--timestamp
 codesign --force --options runtime $TS --entitlements "$ENT" --sign "$SIGN" --identifier com.cloudpavilion.node.devices "$APP/Contents/MacOS/pavilion-devices"
 codesign --force --options runtime $TS --entitlements "$ENT" --sign "$SIGN" --identifier com.cloudpavilion.node "$APP/Contents/MacOS/pavilion-node"
+# The monitor needs no entitlements: it reads the node's output and draws it.
+codesign --force --options runtime $TS --sign "$SIGN" "$MON"
 codesign --force --options runtime $TS --entitlements "$ENT" --sign "$SIGN" "$APP"
 codesign --verify --strict --verbose=1 "$APP"
 echo "Built $APP"

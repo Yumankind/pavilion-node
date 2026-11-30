@@ -1,6 +1,7 @@
 //! One job, one fresh sandbox (docs/MACHINES.md §5), on a host-only network made for that job, so the sandbox reaches
-//! this machine's broker and nothing beyond it. Every sandbox is labelled `pavilion.job`, so a node that restarts can
-//! find and stop the ones it started.
+//! this machine's broker and nothing beyond it. Every sandbox is labelled `pavilion.job`, and `pavilion.node` with this
+//! node's id, so a node that restarts finds and stops the ones it started, and only those: a second node on the same
+//! computer (a test, an end-to-end suite, with its own PAVILION_NODE_HOME) keeps its own.
 //!   macOS: Apple `container` (a small Linux VM per job).
 //!   Linux: Podman with krun (a VM per job, needs /dev/kvm) or gVisor `runsc` (a user-space kernel). Plain runc/crun is
 //!          refused for jobs from the pavilion.
@@ -125,16 +126,36 @@ async fn remove(rt: &Runtime, name: &str) {
     }
 }
 
-/// Sandboxes the node started earlier and no longer knows about (it crashed or restarted): stop them.
+/// This node's id on its sandboxes: a hash of its folder, so it stays the same across restarts and differs for every
+/// node home on the computer (the installed node, a test's PAVILION_NODE_HOME).
+pub fn node_id() -> &'static str {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| crate::signing::sha256(crate::state::dir().to_string_lossy().as_bytes())[..8].iter().map(|b| format!("{b:02x}")).collect())
+}
+/// The label every sandbox this node starts carries beside `pavilion.job`.
+pub fn node_label() -> String { format!("pavilion.node={}", node_id()) }
+
+/// Whether `sweep` may remove a sandbox with these labels: one of ours (`pavilion.node` is this node), or one from a
+/// node older than that label when `legacy` (the installed node, cleaning up after its own earlier version). Another
+/// node's sandboxes are never touched (30 Nov 2026: a test node's sweep removed an end-to-end suite's sandboxes).
+pub fn sweepable(labels: &Value, me: &str, legacy: bool) -> bool {
+    if labels.get("pavilion.job").is_none() { return false; }
+    match labels.get("pavilion.node") { Some(n) => n.as_str() == Some(me), None => legacy }
+}
+/// Only the installed node (no PAVILION_NODE_HOME) removes sandboxes that carry no node label.
+fn sweeps_unlabelled() -> bool { std::env::var_os("PAVILION_NODE_HOME").is_none() }
+
+/// Sandboxes this node started earlier and no longer knows about (it crashed or restarted): stop them.
 pub async fn sweep() -> Vec<String> {
     let Ok(rt) = detect() else { return vec![] };
+    let (me, legacy) = (node_id(), sweeps_unlabelled());
     let mut names = vec![];
     match rt {
         Runtime::Apple => for c in json(&rt, &["list", "--all", "--format", "json"]).await {
-            if c["configuration"]["labels"].get("pavilion.job").is_some() { if let Some(id) = c["configuration"]["id"].as_str() { names.push(id.to_string()); } }
+            if sweepable(&c["configuration"]["labels"], me, legacy) { if let Some(id) = c["configuration"]["id"].as_str() { names.push(id.to_string()); } }
         },
         Runtime::Podman { .. } => for c in json(&rt, &["ps", "--all", "--filter", "label=pavilion.job", "--format", "json"]).await {
-            if let Some(n) = c["Names"][0].as_str() { names.push(n.to_string()); }
+            if sweepable(&c["Labels"], me, legacy) { if let Some(n) = c["Names"][0].as_str() { names.push(n.to_string()); } }
         },
     }
     for n in &names { remove(&rt, n).await; }
@@ -191,11 +212,14 @@ pub(crate) async fn make_network(rt: &Runtime, name: &str, label: &str) -> Resul
 /// The flags every sandbox gets: fixed memory and CPUs, no host folders, no DNS; on Linux no capabilities either.
 fn sandbox_flags(rt: &Runtime, name: &str, spec: &JobSpec) -> Vec<String> {
     let cpus = spec.cpus.to_string();
-    match rt {
+    let rest: Vec<String> = match rt {
         Runtime::Apple => ["--name", name, "--network", name, "--no-dns", "--arch", "arm64", "-m", &format!("{}M", spec.memory_mib), "-c", &cpus].iter().map(|s| s.to_string()).collect(),
         Runtime::Podman { oci } => ["--name", name, "--network", name, "--dns", "none", "--runtime", oci, "--memory", &format!("{}m", spec.memory_mib), "--cpus", &cpus,
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "512"].iter().map(|s| s.to_string()).collect(),
-    }
+    };
+    let mut f: Vec<String> = vec!["--label".into(), node_label()];
+    f.extend(rest);
+    f
 }
 
 async fn finish(child: impl std::future::Future<Output = std::io::Result<std::process::Output>>, timeout_s: u64, note: String) -> (i32, String, String) {
@@ -319,11 +343,16 @@ pub async fn start_long(name: &str, label: &str, image: &str, memory_mib: u64, c
     Ok((gw, sub))
 }
 
+/// Whether an Apple `container list --format json` row is running. Container 1.5 made `status` an object
+/// (`{"state": "running", "networks": …}`); earlier versions gave the bare word. Reading only the word made every host
+/// role's sandbox look dead, so roles.rs restarted it on every renewal (found 25 Nov 2026 by streams-e2e).
+pub fn apple_running(c: &Value) -> bool { c["status"] == "running" || c["status"]["state"] == "running" }
+
 /// Whether a sandbox the node started is still running.
 pub async fn alive(name: &str) -> bool {
     let Ok(rt) = detect() else { return false };
     match rt {
-        Runtime::Apple => json(&rt, &["list", "--all", "--format", "json"]).await.iter().any(|c| c["configuration"]["id"] == name && c["status"] == "running"),
+        Runtime::Apple => json(&rt, &["list", "--all", "--format", "json"]).await.iter().any(|c| c["configuration"]["id"] == name && apple_running(c)),
         Runtime::Podman { .. } => cli(&rt, &["inspect", "--format", "{{.State.Running}}", name]).await.map_or(false, |s| s.trim() == "true"),
     }
 }
@@ -336,6 +365,43 @@ pub async fn exec_in(name: &str, env: &[(String, String)], script: &str, timeout
     for a in [name, "sh", "-c", script] { args.push(a.into()); }
     let (code, out, note) = finish(runtime_command(rt.cli()).args(&args).kill_on_drop(true).output(), timeout_s, format!("sandbox: {}", rt.describe())).await;
     (code, tail(out), note)
+}
+
+/// A file's bytes from inside a long-lived sandbox, through the runtime's `exec` (`head -c`, so never more than `max`
+/// bytes cross; a file that fills `max` is refused as too big). The path is the node's own, never the Gate's or the agent's.
+pub async fn read_bytes(name: &str, path: &str, max: usize) -> Result<Vec<u8>> {
+    let rt = detect()?;
+    let cap = (max + 1).to_string();
+    let child = runtime_command(rt.cli()).args(["exec", name, "head", "-c", &cap, path]).kill_on_drop(true).output();
+    let out = tokio::time::timeout(Duration::from_secs(10), child).await.map_err(|_| anyhow!("reading {path} took over 10 s"))?.context("running the sandbox's exec")?;
+    if !out.status.success() { return Err(anyhow!("{}", String::from_utf8_lossy(&out.stderr).trim().chars().take(160).collect::<String>())); }
+    if out.stdout.len() > max { return Err(anyhow!("{path} is over {} MB", max / 1_000_000)); }
+    Ok(out.stdout)
+}
+
+/// A long-running command in a sandbox, with its output to read as it comes (a live stream's screen, screen.rs). The
+/// script is the node's own. The process ends when the returned child is dropped.
+pub fn exec_stream(name: &str, script: &str, input: bool) -> Result<tokio::process::Child> {
+    let rt = detect()?;
+    let mut c = runtime_command(rt.cli());
+    if input { c.args(["exec", "-i", name, "sh", "-c", script]).stdin(std::process::Stdio::piped()); } else { c.args(["exec", name, "sh", "-c", script]).stdin(std::process::Stdio::null()); }
+    c.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).kill_on_drop(true).spawn().context("running the sandbox's exec")
+}
+
+/// Writes an executable file into a long-lived sandbox through the runtime's `exec -i` (the guest program, stream.rs).
+/// The path is the node's own; the file is written beside it and moved into place, so a half-written one never runs.
+pub async fn write_file(name: &str, path: &str, bytes: &[u8]) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let rt = detect()?;
+    let script = format!("mkdir -p \"$(dirname '{path}')\" && cat > '{path}.new' && chmod 755 '{path}.new' && mv '{path}.new' '{path}'");
+    let mut child = runtime_command(rt.cli()).args(["exec", "-i", name, "sh", "-c", &script]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped())
+        .kill_on_drop(true).spawn().context("running the sandbox's exec")?;
+    let mut input = child.stdin.take().ok_or_else(|| anyhow!("no input to the sandbox"))?;
+    input.write_all(bytes).await?;
+    drop(input);
+    let out = tokio::time::timeout(Duration::from_secs(20), child.wait_with_output()).await.map_err(|_| anyhow!("writing {path} took over 20 s"))??;
+    if !out.status.success() { return Err(anyhow!("{}", String::from_utf8_lossy(&out.stderr).trim().chars().take(160).collect::<String>())); }
+    Ok(())
 }
 
 /// Removes a sandbox and its network.
@@ -465,7 +531,7 @@ pub async fn probe_exposure() -> Result<Vec<String>> {
         // NET_RAW only for this probe's own fixed script: its IPv6 neighbour ping.
         Runtime::Podman { oci } => ["run", "--name", &name, "--network", &name, "--dns", "none", "--runtime", oci, "--memory", "256m", "--cap-drop", "ALL", "--cap-add", "NET_RAW"].iter().map(|s| s.to_string()).collect(),
     };
-    for a in ["--label", "pavilion.job=probe", "docker.io/library/alpine:3.22", "sh", "-c", &script] { args.push(a.into()); }
+    for a in ["--label", "pavilion.job=probe", "--label", &node_label(), "docker.io/library/alpine:3.22", "sh", "-c", &script] { args.push(a.into()); }
     let out = tokio::time::timeout(Duration::from_secs(120), runtime_command(rt.cli()).args(&args).output()).await;
     remove(&rt, &name).await;
     let out = out.map_err(|_| anyhow!("the exposure probe timed out"))??;
@@ -485,4 +551,47 @@ pub async fn probe_exposure() -> Result<Vec<String>> {
         let at = |port: u16| hp.split_whitespace().next().map_or(false, |a| a.ends_with(&format!(":{port}")));
         if at(canary_port) || canary6_port.map_or(false, at) { format!("{hp} (the node's canary: the firewall rule isn't loaded)") } else { hp }
     }).collect())
+}
+
+#[cfg(test)]
+mod sweep_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_node_sweeps_only_its_own_sandboxes() {
+        let me = "a1b2c3d4e5f60718";
+        assert!(sweepable(&json!({ "pavilion.job": "job_x", "pavilion.node": me }), me, false), "ours");
+        assert!(!sweepable(&json!({ "pavilion.job": "job_x", "pavilion.node": "ffffffffffffffff" }), me, true), "another node's, even for the installed node");
+        assert!(sweepable(&json!({ "pavilion.job": "job_x" }), me, true), "an older node's leftover: the installed node cleans it");
+        assert!(!sweepable(&json!({ "pavilion.job": "job_x" }), me, false), "but a test node (its own PAVILION_NODE_HOME) doesn't");
+        assert!(!sweepable(&json!({ "pavilion.node": me }), me, true), "no pavilion.job: not a node's sandbox");
+        assert!(!sweepable(&Value::Null, me, true));
+        assert_eq!(node_id().len(), 16);
+        assert!(node_label().starts_with("pavilion.node=") && node_id().bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn every_kind_of_sandbox_carries_the_node_label() {
+        let spec = JobSpec { job: "job_x".into(), project: "p".into(), image: "alpine:3.22".into(), cmd: String::new(), cpus: 1, memory_mib: 512, timeout_s: 1,
+            grants: HashMap::new(), env: vec![], warm: None, slot: None };
+        for rt in [Runtime::Apple, Runtime::Podman { oci: "krun" }] {
+            let f = sandbox_flags(&rt, "pav-job_x", &spec);
+            assert!(f.windows(2).any(|w| w[0] == "--label" && w[1] == node_label()), "{f:?}");
+        }
+        let m = crate::media::vm::vm_args(&Runtime::Apple, "pav-media-x-0", "mj_x", std::path::Path::new("/j/in"), std::path::Path::new("/j/out"), crate::media::vm::Kind::Audio);
+        let img = m.iter().position(|a| a == crate::media::vm::FFMPEG_IMAGE).unwrap();
+        assert!(m[..img].windows(2).any(|w| w[0] == "--label" && w[1] == node_label()), "before the image: {m:?}");
+    }
+}
+
+#[cfg(test)]
+mod running_tests {
+    #[test]
+    fn a_running_container_in_either_shape() {
+        assert!(super::apple_running(&serde_json::json!({ "status": "running" })));
+        assert!(super::apple_running(&serde_json::json!({ "status": { "state": "running", "networks": [] } })));
+        assert!(!super::apple_running(&serde_json::json!({ "status": { "state": "stopped" } })));
+        assert!(!super::apple_running(&serde_json::json!({ "status": "stopped" })));
+    }
 }

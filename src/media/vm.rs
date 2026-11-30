@@ -2,7 +2,8 @@
 //! WAV or MP4 meets ffmpeg inside a throwaway Apple `container` VM with no network, its input folder read-only, and
 //! limits on memory, CPUs and time. Only what comes out (PNG, 16-bit WAV, H.264 MP4, with caps on pixels and length)
 //! reaches mflux, mlx-audio or Whisper, and the host checks those files' headers before using them.
-//! No VM here means jobs with files are refused (fail closed); jobs without files still run.
+//! No VM here means jobs with files are refused (fail closed); jobs without files still run. A Talk-mode recording may
+//! use a VM kept for its person's conversation instead (warmvm.rs): the same command, kept running.
 use crate::sandbox::{self, Runtime};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -30,24 +31,27 @@ impl Kind {
     }
     pub fn ext(self) -> &'static str { match self { Kind::Image => "png", Kind::Audio => "wav", Kind::Video => "mp4" } }
     fn memory(self) -> &'static str { match self { Kind::Video => "2048M", _ => "1024M" } }
-    fn timeout(self) -> Duration { Duration::from_secs(match self { Kind::Video => 300, _ => 120 }) }
+    pub(crate) fn timeout(self) -> Duration { Duration::from_secs(match self { Kind::Video => 300, _ => 120 }) }
 }
 
 /// ffmpeg's arguments inside the VM for input `i` (read from /in, written to /out). Nothing here comes from the job.
-pub fn ffmpeg_args(kind: Kind, i: usize, mask: bool) -> Vec<String> {
+pub fn ffmpeg_args(kind: Kind, i: usize, mask: bool) -> Vec<String> { ffmpeg_args_at(kind, &format!("/in/{i}"), &format!("/out/{i}.{}", kind.ext()), mask) }
+
+/// The same, reading `input` and writing `output` (paths inside the VM; a warm VM gives each recording its own folder).
+pub fn ffmpeg_args_at(kind: Kind, input: &str, output: &str, mask: bool) -> Vec<String> {
     let mut a: Vec<String> = ["-hide_banner", "-loglevel", "error", "-nostdin", "-protocol_whitelist", "file", "-max_pixels", &DECODE_MAX_PIXELS.to_string(),
-        "-i", &format!("/in/{i}"), "-map_metadata", "-1"].iter().map(|s| s.to_string()).collect();
+        "-i", input, "-map_metadata", "-1"].iter().map(|s| s.to_string()).collect();
     let rest: Vec<String> = match kind {
         Kind::Image => vec!["-map".into(), "0:v:0".into(), "-frames:v".into(), "1".into(),
             "-vf".into(), format!("scale=w='min({MAX_SIDE},iw)':h='min({MAX_SIDE},ih)':force_original_aspect_ratio=decrease"),
-            "-pix_fmt".into(), if mask { "gray".into() } else { "rgb24".into() }, "-c:v".into(), "png".into(), "-f".into(), "image2".into(), format!("/out/{i}.png")],
+            "-pix_fmt".into(), if mask { "gray".into() } else { "rgb24".into() }, "-c:v".into(), "png".into(), "-f".into(), "image2".into(), output.into()],
         Kind::Audio => vec!["-map".into(), "0:a:0".into(), "-t".into(), format!("{MAX_AUDIO_S}"),
             "-af".into(), "aformat=sample_fmts=s16:sample_rates=16000|22050|24000|32000|44100|48000:channel_layouts=mono|stereo".into(),
-            "-c:a".into(), "pcm_s16le".into(), "-f".into(), "wav".into(), format!("/out/{i}.wav")],
+            "-c:a".into(), "pcm_s16le".into(), "-f".into(), "wav".into(), output.into()],
         Kind::Video => vec!["-map".into(), "0:v:0".into(), "-map".into(), "0:a:0?".into(), "-t".into(), format!("{MAX_VIDEO_S}"),
             "-vf".into(), format!("scale=w='min({MAX_VIDEO_SIDE},iw)':h='min({MAX_VIDEO_SIDE},ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2"),
             "-fpsmax".into(), MAX_VIDEO_FPS.to_string(), "-c:v".into(), "libx264".into(), "-preset".into(), "veryfast".into(), "-crf".into(), "20".into(), "-pix_fmt".into(), "yuv420p".into(),
-            "-c:a".into(), "aac".into(), "-ac".into(), "2".into(), "-b:a".into(), "128k".into(), "-movflags".into(), "+faststart".into(), "-f".into(), "mp4".into(), format!("/out/{i}.mp4")],
+            "-c:a".into(), "aac".into(), "-ac".into(), "2".into(), "-b:a".into(), "128k".into(), "-movflags".into(), "+faststart".into(), "-f".into(), "mp4".into(), output.into()],
     };
     a.extend(rest);
     a
@@ -91,6 +95,8 @@ pub fn vm_args(rt: &Runtime, name: &str, job: &str, in_dir: &Path, out_dir: &Pat
             "-v", &format!("{}:/in:ro,Z", crate::platform::runtime_path(in_dir)), "-v", &format!("{}:/out:rw,Z", crate::platform::runtime_path(out_dir))]
             .iter().map(|s| s.to_string()).collect(),
     };
+    // Which node started it, so another node's sweep on this computer leaves it alone (sandbox.rs `sweepable`).
+    a.extend(["--label".into(), crate::sandbox::node_label()]);
     a.push(FFMPEG_IMAGE.into());
     a
 }

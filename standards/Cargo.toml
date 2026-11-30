@@ -1,0 +1,10 @@
+[package]
+name = "pavilion-standards"
+version = "0.1.0"
+edition = "2021"
+description = "Device standards read the same way everywhere: OBD-II values and codes, Bluetooth GATT health and fitness profiles. No I/O. Used by pavilion-node and the Cloud Pavilion phone apps."
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+serde_json = "1"

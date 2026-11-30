@@ -44,10 +44,12 @@ The machine always dials out: no open ports, no SSH from the pavilion.
 - **Networking:**
   - Each job gets a **host-only network** in `10.89.0.0/16`.
   - The sandbox has no DNS, no host folders, fixed memory and CPUs, `--cap-drop ALL` and `no-new-privileges` on
-    Linux, and is labelled `pavilion.job`.
+    Linux, and is labelled `pavilion.job` and `pavilion.node=<id>` (a hash of the node's folder).
 - **Nothing is kept:** the VM, its disk and its network are removed after the job, unless the job is warm (below).
-  When the node stops (Ctrl-C or a service stop) it removes its sandboxes. On start, it also stops any labelled
-  sandboxes left over from a crash.
+  When the node stops (Ctrl-C or a service stop) it removes its sandboxes. On start, it also stops its own sandboxes
+  left over from a crash, and only its own: a second node on the same computer (a test with its own
+  `PAVILION_NODE_HOME`) keeps its sandboxes. Sandboxes from a node before 0.3.0 carry no `pavilion.node`. Only the
+  installed node removes those.
 
 ### Warm sandboxes
 
@@ -110,6 +112,25 @@ Sharing, AirPlay, Kerberos…
 **Disk floor:** the larger of 10 GB or 5% of the volume.
 
 **Measured** on a 16 GB M4 with apps open: about 6 working 1 GB sandboxes before memory pressure rose.
+
+## Watching it work: `top` and Pavilion Monitor
+
+Optional, for a computer with a person at it. Both only read.
+- `pavilion-node top`: a terminal view, live (macOS, Linux, Windows). `pavilion-node status --json [--follow]` gives the
+  same as JSON.
+- `pavilion-node monitor` (macOS): a window and a menu-bar dot, from Pavilion Monitor.app inside Pavilion Node.app.
+
+What they show:
+- the guard and the Gate link;
+- each VM, by what it serves, with uptime, CPU and memory;
+- work running, waiting and recent;
+- CPU, memory, each drive with the guard's floor, and network;
+- streams, model calls, account slots and the ceiling.
+
+How it works:
+- `run` writes `live.json` (mode 0600) in the node's folder every 2 seconds. It holds no keys, tokens, prompts or
+  output. There is no port or socket.
+- A reader trusts the file only when it's under 10 s old and written by the process holding `run.lock`.
 
 ## Limits to know
 
