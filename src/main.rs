@@ -23,6 +23,7 @@
 //!   pavilion-node service install|uninstall|status   start `run` by itself at login: a LaunchAgent on macOS, a systemd
 //!                             user unit on Linux (platform/service.rs), Task Scheduler on Windows (platform/windows.rs).
 //!                             `join` installs it
+//!   pavilion-node update [--check]   look for a newer release signed by our release key, and install it (selfupdate.rs)
 //!   pavilion-node project push|pull <project> <folder>   a project's files to and from the pavilion (project.rs)
 //!   pavilion-node devices status|history|scan …   device actions on this computer (devices/, docs/DEVICES.md)
 //!   pavilion-node bridge add <broker> … | code | status | run | remove   a LAN broker's plugs and sensors as connected
@@ -30,6 +31,7 @@
 //!   pavilion-node h264 on|off|status|license   Cisco's openh264 for H.264 sandbox streams, downloaded from Cisco
 //!                             only when the owner switches it on (openh264.rs, docs/STREAMS.md step 7)
 mod accounts;
+mod blake2b;
 mod bridge;
 mod mqtt_ws;
 mod agent;
@@ -47,9 +49,11 @@ mod software;
 mod link;
 mod live;
 mod media;
+mod minisign;
 mod monitor;
 mod onboard;
 mod openh264;
+mod orders;
 mod plan_usage;
 mod platform;
 mod project;
@@ -58,6 +62,7 @@ mod roles;
 mod rtc;
 mod sandbox;
 mod screen;
+mod selfupdate;
 mod stream;
 mod signing;
 mod sims;
@@ -93,7 +98,9 @@ async fn main() {
         "status" if std::env::args().skip(2).any(|a| a == "--json") => monitor::status_json(std::env::args().skip(2).any(|a| a == "--follow")).await,
         "top" => monitor::top().await,
         "monitor" => open_monitor(),
-        "status" => state::load().map(|s| println!("{} · pavilion {} · machine {} · last event {}\n{}\n{}", s.name, s.pavilion, s.machine, s.last_seq, guard::SwapRule::configured().describe(), ceiling::status_line())),
+        "update" => selfupdate::cli(&std::env::args().skip(2).collect::<Vec<_>>()).await,
+        "status" => state::load().map(|s| println!("{} · pavilion {} · machine {} · last event {}\n{}\n{}", s.name, s.pavilion, s.machine, s.last_seq, guard::SwapRule::configured().describe(), ceiling::status_line()))
+            .map(|()| println!("{}\nupdates: {}", orders::status_line(), selfupdate::status())),
         #[cfg(windows)]
         "wsl" => sandbox::wsl::cli(&std::env::args().skip(2).collect::<Vec<_>>()).await,
         #[cfg(windows)]
@@ -102,7 +109,7 @@ async fn main() {
         "service" => platform::service::cli(&std::env::args().skip(2).collect::<Vec<_>>()),
         #[cfg(not(windows))]
         "wsl" => Err(anyhow!("`{cmd}` is for Windows")),
-        _ => { eprintln!("usage: pavilion-node version | pause | resume | join [<CODE> [--gate <url>] | <link>] | login claude|codex | accounts [add claude <label>|disable|enable|remove <label>] | run | inventory [software|lan] | guard | status [--json [--follow]] | top | monitor | storage [folder] | exposure | models [storage|add|verify] | project push|pull <project> <folder> | devices status|history|scan … | bridge add <broker>|code|status|run|remove | cli-tools [list|add|remove] | h264 [on|off|status|license] | service [install|uninstall|status]{}",
+        _ => { eprintln!("usage: pavilion-node version | pause | resume | join [<CODE> [--gate <url>] | <link>] | login claude|codex | accounts [add claude <label>|disable|enable|remove <label>] | run | inventory [software|lan] | guard | status [--json [--follow]] | top | monitor | storage [folder] | exposure | models [storage|add|verify] | project push|pull <project> <folder> | devices status|history|scan … | bridge add <broker>|code|status|run|remove | cli-tools [list|add|remove] | h264 [on|off|status|license] | update [--check] | service [install|uninstall|status]{}",
             if cfg!(windows) { " | wsl [install <rootfs.tar>|status|remove]" } else { "" }); std::process::exit(2) }
     };
     if let Err(e) = r { eprintln!("error: {e:#}"); std::process::exit(1); }

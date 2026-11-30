@@ -93,10 +93,12 @@ if [ -n "$G" ]; then for a in aarch64 x86_64; do for p in pavilion-screen pavili
 echo "4/4 signing ($([ "$SIGN" = - ] && echo 'ad hoc' || echo "$SIGN"))"
 ENT="$NODE_DIR/macos/node.entitlements"
 TS=--timestamp=none; [ "$SIGN" = - ] || TS=--timestamp
+# Nested code first: with a Developer ID, signing the bundle's main program checks everything inside the bundle, so
+# the monitor app must already be signed (found releasing 0.3.0: "code object is not signed at all … Pavilion
+# Monitor.app"). The monitor needs no entitlements: it reads the node's output and draws it.
+codesign --force --options runtime $TS --sign "$SIGN" "$MON"
 codesign --force --options runtime $TS --entitlements "$ENT" --sign "$SIGN" --identifier com.cloudpavilion.node.devices "$APP/Contents/MacOS/pavilion-devices"
 codesign --force --options runtime $TS --entitlements "$ENT" --sign "$SIGN" --identifier com.cloudpavilion.node "$APP/Contents/MacOS/pavilion-node"
-# The monitor needs no entitlements: it reads the node's output and draws it.
-codesign --force --options runtime $TS --sign "$SIGN" "$MON"
 codesign --force --options runtime $TS --entitlements "$ENT" --sign "$SIGN" "$APP"
 codesign --verify --strict --verbose=1 "$APP"
 echo "Built $APP"

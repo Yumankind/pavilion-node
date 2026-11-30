@@ -81,7 +81,7 @@ pub fn load() -> Ceiling {
 
 /// Only root (or an administrator) may have written it: owned by root, not writable by group or others.
 #[cfg(unix)]
-fn trusted(p: &std::path::Path) -> Result<(), String> {
+pub(crate) fn trusted(p: &std::path::Path) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
     if cfg!(test) { return Ok(()); }
     let m = std::fs::metadata(p).map_err(|e| e.to_string())?;
@@ -95,7 +95,7 @@ fn trusted(p: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 #[cfg(windows)]
-fn trusted(p: &std::path::Path) -> Result<(), String> {
+pub(crate) fn trusted(p: &std::path::Path) -> Result<(), String> {
     if cfg!(test) { return Ok(()); }
     crate::platform::windows::admin_owned(p)
 }

@@ -72,6 +72,8 @@ pub async fn run_forever() -> Result<()> {
     tokio::spawn(crate::devices::run_loop());
     // A LAN broker's plugs and sensors as connected devices, this machine their gateway (bridge.rs, IOT.md step 6).
     tokio::spawn(crate::bridge::run_loop());
+    // Signed self-update (selfupdate.rs): a daily look; it replaces itself only when the ceiling says updates: node-only.
+    tokio::spawn(crate::selfupdate::run_loop());
     // macOS's "about to sleep" notice becomes `machine.sleep` on the link (platform/sleep.rs, docs/MODEL-ACCOUNTS.md §7.3).
     crate::platform::sleep::watch();
     let running: Arc<Mutex<HashMap<String, Running>>> = Arc::default();
@@ -155,7 +157,9 @@ async fn session(running: Arc<Mutex<HashMap<String, Running>>>) -> Result<()> {
                 let m = m?;
                 let Message::Text(t) = m else { if let Message::Close(_) = m { return Ok(()) } continue };
                 let Ok(v) = serde_json::from_str::<Value>(&t) else { continue };
-                if crate::sims::incoming(&v, || crate::sims::ctx_from_state(&out_tx)) {
+                if crate::orders::incoming(&v, &out_tx) || crate::selfupdate::signal(&v) {
+                    // the pavilion's key list, signed by an owner (orders.rs); "there's a new node" (selfupdate.rs)
+                } else if crate::sims::incoming(&v, || crate::sims::ctx_from_state(&out_tx)) {
                     // a simulator or emulator action (sims.rs, MACHINES.md §4d): checked, then done one at a time
                 } else if crate::devices::incoming(&v) {
                     // a device action: checked, asked and done in devices/ (one at a time)
@@ -242,6 +246,7 @@ async fn session(running: Arc<Mutex<HashMap<String, Running>>>) -> Result<()> {
                 shed(lvl, &why, &running).await;
                 // The live line, when it is due (live.rs): what the router reads to place work here.
                 let (n, used) = { let r = running.lock().await; (r.len(), r.values().map(|x| x.memory_mib).sum::<u64>()) };
+                crate::selfupdate::set_jobs(n); // an update waits until nothing runs
                 let used = used + sandbox::warm_idle_memory_mib().await + crate::roles::memory_mib();
                 let line = crate::live::line(&s, &guard::Limits::defaults(&s), lvl, n, used, crate::media::loaded_model(), sandbox::warm_keys().await, crate::accounts::current());
                 if let Some(m) = crate::live::tick(line) { tx.send(Message::text(m.to_string())).await?; }
@@ -290,6 +295,12 @@ async fn handle_job(st: &mut State, ev: &Value, running: &Arc<Mutex<HashMap<Stri
     st.last_seq = seq;
     let _ = state::save(st);
     if now > env["expiresAt"].as_u64().unwrap_or(0) { report(&job, "refused", json!({ "note": "the job expired before it arrived" })); return; }
+    // A member's own signature beside the job (orders.rs, MACHINES.md phase 4): needed once the key list asks for it.
+    let signed = match crate::orders::check_job(st, &env) {
+        Ok(Some(by)) => { eprintln!("job {job}: signed by {by}"); true }
+        Ok(None) => false,
+        Err(why) => { eprintln!("refused job {job}: {why}"); report(&job, "refused", json!({ "note": why })); return; }
+    };
     // The local ceiling's `jobs:` section (ceiling.rs), read once for this job: the kind first, the image once it's known.
     // A section the node can't use refuses every job, with why.
     let limits = crate::ceiling::load_jobs();
@@ -339,7 +350,9 @@ async fn handle_job(st: &mut State, ev: &Value, running: &Arc<Mutex<HashMap<Stri
     let spec = sandbox::JobSpec {
         job: job.clone(), project: env["project"].as_str().unwrap_or("default").into(), image,
         cmd: env["cmd"].as_str().unwrap_or_default().into(), cpus: env["cpus"].as_u64().unwrap_or(2) as u32, memory_mib, timeout_s: env["timeoutS"].as_u64().unwrap_or(600), grants, env: vec![],
-        warm: env["warm"]["key"].as_str().filter(|k| k.len() <= 200).map(|k| sandbox::Warm { key: k.to_string(), keep_s: env["warm"]["keepS"].as_u64().unwrap_or(600) }),
+        // A signed command runs in a fresh sandbox: the signature doesn't cover a warm one, which something else may have
+        // left behind (review of 30 Nov 2026).
+        warm: if signed { None } else { env["warm"]["key"].as_str().filter(|k| k.len() <= 200).map(|k| sandbox::Warm { key: k.to_string(), keep_s: env["warm"]["keepS"].as_u64().unwrap_or(600) }) },
         slot: None,
     };
     // An agent job on one of this machine's account slots takes the slot now: one job per slot at a time, whatever the

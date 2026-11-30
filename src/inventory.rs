@@ -272,6 +272,10 @@ pub async fn collect() -> Value {
         "network": hw["network"], "uptime_s": hw["uptime_s"], "load": hw["load"],
         // Since 0.2.2: which simulator and emulator actions this machine takes (sims.rs, MACHINES.md §4d; config.json can switch them off).
         "sim_actions": crate::sims::report(&cfg),
+        // Phase 4 (orders.rs, selfupdate.rs): the key list it holds and what it requires signed; its update level and the
+        // newest release it has seen.
+        "orders": crate::state::load().map(|st| crate::orders::Policy::now(&st).describe()).unwrap_or(Value::Null),
+        "self_update": crate::selfupdate::status(),
     })
 }
 

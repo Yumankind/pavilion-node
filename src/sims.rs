@@ -355,6 +355,18 @@ async fn handle(c: &Ctx, payload: &str, sig: &str) {
             return;
         }
     };
+    // A member's own signature beside the action (orders.rs, MACHINES.md phase 4): needed once the key list asks for it.
+    // An agent's action carries none, so a machine that requires them takes simulator actions from people only.
+    // Fail closed (review of 30 Nov 2026): without its state the node can't tell whether an order is needed, so it refuses.
+    let checked = crate::state::load().map_err(|e| format!("this machine couldn't read its own state to check the signature ({e})")).and_then(|st| {
+        let f = crate::orders::fields_of("sim", &json!({ "action": act.action, "device": act.device, "url": env["args"]["url"], "asset": env["args"]["asset"], "app": env["args"]["app"] }));
+        crate::orders::check(&crate::orders::Policy::now(&st), &st, "sim", &f, &env["order"], now_ms(), &mut crate::orders::seen_store())
+    });
+    if let Err(why) = checked {
+        history.add(json!({ "at": now_ms(), "act": act.id, "status": "refused", "error": why }));
+        send(&act.id, "refused", json!({ "note": why }));
+        return;
+    }
     // Single use: from here on this id is spent, whatever happens, even across restarts.
     match crate::devices::Seen::at(&dir()).first_time(&act.id, act.expires_ms / 1000, now_ms() / 1000) { Ok(true) => {} _ => return }
     if crate::state::paused() { send(&act.id, "refused", json!({ "note": "this machine's owner paused the node" })); return; }
