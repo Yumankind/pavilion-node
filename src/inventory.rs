@@ -156,7 +156,7 @@ fn tools() -> Value {
 /// (capabilities and context length; never its template, licence or tokenizer) and `/api/ps` (what is loaded now), and
 /// LM Studio's `/api/v1/models`, or `/api/v0/models` from an older LM Studio. Nothing pulls, loads or changes a model.
 pub async fn model_runtimes(b: &crate::relay::Bases) -> Value {
-    let c = reqwest::Client::builder().no_proxy().timeout(Duration::from_millis(1500)).build().unwrap_or_default();
+    let c = crate::tls::builder().no_proxy().timeout(Duration::from_millis(1500)).build().unwrap_or_default();
     async fn get(c: &reqwest::Client, u: String) -> Option<Value> { c.get(u).send().await.ok()?.error_for_status().ok()?.json::<Value>().await.ok() }
     let mut out = json!({});
     if let Some(tags) = get(&c, format!("{}/api/tags", b.ollama)).await {

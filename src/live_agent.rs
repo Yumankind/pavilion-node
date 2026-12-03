@@ -148,7 +148,7 @@ pub fn room_request(c: &RoomCall) -> (&'static str, Value) {
 /// Calls the server on 127.0.0.1 only, with the Gate's room-admin token as the bearer.
 pub async fn room_call(port: u16, admin: &str, c: &RoomCall) -> Result<(), String> {
     let (method, body) = room_request(c);
-    let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(10)).build().map_err(|e| e.to_string())?;
+    let http = crate::tls::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(10)).build().map_err(|e| e.to_string())?;
     let r = http.post(format!("http://127.0.0.1:{port}/twirp/livekit.RoomService/{method}")).bearer_auth(admin).json(&body).send().await.map_err(|e| format!("LiveKit didn't answer: {e}"))?;
     if r.status().is_success() { Ok(()) } else { Err(format!("LiveKit answered {} to {method}", r.status().as_u16())) }
 }
@@ -539,7 +539,7 @@ pub async fn lane_call(session: &str, lane: Lane, body: &[u8]) -> Result<(String
         Lane::Chat => chat_request(&p, &crate::relay::Bases::from_config(&cfg), session, &st.pavilion_key, body, now),
     }.map_err(|e| (400, e))?;
     let url = loopback_url(&req.port_or_base, req.path).ok_or((403, "the runner isn't on this machine's loopback".to_string()))?;
-    let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).no_proxy().timeout(Duration::from_secs(if lane == Lane::Chat { 120 } else { 30 })).build().map_err(|e| (500, e.to_string()))?;
+    let http = crate::tls::builder().redirect(reqwest::redirect::Policy::none()).no_proxy().timeout(Duration::from_secs(if lane == Lane::Chat { 120 } else { 30 })).build().map_err(|e| (500, e.to_string()))?;
     let mut res = http.post(url).header("content-type", req.content_type).body(req.body).send().await.map_err(|e| (502, format!("the runner didn't answer: {e}")))?;
     let status = res.status().as_u16();
     let ctype = res.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();

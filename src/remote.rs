@@ -457,7 +457,7 @@ pub async fn run(j: RemoteJob, gate: &str, pavilion: &str, key: ed25519_dalek::S
     let door = Arc::new(WorkDoor { phase: std::sync::atomic::AtomicU8::new(WORK_IN), out_token: token.clone() });
     if j.slot.is_some() { crate::accounts::set_budget(&j.job, j.budget); }
     let broker = Arc::new(Broker { packages: vec![], gate: gate.into(), pavilion: pavilion.into(), job: j.job.clone(), key, grants: j.grants.clone(), subnet: sub,
-        http: reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build()?, role: None, work: Some(door.clone()),
+        http: crate::tls::builder().redirect(reqwest::redirect::Policy::none()).build()?, role: None, work: Some(door.clone()),
         slot: j.slot.as_deref().and_then(|s| crate::accounts::door_for(s, &j.job)).map(Arc::new) });
     let (port, broker_task) = match broker.serve().await { Ok(x) => x, Err(e) => { sandbox::remove_named(&name).await; return Err(e); } };
     let base = format!("http://{gw}:{port}");

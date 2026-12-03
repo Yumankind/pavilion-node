@@ -89,6 +89,7 @@ mod keychain;
 mod sims;
 mod slot_auth;
 mod state;
+mod tls;
 
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
@@ -97,6 +98,8 @@ use std::time::Duration;
 
 #[tokio::main]
 async fn main() {
+    // Every TLS connection after this one uses aws-lc-rs with hybrid post-quantum key exchange first (tls.rs).
+    tls::install();
     let cmd = std::env::args().nth(1).unwrap_or_default();
     let r = match cmd.as_str() {
         "version" | "--version" | "-V" => { println!("pavilion-node {}", env!("CARGO_PKG_VERSION")); Ok(()) }
@@ -256,7 +259,7 @@ async fn join_with(gate: &str, pavilion: &str, token: &str, name: &str) -> Resul
     let host = reqwest::Url::parse(&gate)?.host_str().unwrap_or_default().to_string() + &reqwest::Url::parse(&gate)?.port().map(|p| format!(":{p}")).unwrap_or_default();
     // Say which Gate this machine is about to trust: a link to a look-alike address would pin someone else's keys.
     if gate != onboard::DEFAULT_GATE { eprintln!("\n  Joining the pavilion {pavilion} at {gate} — not cloudpavilion.net. Go on only if that is the address your console shows.\n"); }
-    let http = reqwest::Client::new();
+    let http = crate::tls::client();
 
     let key = state::new_key()?;
     let pubkey = b64(key.verifying_key().as_bytes());

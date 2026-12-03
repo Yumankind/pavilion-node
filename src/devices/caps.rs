@@ -429,7 +429,7 @@ pub mod lan {
         let addr = *addrs.first().ok_or_else(|| format!("{host} has no address"))?;
         let own = crate::sandbox::own_ips();
         if !addrs.iter().all(|a| device_ip_ok(&a.ip(), &own)) { return Err(format!("{host} isn't another device on the local network ({}); only LAN devices can be called, never this computer or its sandboxes", addr.ip())); }
-        let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(15))
+        let client = crate::tls::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(15))
             .resolve(&host, addr).build().map_err(|e| e.to_string())?;
         let url_host = if host.contains(':') { format!("[{host}]") } else { host.clone() };
         let mut rb = client.request(method.parse().map_err(|_| "bad method")?, format!("{scheme}://{url_host}:{port}{path}"));

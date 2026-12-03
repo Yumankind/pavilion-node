@@ -661,7 +661,7 @@ mod tests {
         format!("http://{addr}")
     }
     fn client(gate: &str) -> Client {
-        Client { http: reqwest::Client::new(), host: gate.trim_start_matches("http://").to_string(), gate: gate.to_string(), pavilion: "pv".into(), key: ed25519_dalek::SigningKey::from_bytes(&[5u8; 32]) }
+        Client { http: crate::tls::client(), host: gate.trim_start_matches("http://").to_string(), gate: gate.to_string(), pavilion: "pv".into(), key: ed25519_dalek::SigningKey::from_bytes(&[5u8; 32]) }
     }
     fn opts(tag: &str) -> Opts { Opts { project: "site".into(), branch: None, every: Duration::from_millis(50), once: true, copy_tag: tag.into(), who: tag.into() } }
     fn rd(p: PathBuf) -> String { std::fs::read_to_string(p).unwrap() }

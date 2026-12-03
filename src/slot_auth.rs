@@ -263,7 +263,7 @@ fn now_ms() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX
 /// refresh (400/401: the sign-in was revoked or expired) is `SignedOut`: the person signs in again on this machine.
 pub async fn credential(harness: &str, home: &Path, force: bool) -> Result<Cred, AuthErr> {
     let _one = REFRESH.lock().await;
-    let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(std::time::Duration::from_secs(30)).build().map_err(|e| AuthErr::Other(e.to_string()))?;
+    let http = crate::tls::builder().redirect(reqwest::redirect::Policy::none()).timeout(std::time::Duration::from_secs(30)).build().map_err(|e| AuthErr::Other(e.to_string()))?;
     let now = now_ms();
     match harness {
         "codex" => {

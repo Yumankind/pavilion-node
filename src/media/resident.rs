@@ -72,7 +72,7 @@ async fn healthy(c: &reqwest::Client, url: &str) -> bool { c.get(url).send().awa
 /// base URL. Stoppable while it starts.
 pub async fn ensure(spec: Spec<'_>, ctl: &Ctl) -> Result<String, Stop> {
     let base = format!("http://127.0.0.1:{}", spec.port);
-    let c = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().map_err(|e| Stop::Failed(e.to_string()))?;
+    let c = crate::tls::builder().no_proxy().timeout(Duration::from_secs(5)).build().map_err(|e| Stop::Failed(e.to_string()))?;
     {
         let mut g = slot().lock().await;
         if let Some(r) = g.as_mut() {

@@ -191,7 +191,7 @@ impl Client {
         let key = crate::state::key()?;
         let u = reqwest::Url::parse(&s.gate)?;
         let host = u.host_str().unwrap_or_default().to_string() + &u.port().map(|p| format!(":{p}")).unwrap_or_default();
-        Ok(Client { http: reqwest::Client::new(), gate: s.gate.trim_end_matches('/').to_string(), host, pavilion: s.pavilion, key })
+        Ok(Client { http: crate::tls::client(), gate: s.gate.trim_end_matches('/').to_string(), host, pavilion: s.pavilion, key })
     }
     pub(crate) fn files(&self, project: &str, rest: &str) -> String { format!("/p/{}/node/projects/{project}/files/{rest}", self.pavilion) }
     pub(crate) async fn send(&self, method: reqwest::Method, path: &str, body: Vec<u8>, ctype: &str) -> Result<reqwest::Response> {
@@ -477,7 +477,7 @@ mod tests {
     async fn push_sends_only_new_files_and_pull_gets_them_back() {
         let st = Arc::new(Mutex::new(Fake::default()));
         let gate = serve(st.clone()).await;
-        let c = Client { http: reqwest::Client::new(), host: gate.trim_start_matches("http://").to_string(), gate, pavilion: "pv".into(), key: ed25519_dalek::SigningKey::from_bytes(&[3u8; 32]) };
+        let c = Client { http: crate::tls::client(), host: gate.trim_start_matches("http://").to_string(), gate, pavilion: "pv".into(), key: ed25519_dalek::SigningKey::from_bytes(&[3u8; 32]) };
         let d = std::env::temp_dir().join(format!("pv-push-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         let (src, dst) = (d.join("src"), d.join("dst"));

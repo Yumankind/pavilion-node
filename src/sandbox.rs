@@ -297,7 +297,7 @@ pub async fn run_hooked(spec: JobSpec, gate: &str, pavilion: &str, key: ed25519_
 
     // 2. The broker, answering only this subnet.
     let broker = Arc::new(Broker { gate: gate.into(), pavilion: pavilion.into(), job: spec.job.clone(), key, grants: spec.grants.clone(), subnet: sub,
-        http: reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build()?, role: None, work: None, slot: spec.slot.as_deref().and_then(|s| crate::accounts::door_for(s, &spec.job)).map(Arc::new), packages: spec.packages.clone() });
+        http: crate::tls::builder().redirect(reqwest::redirect::Policy::none()).build()?, role: None, work: None, slot: spec.slot.as_deref().and_then(|s| crate::accounts::door_for(s, &spec.job)).map(Arc::new), packages: spec.packages.clone() });
     let (port, broker_task) = match broker.serve().await { Ok(x) => x, Err(e) => { remove(&rt, &name).await; return Err(e); } };
     let broker_task = AbortOnDrop(broker_task);
     #[cfg(windows)]
@@ -350,7 +350,7 @@ async fn run_warm(spec: JobSpec, gate: &str, pavilion: &str, key: ed25519_dalek:
     #[cfg(windows)]
     let (job_sub, sub) = (sub, net.subnet);
     let broker = Arc::new(Broker { gate: gate.into(), pavilion: pavilion.into(), job: spec.job.clone(), key, grants: spec.grants.clone(), subnet: sub,
-        http: reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build()?, role: None, work: None, slot: spec.slot.as_deref().and_then(|s| crate::accounts::door_for(s, &spec.job)).map(Arc::new), packages: spec.packages.clone() });
+        http: crate::tls::builder().redirect(reqwest::redirect::Policy::none()).build()?, role: None, work: None, slot: spec.slot.as_deref().and_then(|s| crate::accounts::door_for(s, &spec.job)).map(Arc::new), packages: spec.packages.clone() });
     let (port, broker_task) = broker.serve().await?;
     #[cfg(windows)]
     let _relay = match wsl::relay(&net, port, job_sub).await { Ok(r) => r, Err(e) => {

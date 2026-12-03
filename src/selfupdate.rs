@@ -28,6 +28,12 @@
 //! role or media job is running. The new version is on trial until it reaches the Gate and completes a heartbeat; if it
 //! keeps stopping or never gets there, the kept one goes back and that release isn't installed again (rollback.rs). The
 //! Gate only signals "there's one" (`{t: "node.update"}`); the node also looks once a day by itself.
+//!
+//! A cool-down (docs/MACHINES.md §4b point 6): the node waits `update_wait_days` (config.json, 2 to 90, default 7)
+//! after a release's signed `issued_at` before it replaces itself, so a release that turns out bad has that long to be
+//! noticed and withdrawn first. A signed `min_version` above this version shortens the wait to one day, never to none:
+//! whoever holds the release key can set that too, so a stolen key still meets a day's wait, not an instant install.
+//! `pavilion-node update`, the person at the machine, is not held.
 use crate::minisign::{self, PublicKey};
 use crate::release_keys::{self, ReleaseKey};
 use crate::state;
@@ -49,6 +55,26 @@ const CLOCK_SLACK_S: u64 = 3600;
 pub const MAC_REQUIREMENT: &str = "anchor apple generic and certificate leaf[subject.OU] = \"69255896D3\"";
 /// A signal from the Gate starts a look at most this often; the daily look goes on regardless.
 const SIGNAL_EVERY_S: u64 = 600;
+/// The cool-down after a release's `issued_at`, in days: config.json's `update_wait_days`, kept within these.
+pub const WAIT_DAYS_DEFAULT: u64 = 7;
+pub const WAIT_DAYS_MIN: u64 = 2;
+pub const WAIT_DAYS_MAX: u64 = 90;
+
+/// The cool-down this machine keeps: config.json's `update_wait_days`, or the default; never under the minimum.
+pub fn wait_days() -> u64 { wait_days_of(&state::config()["update_wait_days"]) }
+fn wait_days_of(v: &Value) -> u64 { v.as_u64().map_or(WAIT_DAYS_DEFAULT, |d| d.clamp(WAIT_DAYS_MIN, WAIT_DAYS_MAX)) }
+
+/// How long a release says this version is too old waits: a day (or less, if the cool-down is shorter, which it never is).
+pub const FORCED_WAIT_DAYS: u64 = 1;
+
+/// Until when a release issued at `issued_at` waits before this machine installs it by itself, or None when it may go
+/// now. The cool-down is `wait_days`; when this version is below the release's signed minimum, one day.
+pub fn held_until(issued_at: u64, now_s: u64, wait_days: u64, current: Version, min_version: Version) -> Option<u64> {
+    let days = wait_days.clamp(WAIT_DAYS_MIN, WAIT_DAYS_MAX);
+    let days = if current < min_version { days.min(FORCED_WAIT_DAYS) } else { days };
+    let until = issued_at.saturating_add(days * 86_400);
+    (now_s < until).then_some(until)
+}
 
 /* ================================================================ the ceiling's update level */
 
@@ -234,7 +260,7 @@ fn metadata_url() -> String {
 }
 fn now_s() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() }
 fn http() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder().redirect(reqwest::redirect::Policy::limited(5)).connect_timeout(Duration::from_secs(15)).timeout(Duration::from_secs(600)).build().map_err(|e| e.to_string())
+    crate::tls::builder().redirect(reqwest::redirect::Policy::limited(5)).connect_timeout(Duration::from_secs(15)).timeout(Duration::from_secs(600)).build().map_err(|e| e.to_string())
 }
 /// A small file, read up to `max` bytes; Ok(None) when it isn't there (404), so a missing signature of one kind is fine.
 async fn get_small(c: &reqwest::Client, url: &str, max: usize) -> Result<Option<Vec<u8>>, String> {
@@ -259,8 +285,10 @@ pub async fn check() -> Result<Option<Release>, String> {
     let r = fetch_checked(platform).await?;
     save_seen(Seen { version: r.version, issued_at: r.issued_at, fresh_issued_at: r.fresh_issued_at });
     let cur = current();
+    let (wait, now) = (wait_days(), now_s());
+    let waiting = if r.version > cur { held_until(r.issued_at, now, wait, cur, r.min_version) } else { None };
     set_status(json!({ "current": version_text(cur), "latest": version_text(r.version), "min_version": version_text(r.min_version), "below_minimum": cur < r.min_version,
-        "signed_by": r.signer, "current_until": r.expires_text, "checked_at": now_s(), "error": null }));
+        "signed_by": r.signer, "current_until": r.expires_text, "checked_at": now, "error": null, "wait_days": wait, "waiting_until": waiting }));
     // A release rolled back on this machine isn't installed again; a newer one is (rollback.rs).
     Ok((r.version > cur && !crate::rollback::is_bad(&state::dir(), r.version)).then_some(r))
 }
@@ -482,6 +510,12 @@ async fn look(apply: bool) {
             if current() < r.min_version { ". THIS VERSION IS BELOW THE MINIMUM: update soon" } else { "" });
         return;
     }
+    // The cool-down: a release this new waits; a day only when this version is below its signed minimum.
+    if let Some(until) = held_until(r.issued_at, now_s(), wait_days(), current(), r.min_version) {
+        eprintln!("update: pavilion-node {} is out; it installs itself in {} hours (a cool-down after its release)",
+            version_text(r.version), until.saturating_sub(now_s()).div_ceil(3600));
+        return;
+    }
     // Only when nothing runs here: wait (up to a day, while the metadata is still good) for jobs to finish.
     for _ in 0..288 {
         if idle() || now_s() >= r.expires_at { break; }
@@ -608,6 +642,30 @@ mod tests {
         for bad in ["0.2", "0.2.1.4", "v0.2.1", "0.2.1-rc1", "", "0..1"] { assert_eq!(parse_version(bad), None, "{bad}"); }
         assert_eq!(app_of(Path::new("/Users/a/Applications/Pavilion Node.app/Contents/MacOS/pavilion-node")), Some(PathBuf::from("/Users/a/Applications/Pavilion Node.app")));
         assert_eq!(app_of(Path::new("/Users/a/.local/bin/pavilion-node")), None);
+    }
+
+    #[test]
+    fn a_new_release_waits_its_cool_down_unless_the_minimum_says_now() {
+        let issued = parse_time(ISSUED).unwrap();
+        let day = 86_400;
+        // three days after release, with the default week: held until day 7
+        assert_eq!(held_until(issued, issued + 3 * day, 7, (0, 2, 0), (0, 2, 0)), Some(issued + 7 * day));
+        // at and after day 7: goes
+        assert_eq!(held_until(issued, issued + 7 * day, 7, (0, 2, 0), (0, 2, 0)), None);
+        assert_eq!(held_until(issued, issued + 30 * day, 7, (0, 2, 0), (0, 2, 0)), None);
+        // below the signed minimum: a day, never at once (a forged release with min_version = its own version waits too)
+        assert_eq!(held_until(issued, issued + 60, 7, (0, 1, 9), (0, 2, 0)), Some(issued + day));
+        assert_eq!(held_until(issued, issued + 60, 7, (0, 2, 0), (0, 3, 0)), Some(issued + day));
+        assert_eq!(held_until(issued, issued + day, 7, (0, 1, 9), (0, 2, 0)), None);
+        // the wait is never under two days or over ninety, whatever config.json says
+        assert_eq!(held_until(issued, issued + day, 0, (0, 2, 0), (0, 2, 0)), Some(issued + 2 * day));
+        assert_eq!(held_until(issued, issued + 100 * day, 1000, (0, 2, 0), (0, 2, 0)), None);
+        assert_eq!(wait_days_of(&json!(null)), 7);
+        assert_eq!(wait_days_of(&json!(1)), 2);
+        assert_eq!(wait_days_of(&json!(14)), 14);
+        assert_eq!(wait_days_of(&json!(500)), 90);
+        assert_eq!(wait_days_of(&json!("3")), 7);
+        assert_eq!(wait_days_of(&json!(-4)), 7);
     }
 
     #[test]

@@ -302,7 +302,7 @@ impl Bases {
 }
 
 fn client(timeout: Option<Duration>) -> reqwest::Client {
-    let b = reqwest::Client::builder().no_proxy();
+    let b = crate::tls::builder().no_proxy();
     let b = match timeout { Some(t) => b.timeout(t), None => b };
     b.build().unwrap_or_default()
 }

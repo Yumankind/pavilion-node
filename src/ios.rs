@@ -422,7 +422,7 @@ async fn sim_app(vm: &Vm, b: &Build, dir: &Path, gate: &str, pavilion: &str, key
     let url = reqwest::Url::parse(gate)?;
     let host = url.host_str().unwrap_or_default().to_string() + &url.port().map(|p| format!(":{p}")).unwrap_or_default();
     let path = format!("/p/{pavilion}/node/jobs/{}/sim-app", b.job);
-    let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(std::time::Duration::from_secs(300)).build()?;
+    let http = crate::tls::builder().redirect(reqwest::redirect::Policy::none()).timeout(std::time::Duration::from_secs(300)).build()?;
     let mut rb = http.put(format!("{}{path}", gate.trim_end_matches('/'))).header("content-type", "application/zip");
     for (k, v) in crate::signing::signed_headers(key, &host, "PUT", &path, &bytes) { rb = rb.header(k, v); }
     let r = rb.body(bytes).send().await?;
@@ -457,7 +457,7 @@ async fn upload_screen(gate: &str, pavilion: &str, key: &ed25519_dalek::SigningK
     let host = url.host_str().unwrap_or_default().to_string() + &url.port().map(|p| format!(":{p}")).unwrap_or_default();
     let q: String = url::form_urlencoded_pairs(&[("device", device), ("appearance", appearance)]);
     let path = format!("/p/{pavilion}/node/jobs/{job}/screens/{n}?{q}");
-    let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(std::time::Duration::from_secs(120)).build()?;
+    let http = crate::tls::builder().redirect(reqwest::redirect::Policy::none()).timeout(std::time::Duration::from_secs(120)).build()?;
     let mut rb = http.put(format!("{}{path}", gate.trim_end_matches('/'))).header("content-type", "image/png");
     for (k, v) in crate::signing::signed_headers(key, &host, "PUT", &path, &png) { rb = rb.header(k, v); }
     let r = rb.body(png).send().await?;
@@ -737,7 +737,7 @@ async fn fetch_identity(gate: &str, pavilion: &str, key: &ed25519_dalek::Signing
     let host = url.host_str().unwrap_or_default().to_string() + &url.port().map(|p| format!(":{p}")).unwrap_or_default();
     let path = format!("/p/{pavilion}/node/jobs/{job}/signing");
     let body = rx.request();
-    let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(std::time::Duration::from_secs(60)).build()?;
+    let http = crate::tls::builder().redirect(reqwest::redirect::Policy::none()).timeout(std::time::Duration::from_secs(60)).build()?;
     let mut rb = http.post(format!("{}{path}", gate.trim_end_matches('/'))).header("content-type", "application/json");
     for (k, v) in crate::signing::signed_headers(key, &host, "POST", &path, &body) { rb = rb.header(k, v); }
     let r = rb.body(body).send().await?;

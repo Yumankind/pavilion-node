@@ -41,7 +41,7 @@ pub fn answer(status: u16, v: &Value) -> Answer {
 async fn send(gate: &str, path: &str, signer: &SigningKey, body: &[u8]) -> Result<Answer, String> {
     let url = reqwest::Url::parse(gate).map_err(|e| e.to_string())?;
     let host = url.host_str().unwrap_or_default().to_string() + &url.port().map(|p| format!(":{p}")).unwrap_or_default();
-    let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(std::time::Duration::from_secs(30)).build().map_err(|e| e.to_string())?;
+    let http = crate::tls::builder().redirect(reqwest::redirect::Policy::none()).timeout(std::time::Duration::from_secs(30)).build().map_err(|e| e.to_string())?;
     let mut rb = http.post(format!("{}{path}", gate.trim_end_matches('/'))).header("content-type", "application/json").body(body.to_vec());
     // Signed with exactly this key: `signed_headers` would swap in a key this run already moved to.
     for (k, v) in signed_headers(signer, &host, "POST", path, body) { rb = rb.header(k, v); }

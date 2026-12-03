@@ -528,7 +528,7 @@ impl AceStep {
             "--host".into(), "127.0.0.1".into(), "--port".into(), ACESTEP_PORT.to_string()];
         ctl.stage("starting ACE-Step");
         let base = super::resident::ensure(super::resident::Spec { name: "acestep", port: ACESTEP_PORT, argv, cwd: &dir, env, health: "/health", ready_within: std::time::Duration::from_secs(600) }, ctl).await?;
-        let c = reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(20)).build().map_err(|e| Stop::Failed(e.to_string()))?;
+        let c = crate::tls::builder().no_proxy().timeout(std::time::Duration::from_secs(20)).build().map_err(|e| Stop::Failed(e.to_string()))?;
         let lyrics = p.inputs["lyrics"].as_str().map(str::trim).filter(|l| !l.is_empty()).unwrap_or("[inst]");
         let seed = p.inputs["seed"].as_u64();
         let body = json!({ "prompt": p.prompt(), "lyrics": lyrics, "audio_duration": p.inputs["duration_s"].as_f64().unwrap_or(30.0).clamp(10.0, 300.0),

@@ -313,7 +313,7 @@ pub fn check_pavilion(expected: Option<&str>, claimed: &str) -> Result<()> {
 pub async fn run(dir: &Path) -> Result<()> {
     let mut b = Bridge::load(dir)?;
     let broker = parse_broker(&b.cfg.broker).map_err(|e| anyhow!(e))?;
-    let http = reqwest::Client::builder().timeout(Duration::from_secs(20)).build()?;
+    let http = crate::tls::builder().timeout(Duration::from_secs(20)).build()?;
     b.join(&http).await?;
     let addr = resolve_broker(&broker.host, broker.port).await.map_err(|e| anyhow!(e))?;
     let client_id = format!("pavilion-bridge-{}", &b.fingerprint()[..8].to_lowercase().replace(['-', '_'], "x"));

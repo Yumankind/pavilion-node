@@ -1,6 +1,6 @@
 [package]
 name = "pavilion-node"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 description = "Joins your own machine to a Cloud Pavilion: inventory, sandboxed jobs, a broker whose secrets are added by the Gate, and a resource guard."
 license = "Apache-2.0"
@@ -29,9 +29,13 @@ sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "time", "io-util", "io-std", "sync", "fs", "signal"] }
+# TLS (docs/POST-QUANTUM.md §2): rustls with the aws-lc-rs provider only, whose key exchange offers the hybrid
+# X25519MLKEM768 first (src/tls.rs). No `ring` feature on rustls, tokio-rustls or reqwest, so no classic-only provider
+# is compiled in to fall back to; reqwest's `-no-provider` variant takes the one src/tls.rs installs. aws-lc-sys was
+# already built for every release target through dimpl (below), and builds with the C compiler alone (no cmake).
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots-no-provider", "json", "stream"] }
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
@@ -42,8 +46,9 @@ mdns-sd = "0.21.7"
 # lent to this host, digests for camera logins. Mostly crates already in the tree through reqwest and ed25519-dalek.
 rumqttc = { version = "0.24", default-features = false }
 serialport = { version = "4", default-features = false }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+# ring stays for signatures (release keys) and the screen stream's own sealing (stream.rs), not for TLS.
 ring = "0.17"
 curve25519-dalek = "4"
 hmac = "0.12"
@@ -69,6 +74,8 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 # already in Cargo.lock through dimpl; the ring backend, already in the tree, so the test build adds no C library.
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+# The network check in src/tls.rs (ignored by default) trusts the usual web roots; already in Cargo.lock via reqwest.
+webpki-roots = "1"
 
 [profile.dev]
 debug = false

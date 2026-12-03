@@ -115,9 +115,8 @@ fn connector(ca_pem: &[u8]) -> Result<tokio_tungstenite::Connector> {
     let mut roots = rustls::RootCertStore::empty();
     for c in CertificateDer::pem_slice_iter(ca_pem) { roots.add(c.context("the CA file")?).context("the CA file")?; }
     if roots.is_empty() { bail!("the CA file holds no certificate"); }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let cfg = rustls::ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions()?.with_root_certificates(roots).with_no_client_auth();
-    Ok(tokio_tungstenite::Connector::Rustls(Arc::new(cfg)))
+    // Our provider (tls.rs): hybrid post-quantum key exchange first, like every other connection.
+    Ok(tokio_tungstenite::Connector::Rustls(Arc::new(crate::tls::client_config(roots)?)))
 }
 
 impl Session {
@@ -352,8 +351,7 @@ mod tests {
         let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&pem).map(|c| c.unwrap()).collect();
         let pk = PrivateKeyDer::from_pem_slice(&std::fs::read(&key).unwrap()).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let sc = rustls::ServerConfig::builder_with_provider(provider).with_safe_default_protocol_versions().unwrap().with_no_client_auth().with_single_cert(chain, pk).unwrap();
+        let sc = rustls::ServerConfig::builder_with_provider(crate::tls::provider()).with_safe_default_protocol_versions().unwrap().with_no_client_auth().with_single_cert(chain, pk).unwrap();
         let (addr, mut seen) = standin_tls("/mqtt", ("bridge", "s3cret"), Some(tokio_rustls::TlsAcceptor::from(Arc::new(sc)))).await;
         let url = format!("wss://localhost:{}/mqtt", addr.port());
         let mut s = Session::open(&url, addr, Some(&pem), "pavilion-bridge-test", Some(("bridge", "s3cret")), 30).await.unwrap();

@@ -91,7 +91,7 @@ async fn fetch_cisco(http: reqwest::Client, url: String) -> Result<Vec<u8>> {
     Ok(body)
 }
 fn http() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(std::time::Duration::from_secs(120)).build()?)
+    Ok(crate::tls::builder().redirect(reqwest::redirect::Policy::none()).timeout(std::time::Duration::from_secs(120)).build()?)
 }
 
 /// Whether a build's library is in `d` and is Cisco's file.

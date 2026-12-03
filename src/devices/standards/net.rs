@@ -46,7 +46,7 @@ pub async fn resolve(host: &str, port: u16) -> Result<SocketAddr, String> {
 /// An HTTP client pinned to `addr` for `host`: no proxy, no redirects. `insecure_tls` for LAN devices with their own
 /// self-signed certificates (printers over IPPS, hubs over https); the address is already pinned to the LAN.
 pub fn client(host: &str, addr: SocketAddr, timeout: Duration, insecure_tls: bool) -> Result<reqwest::Client, String> {
-    reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(timeout).connect_timeout(Duration::from_secs(5))
+    crate::tls::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(timeout).connect_timeout(Duration::from_secs(5))
         .danger_accept_invalid_certs(insecure_tls).resolve(host, addr).build().map_err(|e| e.to_string())
 }
 

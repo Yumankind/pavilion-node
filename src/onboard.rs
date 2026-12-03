@@ -130,7 +130,7 @@ pub async fn join(args: &[String]) -> Result<()> {
 async fn join_with_code(args: &[String], raw: &str, code: &str) -> Result<()> {
     let gate = gate_for(args, raw);
     gate_ok(&gate).map_err(|w| anyhow!(w))?;
-    let http = reqwest::Client::new();
+    let http = crate::tls::client();
     let r = http.post(format!("{gate}/pair")).json(&json!({ "code": code })).send().await.map_err(|e| anyhow!("couldn't reach {gate}: {e}"))?;
     let status = r.status().as_u16();
     let v: Value = r.json().await.unwrap_or(json!({}));

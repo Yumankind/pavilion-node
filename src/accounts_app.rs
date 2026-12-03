@@ -440,7 +440,7 @@ async fn person_sign_in(open: bool) -> Result<()> {
     let body = serde_json::to_vec(&json!({ "grant_type": "authorization_code", "code": code.as_str(), "code_verifier": verifier.as_str(), "client_id": CLIENT_ID,
         "redirect_uri": redirect, "alg": "P-256", "publicKey": b64u(&public), "name": computer_name() }))?;
     let token_url = gate.join("/oauth/token")?;
-    let mut rb = reqwest::Client::new().post(token_url.clone()).header("content-type", "application/json");
+    let mut rb = crate::tls::client().post(token_url.clone()).header("content-type", "application/json");
     for (k, v) in sign_headers(&key, &key_id, &token_url, "POST", &body) { rb = rb.header(k, v); }
     let res = rb.body(body).send().await.map_err(|e| anyhow!("couldn't reach the pavilion: {}", e.without_url()))?;
     let ok = res.status().is_success();
@@ -512,7 +512,7 @@ async fn signed(p: &Person, method: &str, rest: &str, body: Option<Vec<u8>>) -> 
     let key = signing_key(p)?;
     let bytes = body.unwrap_or_default();
     let m = reqwest::Method::from_bytes(method.as_bytes())?;
-    let mut rb = reqwest::Client::builder().timeout(std::time::Duration::from_secs(20)).build()?.request(m, url.clone());
+    let mut rb = crate::tls::builder().timeout(std::time::Duration::from_secs(20)).build()?.request(m, url.clone());
     for (k, v) in sign_headers(&key, &p.key, &url, method, &bytes) { rb = rb.header(k, v); }
     if !bytes.is_empty() { rb = rb.header("content-type", "application/json").body(bytes); }
     let res = rb.send().await.map_err(|e| anyhow!("couldn't reach the pavilion: {}", e.without_url()))?;

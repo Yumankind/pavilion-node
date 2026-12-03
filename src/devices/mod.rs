@@ -373,7 +373,7 @@ impl Real {
         let st = crate::state::load()?;
         let url = reqwest::Url::parse(&st.gate)?;
         let host = url.host_str().unwrap_or_default().to_string() + &url.port().map(|p| format!(":{p}")).unwrap_or_default();
-        let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).connect_timeout(CONNECT_TIMEOUT).timeout(timeout).build()?;
+        let http = crate::tls::builder().redirect(reqwest::redirect::Policy::none()).connect_timeout(CONNECT_TIMEOUT).timeout(timeout).build()?;
         Ok(Real { http, base: st.gate.trim_end_matches('/').to_string(), host, key: crate::state::key()?, timeout_s: timeout.as_secs() })
     }
 }
@@ -754,7 +754,7 @@ mod tests {
 
     #[tokio::test]
     async fn what_failed_is_said_in_words() {
-        let client = |t: u64| reqwest::Client::builder().connect_timeout(Duration::from_secs(2)).timeout(Duration::from_secs(t)).build().unwrap();
+        let client = |t: u64| crate::tls::builder().connect_timeout(Duration::from_secs(2)).timeout(Duration::from_secs(t)).build().unwrap();
         // Nothing listening: refused.
         let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = free.local_addr().unwrap().port();

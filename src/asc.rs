@@ -23,7 +23,7 @@ pub struct Asc { pub gate: String, pub pavilion: String, pub key: ed25519_dalek:
 impl Asc {
     pub fn new(gate: &str, pavilion: &str, key: ed25519_dalek::SigningKey, grant: &str) -> Result<Asc> {
         Ok(Asc { gate: gate.into(), pavilion: pavilion.into(), key, grant: grant.into(),
-            http: reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(120)).build()? })
+            http: crate::tls::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(120)).build()? })
     }
 
     /// One API call. `path` is Apple's (`/v1/apps?filter[bundleId]=…`). Returns the status and the JSON answer.
@@ -134,7 +134,7 @@ pub async fn send(a: &Asc, r: Release<'_>, wait: Duration) -> Result<Sent> {
         "attributes": { "assetType": "ASSET", "fileName": "App.ipa", "fileSize": size, "uti": "com.apple.ipa" },
         "relationships": { "buildUpload": { "data": { "type": "buildUploads", "id": s.upload } } } } })), "reserving the file").await?;
     let file_id = file["data"]["id"].as_str().ok_or_else(|| anyhow!("App Store Connect gave the file no id"))?.to_string();
-    let direct = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(600)).build()?;
+    let direct = crate::tls::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(600)).build()?;
     for (i, p) in parts(&file, size)?.into_iter().enumerate() {
         if p.length > 512 << 20 { return Err(anyhow!("an upload operation asks for a part over 512 MB")); }
         let chunk = {

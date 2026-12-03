@@ -1054,10 +1054,10 @@ mod tests {
             }
         });
         let mk = |packages: Vec<String>, role: bool| Arc::new(Broker { packages, gate: format!("http://127.0.0.1:{gate_port}"), pavilion: "pv".into(), job: "job_abc".into(),
-            key: SigningKey::from_bytes(&[7u8; 32]), grants: HashMap::new(), subnet: parse_subnet("127.0.0.0/8").unwrap(), http: reqwest::Client::new(),
+            key: SigningKey::from_bytes(&[7u8; 32]), grants: HashMap::new(), subnet: parse_subnet("127.0.0.0/8").unwrap(), http: crate::tls::client(),
             role: role.then(|| Arc::new(RoleDoor { mcp: "/node/mcp/steward".into(), epoch: Default::default(), grants: Default::default(), local: Default::default() })), work: None, slot: None });
         let (port, task) = mk(vec!["npm".into()], false).serve().await.unwrap();
-        let c = reqwest::Client::new();
+        let c = crate::tls::client();
         let r = c.get(format!("http://127.0.0.1:{port}/pkg/npm/@types%2fnode")).header("accept", "application/vnd.npm.install-v1+json")
             .bearer_auth("npm_token").header("cookie", "c=d").header("npm-session", "s1").header("x-pavilion-door-base", "http://evil.example").send().await.unwrap();
         assert_eq!(r.status(), 200);
@@ -1108,9 +1108,9 @@ mod tests {
             }
         });
         let broker = Arc::new(Broker { packages: vec![], gate: format!("http://127.0.0.1:{gate_port}"), pavilion: "pv".into(), job: "job_abc".into(),
-            key: SigningKey::from_bytes(&[7u8; 32]), grants: HashMap::new(), subnet: parse_subnet("127.0.0.0/8").unwrap(), http: reqwest::Client::new(), role: None, work: None, slot: None });
+            key: SigningKey::from_bytes(&[7u8; 32]), grants: HashMap::new(), subnet: parse_subnet("127.0.0.0/8").unwrap(), http: crate::tls::client(), role: None, work: None, slot: None });
         let (port, task) = broker.serve().await.unwrap();
-        let r = reqwest::Client::new().post(format!("http://127.0.0.1:{port}/v1/images/generations")).bearer_auth("sk-dummy")
+        let r = crate::tls::client().post(format!("http://127.0.0.1:{port}/v1/images/generations")).bearer_auth("sk-dummy")
             .header("x-pavilion-door-base", "http://evil.example").header("cookie", "a=b").header("content-type", "application/json")
             .body(r#"{"prompt":"a cat"}"#).send().await.unwrap();
         assert_eq!(r.status(), 200);
@@ -1192,7 +1192,7 @@ mod tests {
 
     fn test_broker(gate_port: u16) -> Arc<Broker> {
         Arc::new(Broker { packages: vec![], gate: format!("http://127.0.0.1:{gate_port}"), pavilion: "pv".into(), job: "job_abc".into(),
-            key: SigningKey::from_bytes(&[7u8; 32]), grants: HashMap::new(), subnet: parse_subnet("127.0.0.0/8").unwrap(), http: reqwest::Client::new(), role: None, work: None, slot: None })
+            key: SigningKey::from_bytes(&[7u8; 32]), grants: HashMap::new(), subnet: parse_subnet("127.0.0.0/8").unwrap(), http: crate::tls::client(), role: None, work: None, slot: None })
     }
 
     /// CONNECT from a sandbox → a signed WebSocket to the Gate's route for this job; bytes both ways; refusals as text.
@@ -1361,9 +1361,9 @@ mod tests {
             let mut door = crate::accounts::door(&id).unwrap();
             door.upstream = format!("http://127.0.0.1:{up_port}");
             let broker = Arc::new(Broker { packages: vec![], gate: "http://127.0.0.1:9".into(), pavilion: "pv".into(), job: "job_abc".into(), key: SigningKey::from_bytes(&[7u8; 32]),
-                grants: HashMap::new(), subnet: parse_subnet("127.0.0.0/8").unwrap(), http: reqwest::Client::new(), role: None, work: None, slot: Some(Arc::new(door)) });
+                grants: HashMap::new(), subnet: parse_subnet("127.0.0.0/8").unwrap(), http: crate::tls::client(), role: None, work: None, slot: Some(Arc::new(door)) });
             let (port, task) = broker.serve().await.unwrap();
-            let c = reqwest::Client::new();
+            let c = crate::tls::client();
             let base = format!("http://127.0.0.1:{port}/CLAUDE_SLOT/api.anthropic.com");
             let r = c.post(format!("{base}/v1/messages?beta=true")).bearer_auth("sk-ant-oat01-pavilion-placeholder").header("anthropic-beta", "claude-code-20250219,mcp-client-2025-04-04")
                 .header("cookie", "a=b").body(r#"{"model":"opus"}"#).send().await.unwrap();
@@ -1393,7 +1393,7 @@ mod tests {
             // A job without a slot has no such door.
             task.abort();
             let plain = Arc::new(Broker { packages: vec![], gate: "http://127.0.0.1:9".into(), pavilion: "pv".into(), job: "job_abc".into(), key: SigningKey::from_bytes(&[7u8; 32]),
-                grants: HashMap::new(), subnet: parse_subnet("127.0.0.0/8").unwrap(), http: reqwest::Client::new(), role: None, work: None, slot: None });
+                grants: HashMap::new(), subnet: parse_subnet("127.0.0.0/8").unwrap(), http: crate::tls::client(), role: None, work: None, slot: None });
             let (port, task) = plain.serve().await.unwrap();
             let r = c.post(format!("http://127.0.0.1:{port}/CLAUDE_SLOT/api.anthropic.com/v1/messages")).body("{}").send().await.unwrap();
             assert_eq!(r.status(), 403);
@@ -1425,7 +1425,7 @@ mod tests {
                     });
                 }
             });
-            let c = reqwest::Client::new();
+            let c = crate::tls::client();
             let cases = [("claude-code", "sk-ant-api03-REALKEYREALKEYREALKEY", "CLAUDE_SLOT", "api.anthropic.com", "/v1/messages", "x-api-key="),
                 ("codex", "sk-proj-REALKEYREALKEYREALKEY", "CODEX_SLOT", "api.openai.com", "/v1/responses", "authorization=Bearer "),
                 ("gemini-cli", "AIzaREALKEYREALKEYREALKEY0", "GEMINI_SLOT", "generativelanguage.googleapis.com", "/v1beta/models/gemini-2.5-pro:streamGenerateContent", "x-goog-api-key=")];
@@ -1435,7 +1435,7 @@ mod tests {
                 assert!(door.api_key && door.upstream == format!("https://{host}"), "{harness}");
                 door.upstream = format!("http://127.0.0.1:{up_port}");
                 let broker = Arc::new(Broker { packages: vec![], gate: "http://127.0.0.1:9".into(), pavilion: "pv".into(), job: "job_k".into(), key: SigningKey::from_bytes(&[7u8; 32]),
-                    grants: HashMap::new(), subnet: parse_subnet("127.0.0.0/8").unwrap(), http: reqwest::Client::new(), role: None, work: None, slot: Some(Arc::new(door)) });
+                    grants: HashMap::new(), subnet: parse_subnet("127.0.0.0/8").unwrap(), http: crate::tls::client(), role: None, work: None, slot: Some(Arc::new(door)) });
                 let (port, task) = broker.serve().await.unwrap();
                 let base = format!("http://127.0.0.1:{port}/{secret}/{host}");
                 let r = c.post(format!("{base}{path}?alt=sse")).header("x-api-key", "sk-ant-pavilion-placeholder").bearer_auth("sk-pavilion-placeholder")
@@ -1504,9 +1504,9 @@ mod tests {
             let mut door = crate::accounts::door_for(&id, "job_budget").unwrap();
             door.upstream = format!("http://127.0.0.1:{up_port}");
             let broker = Arc::new(Broker { packages: vec![], gate: "http://127.0.0.1:9".into(), pavilion: "pv".into(), job: "job_budget".into(), key: SigningKey::from_bytes(&[7u8; 32]),
-                grants: HashMap::new(), subnet: parse_subnet("127.0.0.0/8").unwrap(), http: reqwest::Client::new(), role: None, work: None, slot: Some(Arc::new(door)) });
+                grants: HashMap::new(), subnet: parse_subnet("127.0.0.0/8").unwrap(), http: crate::tls::client(), role: None, work: None, slot: Some(Arc::new(door)) });
             let (port, task) = broker.serve().await.unwrap();
-            let c = reqwest::Client::new();
+            let c = crate::tls::client();
             let url = format!("http://127.0.0.1:{port}/CLAUDE_SLOT/api.anthropic.com/v1/messages");
             let mut seen = vec![];
             for _ in 0..3 {
@@ -1576,7 +1576,7 @@ mod tests {
     }
     fn slot_broker(door: crate::accounts::SlotDoor, job: &str) -> Arc<Broker> {
         Arc::new(Broker { packages: vec![], gate: "http://127.0.0.1:9".into(), pavilion: "pv".into(), job: job.into(), key: SigningKey::from_bytes(&[7u8; 32]),
-            grants: HashMap::new(), subnet: parse_subnet("127.0.0.0/8").unwrap(), http: reqwest::Client::new(), role: None, work: None, slot: Some(Arc::new(door)) })
+            grants: HashMap::new(), subnet: parse_subnet("127.0.0.0/8").unwrap(), http: crate::tls::client(), role: None, work: None, slot: Some(Arc::new(door)) })
     }
 
     /// A Codex slot (WORK-ROUTING §9): the access token refreshed on the host when near its end, added with the account
@@ -1596,7 +1596,7 @@ mod tests {
             let mut door = crate::accounts::door(&id).unwrap();
             door.upstream = format!("http://127.0.0.1:{up}");
             let (port, task) = slot_broker(door, "job_codex").serve().await.unwrap();
-            let c = reqwest::Client::new();
+            let c = crate::tls::client();
             let base = format!("http://127.0.0.1:{port}/CODEX_SLOT/chatgpt.com/backend-api/codex");
             // A turn: near its end, the token is refreshed here first, then the real one goes out with the account id.
             let r = c.post(format!("{base}/responses")).bearer_auth("placeholder-jwt").header("chatgpt-account-id", "pavilion-placeholder").header("originator", "codex_exec")
@@ -1665,7 +1665,7 @@ mod tests {
             let mut door = crate::accounts::door(&id).unwrap();
             door.upstream = format!("http://127.0.0.1:{up}");
             let (port, task) = slot_broker(door, "job_gemini").serve().await.unwrap();
-            let c = reqwest::Client::new();
+            let c = crate::tls::client();
             let base = format!("http://127.0.0.1:{port}/GEMINI_SLOT/cloudcode-pa.googleapis.com");
             let r = c.post(format!("{base}/v1internal:streamGenerateContent?alt=sse")).bearer_auth("ya29.pavilion-placeholder").body(r#"{"model":"gemini-2.5-pro"}"#).send().await.unwrap();
             assert_eq!(r.status(), 200);

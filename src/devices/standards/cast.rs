@@ -180,7 +180,9 @@ impl rustls::client::danger::ServerCertVerifier for AnyCert {
 pub async fn open(e: &External) -> Result<(Session<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>, SocketAddr), String> {
     let a = net::parse_addr(&e.address, &["cast", "tcp"], "cast", |_| 8009)?;
     let addr = net::resolve(&a.host, a.port).await?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    // Our provider (tls.rs), hybrid post-quantum key exchange first. The certificate isn't checked (AnyCert), but the
+    // traffic is still kept from someone recording the LAN.
+    let provider = crate::tls::provider();
     let cfg = rustls::ClientConfig::builder_with_provider(provider.clone()).with_safe_default_protocol_versions().map_err(|e| e.to_string())?
         .dangerous().with_custom_certificate_verifier(Arc::new(AnyCert(provider))).with_no_client_auth();
     let tcp = tokio::time::timeout(Duration::from_secs(5), tokio::net::TcpStream::connect(addr)).await.map_err(|_| format!("{} didn't answer on {addr}", e.id))?.map_err(|err| format!("can't reach {}: {err}", e.id))?;
@@ -306,7 +308,7 @@ pub mod tests {
         let made = rcgen::generate_simple_self_signed(vec!["Chromecast test".to_string()]).unwrap();
         let cert = CertificateDer::from(made.cert.der().to_vec());
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(made.signing_key.serialize_der()));
-        let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions().unwrap()
+        let cfg = rustls::ServerConfig::builder_with_provider(crate::tls::provider()).with_safe_default_protocol_versions().unwrap()
             .with_no_client_auth().with_single_cert(vec![cert], key).unwrap();
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -360,10 +362,10 @@ pub mod tests {
         assert!(log.lock().unwrap().iter().any(|m| m["msg"]["type"] == "PONG"));
         // The device (here: this test, from 127.0.0.1) fetches the asset from the node, with ranges.
         let url = load["msg"]["media"]["contentId"].as_str().unwrap().to_string();
-        let r = reqwest::Client::new().get(&url).header("range", "bytes=0-3").send().await.unwrap();
+        let r = crate::tls::client().get(&url).header("range", "bytes=0-3").send().await.unwrap();
         assert_eq!(r.status().as_u16(), 206);
         assert_eq!(r.bytes().await.unwrap().as_ref(), &png[..4]);
-        assert_eq!(reqwest::get(format!("{}x", url)).await.unwrap().status().as_u16(), 404);
+        assert_eq!(crate::tls::client().get(format!("{}x", url)).send().await.unwrap().status().as_u16(), 404);
         assert_eq!(control(&e, "pause", None).await.unwrap(), json!({ "done": true }));
         assert!(log.lock().unwrap().iter().any(|m| m["msg"]["type"] == "PAUSE" && m["msg"]["mediaSessionId"] == 1));
         assert_eq!(control(&e, "volume", Some(30.0)).await.unwrap(), json!({ "done": true }));

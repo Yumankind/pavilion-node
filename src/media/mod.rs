@@ -110,7 +110,7 @@ impl Gate {
         let st = crate::state::load()?;
         let url = reqwest::Url::parse(&st.gate)?;
         let host = url.host_str().unwrap_or_default().to_string() + &url.port().map(|p| format!(":{p}")).unwrap_or_default();
-        Ok(Gate { http: reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(120)).build()?,
+        Ok(Gate { http: crate::tls::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(120)).build()?,
             base: st.gate.trim_end_matches('/').to_string(), host, pav: st.pavilion, key: crate::state::key()? })
     }
     fn path(&self, p: &str) -> String { format!("/p/{}/node/media{p}", self.pav) }
@@ -260,7 +260,7 @@ fn boot_free_mb() -> u64 { let d = catalog::disk(Path::new("/System/Volumes/Data
 
 /// Models held by Ollama give their memory back first (one generation on the machine at a time).
 async fn evict_resident() {
-    let c = reqwest::Client::builder().timeout(Duration::from_secs(3)).build().unwrap();
+    let c = crate::tls::builder().timeout(Duration::from_secs(3)).build().unwrap();
     let Ok(r) = c.get("http://127.0.0.1:11434/api/ps").send().await else { return };
     let Ok(v) = r.json::<Value>().await else { return };
     for m in v["models"].as_array().cloned().unwrap_or_default() {

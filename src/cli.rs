@@ -217,7 +217,7 @@ impl Gate {
     fn new(gate: &str, pavilion: &str, key: ed25519_dalek::SigningKey) -> Result<Gate, String> {
         let url = reqwest::Url::parse(gate).map_err(|e| e.to_string())?;
         let host = url.host_str().unwrap_or_default().to_string() + &url.port().map(|p| format!(":{p}")).unwrap_or_default();
-        Ok(Gate { http: reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(120)).build().map_err(|e| e.to_string())?,
+        Ok(Gate { http: crate::tls::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(120)).build().map_err(|e| e.to_string())?,
             base: gate.trim_end_matches('/').to_string(), host, pav: pavilion.into(), key })
     }
     async fn send(&self, method: &str, path: &str, ctype: &str, body: Vec<u8>) -> Result<reqwest::Response, String> {
