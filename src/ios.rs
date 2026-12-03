@@ -946,6 +946,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")] // runs plutil / security, which only a Mac has (public CI on Linux, 3 Dec 2026)
     fn an_archive_is_read_and_its_bundle_checked() {
         let root = std::env::temp_dir().join(format!("ios-arch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -1041,6 +1042,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")] // runs plutil / security, which only a Mac has (public CI on Linux, 3 Dec 2026)
     fn a_throwaway_keychain_is_deleted() {
         let d = std::env::temp_dir().join(format!("ios-kc-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap();
