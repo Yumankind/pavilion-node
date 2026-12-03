@@ -1075,6 +1075,9 @@ mod tests {
     #[test]
     fn an_identity_goes_in_through_a_pipe_and_signs_from_the_named_keychain() {
         if !Path::new("/usr/bin/openssl").exists() { return; }
+        // GitHub's macOS runners won't let codesign use a self-signed identity from a fresh keychain ("no identity
+        // found"); it runs on a real Mac (public CI, 3 Dec 2026).
+        if std::env::var_os("CI").is_some() { return; }
         let d = std::env::temp_dir().join(format!("ios-kc-p12-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap();
         let (key, cert, p12) = (d.join("k.pem"), d.join("c.pem"), d.join("gen.p12"));
