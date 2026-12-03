@@ -1,0 +1,18 @@
+[package]
+name = "pavilion-term"
+version = "0.1.0"
+edition = "2021"
+description = "Runs inside a Cloud Pavilion cloud computer: one shell on a pseudo-terminal per terminal app, its output kept (1 MiB) and carried to the console's own terminal view (docs/TERMINAL.md)."
+license = "Apache-2.0"
+publish = false
+
+# No dependencies: the few C calls a pseudo-terminal needs (posix_openpt, ioctl, setsid, kill) are declared in pty.rs.
+[dependencies]
+
+# Small and static: built for Linux with musl and Rust's own linker (build.sh), written into the computer by the Gate.
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

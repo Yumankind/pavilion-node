@@ -11,8 +11,11 @@
 //!
 //! The node checks everything before it runs anything: the signature, this machine, not expired, never seen before
 //! (remembered on disk), a known action with exactly its arguments, and this machine's own ceiling in config.json
-//! (`"simulators": "off"` switches them all off; `"simulator_actions": [...]` lists the ones it takes: by default start,
-//! stop, screenshot and open a link; install and launch run an app on this Mac as its user, so the owner adds them here). Each action maps to
+//! (off until the owner switches them on here, `pavilion-node sims on`, which writes `"simulators": "on"`: security audit
+//! 3 Dec 2026, M7; `"simulator_actions": [...]` lists the ones it takes: by default start, stop, screenshot and open a
+//! link; install and launch run an app on this Mac as its user, so the owner adds them here; a link to this computer or
+//! its own network, `localhost`, a private, link-local or loopback address, is refused unless `"simulator_urls": "local"`,
+//! `pavilion-node sims urls local`, since a simulator's browser stands inside that network). Each action maps to
 //! one fixed argument list (`xcrun simctl …`, `emulator -avd …`, `adb -s emulator-NNNN …`), never a shell on this
 //! machine. The pavilion names a device by the inventory's hashed id; its UDID or AVD name never leaves this machine,
 //! and is scrubbed from any error sent back. An app build is an untrusted file: size and hash as the signed message
@@ -40,30 +43,55 @@ const MAX_LIFE_MS: u64 = 16 * 60_000;
 /* ================================================================ the machine's own ceiling (config.json) */
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct Ceiling { pub on: bool, pub actions: Vec<String>, pub problem: Option<String> }
-/// `"simulators": "on"` (the default) or `"off"`; `"simulator_actions"` lists which of the six it takes. Without that
-/// list, DEFAULT_ACTIONS: an app installed or launched runs on this Mac as its user (an iOS simulator is no sandbox;
-/// an emulator's app reaches this Mac's 127.0.0.1 as 10.0.2.2), so the owner turns those on here. Anything else: off, with why.
+pub struct Ceiling { pub on: bool, pub actions: Vec<String>, pub problem: Option<String>, pub local_urls: bool }
+/// Said when the owner never switched simulator actions on here: what to type, on this machine.
+pub const OFF_UNTIL_ON: &str = "simulator actions are off on this machine until its owner switches them on there: pavilion-node sims on";
+/// `"simulators": "on"` or `"off"` (the default since 3 Dec 2026, M7: off, with the one command that switches them on);
+/// `"simulator_actions"` lists which of the six it takes. Without that list, DEFAULT_ACTIONS: an app installed or
+/// launched runs on this Mac as its user (an iOS simulator is no sandbox; an emulator's app reaches this Mac's 127.0.0.1
+/// as 10.0.2.2), so the owner turns those on here. `"simulator_urls": "local"` lets a link reach this computer and its
+/// own network (`url_is_local`). Anything else: off, with why.
 pub fn ceiling(cfg: &Value) -> Ceiling {
     let all = || DEFAULT_ACTIONS.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-    let off = |why: &str| Ceiling { on: false, actions: vec![], problem: Some(why.to_string()) };
+    let off = |why: &str| Ceiling { on: false, actions: vec![], problem: Some(why.to_string()), local_urls: false };
     match &cfg["simulators"] {
-        Value::Null => {}
+        Value::Null => return off(OFF_UNTIL_ON),
         Value::String(s) if s == "on" => {}
-        Value::String(s) if s == "off" => return Ceiling { on: false, actions: vec![], problem: None },
+        Value::String(s) if s == "off" => return Ceiling { on: false, actions: vec![], problem: None, local_urls: false },
         _ => return off("config.json: simulators is \"on\" or \"off\"; anything else switches them off"),
     }
+    let local_urls = match &cfg["simulator_urls"] {
+        Value::Null => false,
+        Value::String(s) if s == "local" => true,
+        Value::String(s) if s == "public" => false,
+        _ => return off("config.json: simulator_urls is \"public\" or \"local\"; anything else switches simulator actions off"),
+    };
     match &cfg["simulator_actions"] {
-        Value::Null => Ceiling { on: true, actions: all(), problem: None },
+        Value::Null => Ceiling { on: true, actions: all(), problem: None, local_urls },
         Value::Array(a) => {
             let mut v = vec![];
             for x in a {
                 match x.as_str().filter(|s| ACTIONS.contains(s)) { Some(s) => { if !v.iter().any(|y| y == s) { v.push(s.to_string()); } } None => return off(&format!("config.json: simulator_actions lists only {}", ACTIONS.join(", "))) }
             }
-            Ceiling { on: !v.is_empty(), actions: v, problem: None }
+            Ceiling { on: !v.is_empty(), actions: v, problem: None, local_urls }
         }
         _ => off("config.json: simulator_actions is a list"),
     }
+}
+/// `pavilion-node sims on|off|status|urls public|local`: the owner's switch, at the machine (M7). It writes config.json;
+/// a running node reads it at the next action, and tells the pavilion with its next inventory.
+pub fn cli(args: &[String]) -> anyhow::Result<()> {
+    let say = |c: &Ceiling| println!("simulator actions: {}{}", if c.on { format!("on ({})", c.actions.join(", ")) } else { c.problem.clone().unwrap_or_else(|| "off".into()) },
+        if c.on { if c.local_urls { "; links may go to this computer and its own network" } else { "; links to this computer and its own network are refused" } } else { "" });
+    match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        [] | ["status"] => {}
+        ["on"] => crate::state::set_config("simulators", json!("on"))?,
+        ["off"] => crate::state::set_config("simulators", json!("off"))?,
+        ["urls", w @ ("public" | "local")] => crate::state::set_config("simulator_urls", json!(w))?,
+        _ => anyhow::bail!("usage: pavilion-node sims [on|off|status|urls public|local]"),
+    }
+    say(&ceiling(&crate::state::config()));
+    Ok(())
 }
 /// What the inventory says, so the Gate doesn't ask for what this machine refuses. `v` is this protocol's version.
 pub fn report(cfg: &Value) -> Value { let c = ceiling(cfg); json!({ "v": 1, "on": c.on, "actions": c.actions }) }
@@ -99,6 +127,55 @@ pub fn url_ok(u: &str) -> bool {
     u.len() <= 2048 && !authority.is_empty() && !authority.contains('@') && authority.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b))
         && u.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&()*+,;=%".contains(&b))
 }
+/// Whether an https link's host is this computer or its own network (M7): `localhost` and `*.localhost`, `*.local`
+/// (mDNS on the LAN), `*.internal`, a name with no dot (an intranet name), and any loopback, private, link-local, shared
+/// (100.64/10), unspecified or broadcast address, IPv4 or IPv6 (and IPv4 inside IPv6). A public name that resolves to
+/// such an address isn't caught here (the simulator resolves it itself); this is about links that name them.
+pub fn url_is_local(u: &str) -> bool { url_host(u).is_some_and(|h| host_is_local(&h)) }
+/// The host of an https link, lower-case, without brackets, port or a final dot.
+fn url_host(u: &str) -> Option<String> {
+    let rest = u.strip_prefix("https://")?;
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    let host = if let Some(h) = authority.strip_prefix('[') { h.split(']').next().unwrap_or_default().to_string() }
+        else { authority.rsplit_once(':').map(|(h, p)| if p.bytes().all(|b| b.is_ascii_digit()) { h } else { authority }).unwrap_or(authority).to_string() };
+    Some(host.trim_end_matches('.').to_ascii_lowercase())
+}
+/// Whether any address a name resolves to is local (`host_is_local`): `10.0.2.2.nip.io`, `127.0.0.1.sslip.io` or any
+/// name pointed at this computer's network (review of 3 Dec 2026).
+pub fn answers_local(ips: &[std::net::IpAddr]) -> bool { ips.iter().any(|ip| host_is_local(&ip.to_string())) }
+/// For a link the ceiling doesn't let reach this computer's network: its host resolved here, and refused if any answer
+/// is local, or if it doesn't resolve. The simulator resolves the name again itself, so a name whose answers change
+/// between the two (DNS rebinding) isn't caught; a link naming a public address needs no lookup.
+pub async fn resolves_public(u: &str) -> Result<(), String> {
+    let host = url_host(u).ok_or("not an https link")?;
+    if host.parse::<std::net::IpAddr>().is_ok() { return if host_is_local(&host) { Err(LOCAL_LINK.into()) } else { Ok(()) }; }
+    let ips: Vec<std::net::IpAddr> = tokio::time::timeout(Duration::from_secs(5), tokio::net::lookup_host((host.as_str(), 443))).await
+        .map_err(|_| format!("finding {host} took too long, so the link isn't opened"))?
+        .map_err(|_| format!("{host} wasn't found from this machine, so the link isn't opened"))?.map(|a| a.ip()).collect();
+    if ips.is_empty() { return Err(format!("{host} has no address, so the link isn't opened")); }
+    if answers_local(&ips) { return Err(LOCAL_LINK.into()); }
+    Ok(())
+}
+const LOCAL_LINK: &str = "the link goes to this computer or its own network, which this machine's owner hasn't allowed (pavilion-node sims urls local, on it)";
+fn host_is_local(host: &str) -> bool {
+    use std::net::{IpAddr, Ipv4Addr};
+    let v4 = |a: Ipv4Addr| { let o = a.octets(); a.is_loopback() || a.is_private() || a.is_link_local() || a.is_unspecified() || a.is_broadcast() || o[0] == 0 || (o[0] == 100 && (64..128).contains(&o[1])) || (o[0] == 198 && (18..20).contains(&o[1])) };
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(a) => v4(a),
+            IpAddr::V6(a) => {
+                let s = a.segments();
+                // NAT64 (64:ff9b::/96 and the local-use 64:ff9b:1::/48) reaches IPv4 addresses, private ones too.
+                let nat64 = s[0] == 0x64 && s[1] == 0xff9b && (s[2..6] == [0, 0, 0, 0] || s[2] == 1);
+                nat64 || a.is_loopback() || a.is_unspecified() || (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80 || (s[0] & 0xffc0) == 0xfec0
+                    || a.to_ipv4_mapped().is_some_and(v4) || (s[..6] == [0, 0, 0, 0, 0, 0] && v4(Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8)))
+            }
+        };
+    }
+    // An address written another way (a bare number, hex, octal, two or three parts) is read by browsers as IPv4.
+    if !host.is_empty() && host.split('.').all(|p| !p.is_empty() && (p.bytes().all(|b| b.is_ascii_digit()) || p.starts_with("0x"))) { return true; }
+    !host.contains('.') || host == "localhost" || [".localhost", ".local", ".internal", ".lan", ".home.arpa"].iter().any(|t| host.ends_with(t))
+}
 /// A bundle id (com.example.App) or a package name (com.example.app).
 pub fn app_ok(a: &str, p: &Platform) -> bool {
     let parts: Vec<&str> = a.split('.').collect();
@@ -129,7 +206,12 @@ pub fn check(env: &Value, pavilion: &str, machine: &str, now_ms: u64, c: &Ceilin
         "boot" => { keys(&[])?; Op::Boot }
         "shutdown" => { keys(&[])?; Op::Shutdown }
         "screenshot" => { keys(&[])?; Op::Screenshot }
-        "open_url" => { keys(&["url"])?; let u = s("url"); if !url_ok(&u) { return Err("url is an https link, without a login or quotes in it".into()); } Op::OpenUrl(u) }
+        "open_url" => {
+            keys(&["url"])?; let u = s("url");
+            if !url_ok(&u) { return Err("url is an https link, without a login or quotes in it".into()); }
+            if !c.local_urls && url_is_local(&u) { return Err(LOCAL_LINK.into()); }
+            Op::OpenUrl(u)
+        }
         "install" => {
             keys(&["asset", "size", "sha256", "launch"])?;
             let (asset, sha) = (s("asset"), s("sha256"));
@@ -146,6 +228,13 @@ pub fn check(env: &Value, pavilion: &str, machine: &str, now_ms: u64, c: &Ceilin
         _ => unreachable!(),
     };
     Ok(Act { id, action: action.to_string(), device, platform, op, by: env["by"].as_str().unwrap_or("").chars().take(80).collect(), expires_ms: exp })
+}
+
+/// The fields a member's order covers (orders.rs KINDS "sim"), from what this node is about to act on: for an install,
+/// the hash its downloaded bytes are compared with in `run`, so a signed install runs only the build that was signed.
+pub fn sim_fields(act: &Act, env: &Value) -> Vec<(&'static str, String)> {
+    let (sha, launch) = match &act.op { Op::Install { sha256, .. } => (json!(sha256), env["args"]["launch"].clone()), _ => (Value::Null, Value::Null) };
+    crate::orders::fields_of("sim", &json!({ "action": act.action, "device": act.device, "url": env["args"]["url"], "asset": env["args"]["asset"], "app": env["args"]["app"], "sha256": sha, "launch": launch }))
 }
 
 /* ================================================================ which device, and the fixed argument lists */
@@ -355,11 +444,21 @@ async fn handle(c: &Ctx, payload: &str, sig: &str) {
             return;
         }
     };
+    // A link's name resolved here (review of 3 Dec 2026): refused if it points at this computer's network.
+    if let (Op::OpenUrl(u), false) = (&act.op, ceiling(&cfg).local_urls) {
+        if let Err(why) = resolves_public(u).await {
+            history.add(json!({ "at": now_ms(), "act": act.id, "status": "refused", "error": why }));
+            if crate::devices::Seen::at(&dir()).first_time(&act.id, act.expires_ms / 1000, now_ms() / 1000).unwrap_or(false) { send(&act.id, "refused", json!({ "note": why })); }
+            return;
+        }
+    }
     // A member's own signature beside the action (orders.rs, MACHINES.md phase 4): needed once the key list asks for it.
     // An agent's action carries none, so a machine that requires them takes simulator actions from people only.
     // Fail closed (review of 30 Nov 2026): without its state the node can't tell whether an order is needed, so it refuses.
     let checked = crate::state::load().map_err(|e| format!("this machine couldn't read its own state to check the signature ({e})")).and_then(|st| {
-        let f = crate::orders::fields_of("sim", &json!({ "action": act.action, "device": act.device, "url": env["args"]["url"], "asset": env["args"]["asset"], "app": env["args"]["app"] }));
+        // An install's `sha256` is covered: the bytes are later compared with the hash in this same envelope, which is
+        // then the hash the member signed, not one the Gate chose (review of 30 Nov 2026). `launch` too.
+        let f = sim_fields(&act, &env);
         crate::orders::check(&crate::orders::Policy::now(&st), &st, "sim", &f, &env["order"], now_ms(), &mut crate::orders::seen_store())
     });
     if let Err(why) = checked {
@@ -554,6 +653,116 @@ async fn fetch_build(c: &Ctx, id: &str, size: u64) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/* ================================================================ watching an emulator live (APP-BUILDS.md §7) */
+//
+// The same stills as a sandbox's screen (screen.rs, `still.lease` → `still.frame`, JPEG under 160 kB, one per 2 s at
+// most), from a running Android emulator of this machine. The lease names the emulator by its hashed id (`avd_…`) and
+// carries the pavilion's signature over what it allows (`watch`), so a lease the cloud made up without the pavilion's
+// key is refused, like a simulator action:
+//   watch = {payload, sig}; payload = base64url of {v: 1, pavilion, machine, device, lease, expiresAt},
+//   sig = Ed25519 by the pavilion's key over `pavilion-emulator-watch-v1\n<payload>` (its own prefix).
+// The Gate gives a lease only to a person who sees the build installed on that emulator. Here: the machine's simulator
+// ceiling is on and takes screenshots, the node isn't paused, and a key list that wants members' signatures on
+// simulator actions isn't bypassed: such a machine says no (watching isn't member-signed yet).
+
+/// The frame size and pixel layout of `adb exec-out screencap` (raw, no PNG): a 12-byte header (width, height, format,
+/// little-endian), 16 bytes on Android 9 and later (a colour space after them), then the pixels.
+pub fn raw_screencap(b: &[u8]) -> Result<crate::screen::Picture, String> {
+    let r = |i: usize| b.get(i..i + 4).map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]));
+    let (w, h, f) = (r(0).ok_or("no header")?, r(4).ok_or("no header")?, r(8).ok_or("no header")?);
+    if w == 0 || h == 0 || w > 4096 || h > 4096 { return Err(format!("an unusual screen size {w}×{h}")); }
+    let bpp: usize = match f { 1 | 2 | 5 => 4, 3 => 3, 4 => 2, _ => return Err(format!("pixel format {f} isn't one this node reads")) };
+    let n = w as usize * h as usize * bpp;
+    let off = if b.len() == 16 + n { 16 } else if b.len() == 12 + n { 12 } else { return Err("the screen's bytes don't match its size".into()) };
+    let px = &b[off..];
+    let mut rgb = Vec::with_capacity(w as usize * h as usize * 3);
+    match f {
+        1 | 2 => for c in px.chunks_exact(4) { rgb.extend_from_slice(&c[..3]); },
+        5 => for c in px.chunks_exact(4) { rgb.extend_from_slice(&[c[2], c[1], c[0]]); },
+        3 => rgb.extend_from_slice(px),
+        _ => for c in px.chunks_exact(2) {
+            let v = u16::from_le_bytes([c[0], c[1]]);
+            let (r5, g6, b5) = ((v >> 11) & 0x1f, (v >> 5) & 0x3f, v & 0x1f);
+            rgb.extend_from_slice(&[((r5 << 3) | (r5 >> 2)) as u8, ((g6 << 2) | (g6 >> 4)) as u8, ((b5 << 3) | (b5 >> 2)) as u8]);
+        },
+    }
+    Ok(crate::screen::Picture { w, h, rgb })
+}
+
+/// What a lease for an emulator allows, checked against this machine and the lease itself: the device's id.
+pub fn check_watch(v: &Value, pavilion_key: &str, pavilion: &str, machine: &str, now_ms: u64) -> Result<String, String> {
+    let (Some(p), Some(s)) = (v["watch"]["payload"].as_str().filter(|p| p.len() <= 2000), v["watch"]["sig"].as_str().filter(|s| s.len() <= 200)) else { return Err("the request isn't signed by the pavilion".into()) };
+    let ok = (|| {
+        use ed25519_dalek::{Verifier, VerifyingKey};
+        let pk = <[u8; 32]>::try_from(unb64(pavilion_key).ok()?.as_slice()).ok()?;
+        let sig = ed25519_dalek::Signature::from_slice(&unb64(s).ok()?).ok()?;
+        VerifyingKey::from_bytes(&pk).ok()?.verify(format!("pavilion-emulator-watch-v1\n{p}").as_bytes(), &sig).ok()
+    })().is_some();
+    if !ok { return Err("the request's signature isn't the pavilion's".into()); }
+    let e: Value = unb64(p).ok().and_then(|b| serde_json::from_slice(&b).ok()).ok_or("the request didn't read")?;
+    if e["v"] != 1 || e["pavilion"] != pavilion || e["machine"] != machine { return Err("the request is for another machine".into()); }
+    if e["lease"] != v["lease"] || e["device"] != v["device"] { return Err("the request's signature covers another lease".into()); }
+    if now_ms > e["expiresAt"].as_u64().unwrap_or(0) || e["expiresAt"].as_u64().unwrap_or(0) > now_ms + MAX_LIFE_MS { return Err("the request expired".into()); }
+    let d = e["device"].as_str().unwrap_or_default();
+    if !d.starts_with("avd_") || device_ok(d).is_none() { return Err("only an Android emulator can be watched this way".into()); }
+    Ok(d.to_string())
+}
+
+/// When each emulator last sent a still, and which are being captured now (one at a time, one per 2 s at most).
+static WATCHED: std::sync::Mutex<Option<(std::collections::HashMap<String, std::time::Instant>, Vec<String>)>> = std::sync::Mutex::new(None);
+
+/// The answer to a `still.lease` naming an emulator (`device`): a `still.frame`, a `still.none` with why, or nothing
+/// when asked again sooner than every 2 s. Never the host's own screen: only the emulator's, through adb.
+pub async fn emulator_still(v: &Value) -> Option<Value> {
+    let lease = v["lease"].as_str().filter(|s| (1..=40).contains(&s.len()))?.to_string();
+    let agent = v["agent"].as_str().filter(|s| (1..=80).contains(&s.len()))?.to_string();
+    let none = |why: &str| json!({ "t": "still.none", "lease": lease, "agent": agent, "why": why });
+    let st = match crate::state::load() { Ok(s) => s, Err(_) => return Some(none("this machine couldn't read its own state")) };
+    let device = match check_watch(v, &st.pavilion_key, &st.pavilion, &st.machine, now_ms()) { Ok(d) => d, Err(why) => return Some(none(&why)) };
+    let c = ceiling(&crate::state::config());
+    if !c.on || !c.actions.iter().any(|a| a == "screenshot") { return Some(none("this machine's owner switched off screenshots of its simulators and emulators")); }
+    if crate::state::paused() { return Some(none("this machine's owner paused the node")); }
+    if crate::orders::Policy::now(&st).required("sim") { return Some(none("this machine takes simulator actions only when a member signed them, and watching isn't signed yet")); }
+    let side = |k: &str, d: u32| v[k].as_u64().map_or(d, |x| x.clamp(16, crate::screen::MAX_SIDE as u64) as u32);
+    let (mw, mh) = (side("max_w", 640), side("max_h", 400));
+    let go = {
+        let mut g = WATCHED.lock().unwrap_or_else(|p| p.into_inner());
+        let (sent, busy) = g.get_or_insert_with(Default::default);
+        if busy.contains(&device) || sent.get(&device).is_some_and(|t| t.elapsed() < Duration::from_millis(2000)) { false } else {
+            busy.push(device.clone());
+            sent.retain(|_, t| t.elapsed() < Duration::from_secs(600));
+            sent.insert(device.clone(), std::time::Instant::now());
+            true
+        }
+    };
+    if !go { return None; }
+    let r = emulator_capture(&device, mw, mh).await;
+    if let Some((_, busy)) = WATCHED.lock().unwrap_or_else(|p| p.into_inner()).as_mut() { busy.retain(|d| d != &device); }
+    Some(match r {
+        Ok(jpg) => {
+            let (w, h) = crate::screen::jpeg_size(&jpg).unwrap_or((0, 0));
+            json!({ "t": "still.frame", "lease": lease, "agent": agent, "at": now_ms(), "mime": "image/jpeg", "w": w, "h": h, "b64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &jpg) })
+        }
+        Err(why) => none(&why),
+    })
+}
+
+/// adb's raw screen of the emulator → fit → JPEG under 160 kB. Its AVD name and serial never leave in an error.
+async fn emulator_capture(device: &str, mw: u32, mh: u32) -> Result<Vec<u8>, String> {
+    let adb = crate::hardware::adb().ok_or("adb isn't here (Android SDK › platform-tools)")?.to_string_lossy().to_string();
+    let avd = crate::hardware::avd_dirs().into_iter().map(|(n, _)| n).find(|n| avd_ok(n) && crate::hardware::avd_id(n) == device).ok_or("no emulator with that id here any more")?;
+    let (a2, avd2) = (adb.clone(), avd.clone());
+    let serial = tokio::task::spawn_blocking(move || crate::hardware::running_emulators(&a2)).await.unwrap_or_default().into_iter().find(|(_, n)| *n == avd2).map(|(s, _)| s)
+        .filter(|s| crate::hardware::emulator_serial_ok(s)).ok_or("the emulator isn't running now")?;
+    let raw = exec(&[adb, "-s".into(), serial.clone(), "exec-out".into(), "screencap".into()], 20, 4096 * 4096 * 4 + 16).await
+        .map_err(|e| format!("the emulator's screen couldn't be read: {}", scrub(&e, &[&avd, &serial])))?;
+    tokio::task::spawn_blocking(move || {
+        let p = crate::screen::fit(&raw_screencap(&raw)?, mw, mh);
+        for q in [80, 65, 50, 35, 20] { let j = crate::screen::jpeg(&p, q); if j.len() <= crate::screen::MAX_BYTES { return Ok(j); } }
+        Err("even at the lowest quality the picture is over 160 kB".to_string())
+    }).await.map_err(|e| e.to_string())?
+}
+
 /// The context for one message, from what this node keeps.
 pub fn ctx_from_state(out: &tokio::sync::mpsc::UnboundedSender<Value>) -> Option<Ctx> {
     let st = crate::state::load().ok()?;
@@ -569,21 +778,65 @@ mod tests {
     fn env(action: &str, args: Value) -> Value {
         json!({ "v": 1, "pavilion": "pav", "machine": "mch_a", "id": "sac_0123456789abcdef0123", "action": action, "device": "sim_0123456789ab", "args": args, "by": "Ana", "issuedAt": 1_000, "expiresAt": 100_000 })
     }
-    fn all() -> Ceiling { ceiling(&json!({ "simulator_actions": ACTIONS })) }
+    fn all() -> Ceiling { ceiling(&json!({ "simulators": "on", "simulator_actions": ACTIONS })) }
 
     #[test]
-    fn the_ceiling_is_on_by_default_and_strict_about_mistakes() {
+    fn the_ceiling_is_off_until_the_owner_switches_it_on_and_strict_about_mistakes() {
+        // Never switched on here (M7): off, saying the one command that switches them on.
+        let never = ceiling(&json!({}));
+        assert!(!never.on && never.problem.as_deref() == Some(OFF_UNTIL_ON));
+        assert!(check(&env("boot", json!({})), "pav", "mch_a", 5_000, &never).unwrap_err().contains("pavilion-node sims on"));
+        assert_eq!(report(&json!({})), json!({ "v": 1, "on": false, "actions": [] }));
+        let on = json!({ "simulators": "on" });
         // Install and launch run an app on this Mac as its user: off until the owner lists them here.
-        assert_eq!(ceiling(&json!({})), Ceiling { on: true, actions: vec!["boot".into(), "shutdown".into(), "screenshot".into(), "open_url".into()], problem: None });
-        assert!(check(&env("install", json!({ "asset": "ast_0123456789abcdef01234567", "size": 10, "sha256": "a".repeat(64) })), "pav", "mch_a", 5_000, &ceiling(&json!({}))).unwrap_err().contains("switched off"));
-        assert!(check(&env("launch", json!({ "app": "com.example.app" })), "pav", "mch_a", 5_000, &ceiling(&json!({}))).unwrap_err().contains("switched off"));
+        assert_eq!(ceiling(&on), Ceiling { on: true, actions: vec!["boot".into(), "shutdown".into(), "screenshot".into(), "open_url".into()], problem: None, local_urls: false });
+        assert!(check(&env("install", json!({ "asset": "ast_0123456789abcdef01234567", "size": 10, "sha256": "a".repeat(64) })), "pav", "mch_a", 5_000, &ceiling(&on)).unwrap_err().contains("switched off"));
+        assert!(check(&env("launch", json!({ "app": "com.example.app" })), "pav", "mch_a", 5_000, &ceiling(&on)).unwrap_err().contains("switched off"));
         assert_eq!(all().actions.len(), 6);
-        assert_eq!(report(&json!({})), json!({ "v": 1, "on": true, "actions": DEFAULT_ACTIONS }));
+        assert_eq!(report(&on), json!({ "v": 1, "on": true, "actions": DEFAULT_ACTIONS }));
         assert!(!ceiling(&json!({ "simulators": "off" })).on);
         assert!(!ceiling(&json!({ "simulators": "yes" })).on && ceiling(&json!({ "simulators": "yes" })).problem.is_some());
-        assert_eq!(ceiling(&json!({ "simulator_actions": ["screenshot", "boot"] })).actions, vec!["screenshot", "boot"]);
-        assert!(!ceiling(&json!({ "simulator_actions": ["screenshot", "rm"] })).on);
-        assert_eq!(report(&json!({ "simulator_actions": [] })), json!({ "v": 1, "on": false, "actions": [] }));
+        assert_eq!(ceiling(&json!({ "simulators": "on", "simulator_actions": ["screenshot", "boot"] })).actions, vec!["screenshot", "boot"]);
+        assert!(!ceiling(&json!({ "simulators": "on", "simulator_actions": ["screenshot", "rm"] })).on);
+        assert_eq!(report(&json!({ "simulators": "on", "simulator_actions": [] })), json!({ "v": 1, "on": false, "actions": [] }));
+        assert!(ceiling(&json!({ "simulators": "on", "simulator_urls": "local" })).local_urls);
+        assert!(!ceiling(&json!({ "simulators": "on", "simulator_urls": "lan" })).on);
+    }
+
+    #[tokio::test]
+    async fn a_name_that_resolves_to_this_computer_is_refused() {
+        // `localhost` resolves to loopback here (no network needed): refused as a resolved name too.
+        assert!(resolves_public("https://localhost/").await.unwrap_err().contains("own network"));
+        assert!(resolves_public("https://127.0.0.1/").await.unwrap_err().contains("own network"));
+        assert!(resolves_public("https://[64:ff9b::a00:202]/").await.is_err());
+        assert!(resolves_public("https://93.184.216.34/").await.is_ok(), "a public address needs no lookup");
+        assert!(resolves_public("https://no-such-name.invalid/").await.unwrap_err().contains("wasn't found"));
+    }
+
+    #[test]
+    fn a_link_to_this_computer_or_its_network_needs_the_owner() {
+        for u in ["https://localhost/", "https://localhost:8443/x", "https://app.localhost/", "https://127.0.0.1/", "https://127.1/", "https://2130706433/",
+                  "https://0x7f000001/", "https://10.0.2.2:3000/", "https://192.168.1.20/", "https://172.16.0.1/", "https://169.254.169.254/latest/meta-data",
+                  "https://100.100.1.1/", "https://0.0.0.0/", "https://[::1]/", "https://[fe80::1]/", "https://[fd00::5]:8080/", "https://[::ffff:192.168.0.1]/",
+                  "https://router/", "https://nas.local/", "https://printer.lan/", "https://db.internal/", "https://LOCALHOST./"] {
+            assert!(url_is_local(u), "{u}");
+            assert!(check(&env("open_url", json!({ "url": u })), "pav", "mch_a", 5_000, &all()).unwrap_err().contains("own network"), "{u}");
+        }
+        for u in ["https://example.com/", "https://8.8.8.8/", "https://[2606:4700::1111]/", "https://cloudpavilion.net:443/a?b=c", "https://a.b.example.org/x#y"] {
+            assert!(!url_is_local(u), "{u}");
+            assert!(check(&env("open_url", json!({ "url": u })), "pav", "mch_a", 5_000, &all()).is_ok(), "{u}");
+        }
+        // NAT64 prefixes reach IPv4, private addresses too.
+        for u in ["https://[64:ff9b::a00:202]/", "https://[64:ff9b::7f00:1]/", "https://[64:ff9b:1::1]/"] { assert!(url_is_local(u), "{u}"); }
+        assert!(!url_is_local("https://[64:ff9c::1]/"));
+        // A name's answers: any local one makes it local (10.0.2.2.nip.io, 127.0.0.1.sslip.io and the like).
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        assert!(answers_local(&[ip("93.184.216.34"), ip("10.0.2.2")]));
+        assert!(answers_local(&[ip("127.0.0.1")]) && answers_local(&[ip("::ffff:192.168.1.1")]) && answers_local(&[ip("64:ff9b::a00:1")]));
+        assert!(!answers_local(&[ip("93.184.216.34"), ip("2606:2800:220:1::1")]));
+        // The owner allowed it here: a local link opens.
+        let local = ceiling(&json!({ "simulators": "on", "simulator_urls": "local" }));
+        assert!(check(&env("open_url", json!({ "url": "https://localhost:3000/" })), "pav", "mch_a", 5_000, &local).is_ok());
     }
 
     #[test]
@@ -606,8 +859,36 @@ mod tests {
         assert!(no(e, 5_000).contains("longer"));
         let mut e = env("boot", json!({})); e["device"] = json!("../../etc");
         assert!(no(e, 5_000).contains("sim_"));
-        assert!(check(&env("install", json!({ "asset": "ast_0123456789abcdef01234567", "size": 10, "sha256": "a".repeat(64) })), "pav", "mch_a", 5_000, &ceiling(&json!({ "simulator_actions": ["screenshot"] }))).unwrap_err().contains("switched off"));
+        assert!(check(&env("install", json!({ "asset": "ast_0123456789abcdef01234567", "size": 10, "sha256": "a".repeat(64) })), "pav", "mch_a", 5_000, &ceiling(&json!({ "simulators": "on", "simulator_actions": ["screenshot"] }))).unwrap_err().contains("switched off"));
         assert!(check(&env("boot", json!({})), "pav", "mch_a", 5_000, &ceiling(&json!({ "simulators": "off" }))).unwrap_err().contains("switched off"));
+    }
+
+    #[test]
+    fn a_signed_install_covers_the_build_not_only_its_file_id() {
+        // A member signs an install of the build they uploaded (its hash); the Gate swaps the file's bytes and puts the
+        // new hash in its own envelope: the order no longer matches, refused even where nothing requires one.
+        use crate::orders::{self, tests::{member, order, st}};
+        let o = member(1);
+        let mut s = st(&o); s.machine = "mch_a".into(); s.pavilion = "acme".into();
+        let args = json!({ "asset": "ast_0123456789abcdef01234567", "size": 10, "sha256": "a".repeat(64), "launch": true });
+        let e = env("install", args.clone());
+        let act = check(&e, "pav", "mch_a", 5_000, &all()).unwrap();
+        let f = sim_fields(&act, &e);
+        assert_eq!(f.iter().find(|(k, _)| *k == "sha256").unwrap().1, "a".repeat(64));
+        assert_eq!(f.iter().find(|(k, _)| *k == "launch").unwrap().1, "true");
+        let signed = order(&o, "mch_a", "sim", &f, 1_800_000_000_000, "nonce-nonce-nonce-1");
+        let p = orders::Policy::default();
+        let mut seen = |_: &str, _: u64| true;
+        assert!(orders::check(&p, &s, "sim", &f, &signed, 1_800_000_000_000, &mut seen).is_ok());
+        let mut swapped = e.clone(); swapped["args"]["sha256"] = json!("b".repeat(64));
+        let act2 = check(&swapped, "pav", "mch_a", 5_000, &all()).unwrap();
+        assert!(orders::check(&p, &s, "sim", &sim_fields(&act2, &swapped), &signed, 1_800_000_000_000, &mut seen).unwrap_err().contains("changed after it was signed"));
+        // Launch-after flipped by the Gate: changed too.
+        let mut relaunch = e.clone(); relaunch["args"]["launch"] = json!(false);
+        let act3 = check(&relaunch, "pav", "mch_a", 5_000, &all()).unwrap();
+        assert!(orders::check(&p, &s, "sim", &sim_fields(&act3, &relaunch), &signed, 1_800_000_000_000, &mut seen).is_err());
+        // And the hash the bytes are compared with in `run` is the one that was signed.
+        assert!(matches!(act.op, Op::Install { ref sha256, .. } if *sha256 == "a".repeat(64)));
     }
 
     #[test]
@@ -695,5 +976,56 @@ mod tests {
         assert_eq!(find_sim(&list, "sim_000000000000"), None);
         assert!(url_ok("https://example.com") && !url_ok("https://") && !url_ok("https://a b") && !url_ok("javascript:alert(1)") && !url_ok("https://a.com/\"x"));
         assert!(app_ok("com.example.My-App", &Platform::Ios) && !app_ok("com.example.My-App", &Platform::Android) && app_ok("com.example.my_app", &Platform::Android) && !app_ok("example", &Platform::Ios));
+    }
+
+    #[test]
+    fn an_emulators_raw_screen_reads_in_each_format() {
+        let head = |w: u32, h: u32, f: u32, cs: bool| { let mut b = [w, h, f].iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>(); if cs { b.extend_from_slice(&1u32.to_le_bytes()); } b };
+        // 2×1, RGBA (Android 9+ header with a colour space): red, green.
+        let mut b = head(2, 1, 1, true); b.extend_from_slice(&[255, 0, 0, 255, 0, 255, 0, 255]);
+        let p = raw_screencap(&b).unwrap();
+        assert_eq!((p.w, p.h, p.rgb.clone()), (2, 1, vec![255, 0, 0, 0, 255, 0]));
+        // BGRA, older 12-byte header.
+        let mut b = head(1, 1, 5, false); b.extend_from_slice(&[10, 20, 30, 255]);
+        assert_eq!(raw_screencap(&b).unwrap().rgb, vec![30, 20, 10]);
+        // RGB565: pure red, pure blue.
+        let mut b = head(2, 1, 4, false); b.extend_from_slice(&0xf800u16.to_le_bytes()); b.extend_from_slice(&0x001fu16.to_le_bytes());
+        assert_eq!(raw_screencap(&b).unwrap().rgb, vec![255, 0, 0, 0, 0, 255]);
+        // Bad sizes, formats and short files are refused, never a panic.
+        assert!(raw_screencap(&head(5000, 1, 1, false)).is_err());
+        assert!(raw_screencap(&head(2, 2, 9, false)).is_err());
+        assert!(raw_screencap(&head(2, 2, 1, false)).unwrap_err().contains("don't match"));
+        assert!(raw_screencap(&[1, 2]).is_err());
+        // A full phone screen becomes a still under the Gate's limit.
+        let (w, h) = (1080u32, 2400u32);
+        let mut b = head(w, h, 1, true);
+        for i in 0..w * h { let (x, y) = (i % w, i / w); b.extend_from_slice(&[(x & 0xff) as u8, (y & 0xff) as u8, ((x ^ y) & 0xff) as u8, 255]); }
+        let p = crate::screen::fit(&raw_screencap(&b).unwrap(), 640, 400);
+        assert!(crate::screen::jpeg(&p, 50).len() <= crate::screen::MAX_BYTES);
+    }
+
+    #[test]
+    fn watching_an_emulator_needs_the_pavilions_signature_over_that_lease() {
+        let k = SigningKey::from_bytes(&[7u8; 32]);
+        let pk = b64(k.verifying_key().as_bytes());
+        let dev = crate::hardware::avd_id("Pixel_9");
+        let lease = |payload: &Value, prefix: &str| {
+            let p = b64(serde_json::to_vec(payload).unwrap().as_slice());
+            let sig = b64(&k.sign(format!("{prefix}\n{p}").as_bytes()).to_bytes());
+            json!({ "t": "still.lease", "lease": "lse_0123456789abcdef", "agent": format!("emu:{dev}"), "device": dev, "watch": { "payload": p, "sig": sig } })
+        };
+        let good = json!({ "v": 1, "pavilion": "pav", "machine": "mch_a", "device": dev, "lease": "lse_0123456789abcdef", "expiresAt": 60_000 });
+        assert_eq!(check_watch(&lease(&good, "pavilion-emulator-watch-v1"), &pk, "pav", "mch_a", 1_000).unwrap(), dev);
+        assert!(check_watch(&lease(&good, "pavilion-sim-action-v1"), &pk, "pav", "mch_a", 1_000).unwrap_err().contains("isn't the pavilion's"), "its own prefix");
+        assert!(check_watch(&lease(&good, "pavilion-emulator-watch-v1"), &pk, "pav", "mch_b", 1_000).unwrap_err().contains("another machine"));
+        assert!(check_watch(&lease(&good, "pavilion-emulator-watch-v1"), &pk, "pav", "mch_a", 61_000).unwrap_err().contains("expired"));
+        let mut other = lease(&good, "pavilion-emulator-watch-v1"); other["device"] = json!(crate::hardware::avd_id("Other"));
+        assert!(check_watch(&other, &pk, "pav", "mch_a", 1_000).unwrap_err().contains("another lease"));
+        let mut other = lease(&good, "pavilion-emulator-watch-v1"); other["lease"] = json!("lse_ffffffffffffffff");
+        assert!(check_watch(&other, &pk, "pav", "mch_a", 1_000).unwrap_err().contains("another lease"));
+        let mut sim = good.clone(); sim["device"] = json!("sim_0123456789abcdef01234567"); let mut l = lease(&sim, "pavilion-emulator-watch-v1"); l["device"] = sim["device"].clone();
+        assert!(check_watch(&l, &pk, "pav", "mch_a", 1_000).unwrap_err().contains("Android emulator"));
+        let mut unsigned = lease(&good, "pavilion-emulator-watch-v1"); unsigned.as_object_mut().unwrap().remove("watch");
+        assert!(check_watch(&unsigned, &pk, "pav", "mch_a", 1_000).unwrap_err().contains("isn't signed"));
     }
 }

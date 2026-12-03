@@ -177,6 +177,8 @@ pub struct Redactor {
 }
 
 impl Redactor {
+    /// A redactor that shows `placeholder` where the token's first line was.
+    pub fn with_placeholder(placeholder: &'static str) -> Self { Redactor { placeholder: Some(placeholder), ..Redactor::default() } }
     /// Feeds output; returns what can be shown now.
     pub fn feed(&mut self, chunk: &str) -> String {
         let mut out = String::new();

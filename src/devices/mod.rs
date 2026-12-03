@@ -15,6 +15,7 @@
 pub mod caps;
 pub mod envelope;
 pub mod standards;
+pub mod video;
 #[cfg(target_os = "macos")]
 pub mod helper;
 #[cfg(windows)]
@@ -73,6 +74,8 @@ pub trait Side: Send + Sync {
         Box::pin(async move { match op { Op::Std(s) => standards::prepare(s, lent).await, _ => Ok(Prep::default()) } })
     }
     fn run<'a>(&'a self, op: &'a Op, lent: &'a Lent) -> BoxFut<'a, Result<Output, String>>;
+    /// A live camera (video.rs): starts the camera and the session, which then runs by itself and sends the result.
+    fn live<'a>(&'a self, _s: video::Start) -> BoxFut<'a, Result<(), String>> { Box::pin(async { Err("a live camera isn't on this computer".to_string()) }) }
 }
 
 /* ---------- remembered on disk: actions seen, and the history ---------- */
@@ -151,13 +154,15 @@ fn route(pav: &str, rest: &str) -> String { format!("/p/{pav}/node/devices{rest}
 
 /// What happened, for the history and the tests.
 #[derive(Debug, PartialEq)]
-pub enum Outcome { Ignored(String), Refused(String), Denied, NoAnswer, Canceled, Failed(String), Sent { bytes: usize, ctype: String } }
+pub enum Outcome { Ignored(String), Refused(String), Denied, NoAnswer, Canceled, Failed(String), Sent { bytes: usize, ctype: String }, /** a live camera session started (video.rs sends its result) */ Live }
 
 /// What will happen, in this computer's own words (shown under the Gate's text).
 pub fn describe(op: &Op) -> String {
     match op {
         Op::CameraSnapshot { camera, max_px } => format!("One photo from the {camera} camera, at most {max_px} px. You'll see it for 3 seconds before it's sent."),
         Op::CameraClip { camera, seconds } => format!("A {seconds}-second video from the {camera} camera, no sound. You'll see it before it's sent."),
+        Op::LiveVideo { camera, minutes, every_s, .. } => format!("The {camera} camera, live for up to {minutes} min, no sound{}. A sign shows while it runs, and its Stop ends it at once.",
+            if *every_s > 0 { format!(", with a still for the agent every {every_s} s") } else { String::new() }),
         Op::RecordAudio { seconds } => format!("{seconds} seconds from the microphone. You'll hear it before it's sent."),
         Op::ScreenCapture => "One screenshot of this screen. You'll see it for 3 seconds before it's sent.".into(),
         Op::PlayAudio { text: Some(t), .. } => format!("Speak this aloud: “{}”", t.chars().take(160).collect::<String>()),
@@ -174,7 +179,7 @@ pub fn describe(op: &Op) -> String {
 }
 
 fn preview_of(op: &Op, out: &Output, file: Option<PathBuf>) -> Option<Preview> {
-    if !op.is_capture() { return None; }
+    if !op.is_capture() || matches!(op, Op::LiveVideo { .. }) { return None; } // a live camera's sign is its preview
     let kind = match op { Op::CameraSnapshot { .. } | Op::ScreenCapture | Op::Std(_) => "image", Op::CameraClip { .. } => "video", Op::RecordAudio { .. } => "audio", _ => "text" };
     let text = match out { Output::Json(v) => Some(format!("Location: {}, {} (± {} m)", v["lat"], v["lon"], v["accuracy_m"])), _ => None };
     Some(Preview { kind, path: file, text, seconds: PREVIEW_SECONDS })
@@ -276,6 +281,15 @@ pub async fn handle(side: &dyn Side, ctx: &Ctx, payload: &str, sig: &str) -> Out
         Err(e) => { log(json!({ "status": "stopped", "error": e })); return Outcome::Failed(e); }
     }
     let _ = side.gate("POST", &route(&ctx.pavilion, &format!("/actions/{act}/running")), "application/json", b"{}".to_vec(), None).await;
+    // A live camera: one session, allowed just now; it runs on by itself (video.rs) and ends with its own result.
+    if let Op::LiveVideo { camera, minutes, every_s, max_px } = &op {
+        let start = video::Start { act: act.clone(), pavilion: ctx.pavilion.clone(), agent: if env.agent_name.is_empty() { env.agent.clone() } else { env.agent_name.clone() },
+            camera: camera.clone(), minutes: *minutes, every_s: *every_s, max_px: *max_px, key: ctx.key.clone(), history: ctx.history.clone() };
+        return match side.live(start).await {
+            Ok(()) => { log(json!({ "status": "running", "decision": "allow" })); Outcome::Live }
+            Err(why) => { log(json!({ "status": "failed", "error": why })); fail(act, "failed", why.clone()).await; Outcome::Failed(why) }
+        };
+    }
 
     // play_audio, cast_media and print of an asset: the bytes come from the Gate, for this action only.
     lent.asset = match &op {
@@ -410,16 +424,45 @@ impl Backoff {
 }
 fn minutes(d: Duration) -> String { let s = d.as_secs(); if s < 120 { format!("{s} s") } else { format!("{} min", s / 60) } }
 
+impl Real {
+    /// A request signed with the machine key, with headers of its own besides.
+    async fn request(&self, method: &str, path: &str, ctype: &str, body: Vec<u8>, headers: Vec<(&'static str, String)>) -> Result<(u16, Vec<u8>), String> {
+        let mut rb = self.http.request(method.parse().map_err(|_| "bad method")?, format!("{}{path}", self.base));
+        for (k, v) in signed_headers(&self.key, &self.host, method, path, &body) { rb = rb.header(k, v); }
+        for (k, v) in headers { rb = rb.header(k, v); }
+        if !body.is_empty() || method != "GET" { rb = rb.header("content-type", ctype).body(body); }
+        let r = rb.send().await.map_err(|e| failure_words(&e, &self.host, self.timeout_s))?;
+        let s = r.status().as_u16();
+        Ok((s, r.bytes().await.map_err(|e| failure_words(&e, &self.host, self.timeout_s))?.to_vec()))
+    }
+}
+impl video::Link for Real {
+    fn send<'a>(&'a self, method: &'a str, path: &'a str, ctype: &'a str, body: Vec<u8>, headers: Vec<(&'static str, String)>) -> BoxFut<'a, Result<(u16, Vec<u8>), String>> {
+        Box::pin(self.request(method, path, ctype, body, headers))
+    }
+    fn stream(&self, id: String, until_ms: u64, frames: tokio::sync::watch::Receiver<Option<video::Frame>>) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            match crate::stream::serve_camera(&id, until_ms, frames).await {
+                Ok(why) => eprintln!("stream {id}: the camera's stream ended ({why})"),
+                Err(e) => eprintln!("stream {id}: the camera's stream stopped: {e:#}"),
+            }
+        })
+    }
+}
+
 impl Side for Real {
     fn gate<'a>(&'a self, method: &'a str, path: &'a str, ctype: &'a str, body: Vec<u8>, header: Option<(&'static str, String)>) -> BoxFut<'a, Result<(u16, Vec<u8>), String>> {
+        Box::pin(self.request(method, path, ctype, body, header.into_iter().collect()))
+    }
+    fn live<'a>(&'a self, s: video::Start) -> BoxFut<'a, Result<(), String>> {
         Box::pin(async move {
-            let mut rb = self.http.request(method.parse().map_err(|_| "bad method")?, format!("{}{path}", self.base));
-            for (k, v) in signed_headers(&self.key, &self.host, method, path, &body) { rb = rb.header(k, v); }
-            if let Some((k, v)) = header { rb = rb.header(k, v); }
-            if !body.is_empty() || method != "GET" { rb = rb.header("content-type", ctype).body(body); }
-            let r = rb.send().await.map_err(|e| failure_words(&e, &self.host, self.timeout_s))?;
-            let s = r.status().as_u16();
-            Ok((s, r.bytes().await.map_err(|e| failure_words(&e, &self.host, self.timeout_s))?.to_vec()))
+            let cam = video::camera(&s).await?;
+            // Its own client: stills are small, and the session outlives this action's turn in the queue.
+            let link = Real::with_timeout(Duration::from_secs(30)).map_err(|e| e.to_string())?;
+            let (tx, rx) = tokio::sync::mpsc::channel(8);
+            video::register(&s.act, tx);
+            tokio::spawn(async move { video::run(&link, s, cam, rx).await; });
+            Ok(())
         })
     }
     fn ask<'a>(&'a self, a: &'a Ask) -> BoxFut<'a, Result<Decision, String>> { Box::pin(platform_ask(a)) }
@@ -465,6 +508,7 @@ async fn take(payload: String, sig: String) {
 /// A message on the node socket: `{type: "device_action", payload, sig}` (or inside an event). true if it was one.
 pub fn incoming(v: &Value) -> bool {
     let m = if v["event"].is_object() { &v["event"] } else { v };
+    if video::control(v) { return true; } // a live camera's stream, or its stop (video.rs)
     if m["type"] != "device_action" && m["t"] != "device_action" { return false; }
     let (Some(p), Some(s)) = (m["payload"].as_str(), m["sig"].as_str()) else { return true };
     tokio::spawn(take(p.to_string(), s.to_string()));
@@ -748,6 +792,31 @@ mod tests {
         assert!(crate::signing::verify_member("Ed25519", &pk, &envelope::answer_message("act_0123456789abcdef0123", &envelope::args_hash(&json!({ "host": ME, "max_px": 1024 })), "allow"), answer["answerSig"].as_str().unwrap()));
         assert!(crate::signing::verify_member("Ed25519", &pk, &envelope::result_message("act_0123456789abcdef0123", &calls[2].2), calls[2].3.as_deref().unwrap()));
         assert_eq!(c.history.read(5).last().unwrap()["status"], "succeeded");
+    }
+
+    /// DEVICES-PROTOCOL §24: a live camera is asked with presence each time, said running, then handed to its session;
+    /// nothing is previewed or sent as a result here (the session sends its own at the end).
+    #[tokio::test]
+    async fn a_live_camera_is_asked_each_time_and_handed_to_its_session() {
+        let d = tmp();
+        let c = ctx(&d, OPEN);
+        let args = json!({ "host": ME, "minutes": 5, "sample_every_s": 10 });
+        let (p, s) = signed(&envelope("live_video_start", args, "capture", |_| {}), &gate_key());
+        let f = Fake::new(Decision::Allow, true);
+        // The Fake has no camera: its session can't start, and the action fails with why.
+        let o = handle(&f, &c, &p, &s).await;
+        assert!(matches!(&o, Outcome::Failed(w) if w.contains("isn't on this computer")), "{o:?}");
+        assert!(f.asked.lock().unwrap()[0].presence);
+        assert!(f.asked.lock().unwrap()[0].detail.contains("live for up to 5 min"));
+        assert_eq!(paths(&f), ["POST answer", "POST running", "POST fail"]);
+        // Its arguments are checked here too.
+        let bad = json!({ "host": ME, "minutes": 5, "sample_every_s": 2 });
+        let (p, s) = signed(&envelope("live_video_start", bad, "capture", |e| { e["action"] = json!("act_0123456789abcdef0124") }), &gate_key());
+        assert!(matches!(handle(&f, &c, &p, &s).await, Outcome::Refused(w) if w.contains("5 to 60")));
+        // Off in the ceiling, it is refused before anyone is asked.
+        let c2 = ctx(&tmp(), "devices:\n  capabilities: lan\n  agents: agt_linkcheck\n");
+        let (p, s) = signed(&envelope("live_video_start", json!({ "host": ME, "minutes": 1 }), "capture", |_| {}), &gate_key());
+        assert!(matches!(handle(&f, &c2, &p, &s).await, Outcome::Refused(w) if w.contains("camera")));
     }
 
     #[tokio::test]

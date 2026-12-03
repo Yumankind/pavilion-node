@@ -24,6 +24,9 @@ pub fn canonical(host: &str, method: &str, path_and_query: &str, time: &str, non
 
 /// The four `X-Pavilion-*` headers for one request.
 pub fn signed_headers(key: &SigningKey, host: &str, method: &str, path_and_query: &str, body: &[u8]) -> Vec<(&'static str, String)> {
+    // A key this run moved away from (state.rs `current_key`, rekey.rs): the pavilion takes only the new one now, so
+    // a broker or job that started with the old one signs with the new one.
+    let key = &crate::state::current_key(key);
     let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs().to_string();
     let nonce = random_b64(18);
     let msg = canonical(host, method, path_and_query, &time, &nonce, body);

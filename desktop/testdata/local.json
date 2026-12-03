@@ -1,0 +1,132 @@
+{
+ "v": 1,
+ "node": {
+  "pavilion": "acme",
+  "machine": "mch_mini",
+  "name": "Bruno’s Mac mini",
+  "gate": "https://cloudpavilion.net",
+  "running": true
+ },
+ "person": {
+  "member": "Bruno",
+  "role": "owner",
+  "key": "Abc123Abc123Abc123Abc1",
+  "pavilion": "acme",
+  "since": "2026-12-01T09:12:00Z"
+ },
+ "slots": [
+  {
+   "slot": "slt_work0001",
+   "harness": "claude-code",
+   "provider": "Claude",
+   "vendor": "Anthropic",
+   "label": "work",
+   "auth": "plan",
+   "state": "limited",
+   "limited_until": "2026-12-01T16:30:00Z",
+   "last_used_at": "2026-12-01T13:40:00Z",
+   "last_limited_at": "2026-12-01T13:40:00Z",
+   "added_at": "2026-11-21T10:00:00Z",
+   "used_today": 1204331,
+   "plan": {
+    "read_at": "2026-12-01T13:40:00Z",
+    "status": "rejected",
+    "windows": [
+     {
+      "window": "PT5H",
+      "model": null,
+      "used_pct": 100,
+      "resets_at": "2026-12-01T16:30:00Z"
+     },
+     {
+      "window": "P7D",
+      "model": null,
+      "used_pct": 86.4,
+      "resets_at": "2026-12-04T18:00:00Z"
+     }
+    ]
+   }
+  },
+  {
+   "slot": "slt_pers0001",
+   "harness": "claude-code",
+   "provider": "Claude",
+   "vendor": "Anthropic",
+   "label": "personal",
+   "auth": "plan",
+   "state": "ready",
+   "limited_until": null,
+   "last_used_at": "2026-12-01T13:57:00Z",
+   "last_limited_at": null,
+   "added_at": "2026-11-21T10:05:00Z",
+   "used_today": 88120,
+   "plan": {
+    "read_at": "2026-12-01T13:57:00Z",
+    "status": "allowed",
+    "windows": [
+     {
+      "window": "PT5H",
+      "model": null,
+      "used_pct": 32.5,
+      "resets_at": "2026-12-01T15:10:00Z"
+     },
+     {
+      "window": "P7D",
+      "model": null,
+      "used_pct": 41,
+      "resets_at": "2026-12-06T14:00:00Z"
+     }
+    ]
+   }
+  },
+  {
+   "slot": "slt_key00001",
+   "harness": "codex",
+   "provider": "Codex",
+   "vendor": "OpenAI",
+   "label": "team-key",
+   "auth": "api-key",
+   "state": "ready",
+   "limited_until": null,
+   "last_used_at": "2026-12-01T12:00:00Z",
+   "last_limited_at": null,
+   "added_at": "2026-12-01T08:00:00Z",
+   "used_today": 412880,
+   "plan": null
+  },
+  {
+   "slot": "slt_gem00001",
+   "harness": "gemini-cli",
+   "provider": "Gemini",
+   "vendor": "Google",
+   "label": "personal",
+   "auth": "plan",
+   "state": "ready",
+   "limited_until": null,
+   "last_used_at": null,
+   "last_limited_at": null,
+   "added_at": "2026-12-01T13:55:00Z",
+   "used_today": 0,
+   "plan": {
+    "read_at": "2026-12-01T13:55:00Z",
+    "status": null,
+    "windows": [
+     {
+      "window": null,
+      "model": "gemini-2.5-pro",
+      "used_pct": 12,
+      "resets_at": "2026-12-01T23:00:00Z"
+     }
+    ]
+   }
+  }
+ ],
+ "installed": {
+  "claude-code": true,
+  "codex": true,
+  "gemini-cli": false
+ },
+ "terms": "Use your own accounts, within each plan's terms.",
+ "max_slots": 12,
+ "credits": false
+}

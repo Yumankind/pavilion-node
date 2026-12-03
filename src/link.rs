@@ -42,11 +42,60 @@ async fn check_exposure() -> Exposure {
 }
 fn exposure_json(x: &Exposure) -> Value { json!({ "checked": x.checked, "open": x.open, "listening": x.ports, "error": x.error }) }
 
+/// How a session with the Gate ended.
+#[derive(Debug, PartialEq)]
+pub enum End {
+    /// The link dropped or closed: connect again.
+    Again,
+    /// The pavilion removed this machine (close 4001, or a 401 that says so): never again (security audit 3 Dec 2026 L3).
+    Removed(String),
+}
+
+/// Whether a close frame means the pavilion removed this machine: 4001 is only ever sent for that (or for the whole
+/// pavilion deleted); 4000 is "replaced by a newer connection" and anything else a drop.
+pub fn close_removed(code: u16, reason: &str) -> Option<String> {
+    (code == 4001).then(|| if reason.is_empty() { "removed from the pavilion".to_string() } else { reason.chars().filter(|c| !c.is_control()).take(120).collect() })
+}
+/// Whether a refused connection means the pavilion removed this machine: 401 with the Gate's own words for it.
+pub fn refused_removed(status: u16, body: &str) -> Option<String> {
+    (status == 401 && body.contains("this machine was removed from the pavilion")).then(|| "this machine was removed from the pavilion".to_string())
+}
+
+/// Everything this node runs for the pavilion stops: running jobs (each reported, through the outbox, in `why`'s
+/// words), every sandbox and VM it started (warm ones, roles and live sessions too), media work on the host, model calls.
+/// For a pause (M6) and a removal (L3). Returns how many jobs and sandboxes it stopped.
+async fn stop_everything(why: &str, running: &Arc<Mutex<HashMap<String, Running>>>) -> usize {
+    crate::media::kill_running();
+    crate::relay::cancel_all("machine_offline", why);
+    let jobs: Vec<String> = running.lock().await.drain().map(|(k, _)| k).collect();
+    for j in &jobs {
+        crate::monitor::end("job", j, "failed", why);
+        crate::outbox::end(json!({ "t": "job", "job": j, "status": "failed", "note": format!("stopped: {why}") }));
+    }
+    let swept = sandbox::sweep().await;
+    jobs.len() + swept.len()
+}
+
+/// The words of a removal, kept so `run` stops at once next time too (state::removed), and what to do next.
+fn removed_words(why: &str) -> String {
+    format!("{why}. This machine stopped everything it ran for the pavilion and won't connect again. To join a pavilion again: pavilion-node join")
+}
+
 pub async fn run_forever() -> Result<()> {
+    // Removed earlier (L3): say so and stop, cleanly, so the service isn't started again and again.
+    if let Some(why) = state::removed() { eprintln!("{why}"); crate::monitor::link_down(&why); return Ok(()); }
+    // A key move cut short with a new key waiting (rekey.rs): finished first, since the Gate may refuse the old key now.
+    if state::rekey_waiting() { if let Ok(st) = state::load() { if let Some(s) = crate::rekey::run(&st).await { eprintln!("key: {s}"); } } }
     // The owner's swap rule for this machine (config.json `guard`): anything set aside is said once, here.
     for p in guard::SwapRule::configured().problems { eprintln!("guard: config.json: {p}"); }
+    // Jobs this node was running when it last stopped: their sandboxes go in the sweep below, so each is reported as
+    // cut short, through the outbox (outbox.rs), never left "running" at the pavilion.
+    let cut = crate::outbox::recover();
+    if !cut.is_empty() { eprintln!("{} job(s) were running when this node last stopped; reported as cut short: {}", cut.len(), cut.join(", ")); }
     let swept = sandbox::sweep().await;
     if !swept.is_empty() { eprintln!("stopped {} sandbox(es) left over from an earlier run: {}", swept.len(), swept.join(", ")); }
+    // Live sessions' packet-filter rules left by a node that stopped mid-session go with their sandboxes (live_agent.rs).
+    crate::live_agent::flush_stale();
     // Stopping the node (Ctrl-C, or a service stop) removes its sandboxes, warm ones included.
     // What this computer does, for the monitor on this computer (monitor.rs): an owner-only file, no port.
     crate::monitor::spawn_writer();
@@ -80,12 +129,23 @@ pub async fn run_forever() -> Result<()> {
     let mut backoff = 1u64;
     loop {
         match session(running.clone()).await {
-            Ok(()) => { backoff = 1; crate::monitor::link_down("the Gate closed the link"); }
+            Ok(End::Again) => { backoff = 1; crate::monitor::link_down("the Gate closed the link"); }
+            Ok(End::Removed(why)) => {
+                // Nothing keeps running for a pavilion that removed this machine, and it stops asking (L3).
+                let n = stop_everything(&why, &running).await;
+                let words = removed_words(&why);
+                if let Err(e) = state::write_private(&state::removed_file(), words.as_bytes()) { eprintln!("link: couldn't note the removal ({e})"); }
+                eprintln!("link: {words} (stopped {n} job(s) and sandbox(es))");
+                crate::monitor::link_down(&words);
+                crate::relay::cancel_all("machine_offline", "the machine was removed");
+                return Ok(());
+            }
             Err(e) => { eprintln!("link: {e}"); crate::monitor::link_down(&e.to_string()); }
         }
         // A model call's frames go on the socket that is gone: stop them (the Gate has failed them already).
         crate::relay::cancel_all("machine_offline", "the machine's link dropped");
         crate::roles::socket_down(); // host renewals go back to HTTP until the socket is up again
+        crate::outbox::socket_down(); // job ends wait on disk until the next socket (outbox.rs)
         crate::live::socket_down();
         crate::platform::sleep::link_down();
         let jitter = rand::random::<u64>() % 1000;
@@ -94,7 +154,7 @@ pub async fn run_forever() -> Result<()> {
     }
 }
 
-async fn session(running: Arc<Mutex<HashMap<String, Running>>>) -> Result<()> {
+async fn session(running: Arc<Mutex<HashMap<String, Running>>>) -> Result<End> {
     let st = state::load()?;
     let key = state::key()?;
     let url = reqwest::Url::parse(&st.gate)?;
@@ -103,16 +163,25 @@ async fn session(running: Arc<Mutex<HashMap<String, Running>>>) -> Result<()> {
     let ws_url = format!("{}{}", st.gate.replacen("https://", "wss://", 1).replacen("http://", "ws://", 1).trim_end_matches('/'), path);
     let mut req = ws_url.into_client_request()?;
     for (k, v) in signed_headers(&key, &host, "GET", &path, b"") { req.headers_mut().insert(k, v.parse()?); }
-    let (ws, _) = tokio_tungstenite::connect_async(req).await.map_err(|e| anyhow!("connecting: {e}"))?;
+    let (ws, _) = match tokio_tungstenite::connect_async(req).await {
+        Ok(x) => x,
+        Err(tokio_tungstenite::tungstenite::Error::Http(r)) => {
+            let body = r.body().as_deref().map(String::from_utf8_lossy).unwrap_or_default().to_string();
+            if let Some(why) = refused_removed(r.status().as_u16(), &body) { return Ok(End::Removed(why)); }
+            return Err(anyhow!("connecting: the Gate answered {}: {}", r.status(), body.chars().take(200).collect::<String>()));
+        }
+        Err(e) => return Err(anyhow!("connecting: {e}")),
+    };
     let (mut tx, mut rx) = ws.split();
     eprintln!("connected to {} as {} ({})", st.pavilion, st.name, st.machine);
     crate::monitor::link_up();
     crate::roles::nudge(); // renew host roles at once after a reconnect
 
-    tx.send(Message::text(json!({ "t": "hello", "lastSeq": st.last_seq }).to_string())).await?;
-    let send_inventory = |x: &Exposure| { let x = exposure_json(x); async move { let mut inv = crate::inventory::collect().await; inv["sandbox_exposure"] = x; json!({ "t": "inventory", "inventory": inv }).to_string() } };
+    // `jobs`: the jobs running here now, so the Gate closes any it thinks run here that don't (job_list, WORK-ROUTING §4).
+    tx.send(Message::text(json!({ "t": "hello", "lastSeq": st.last_seq, "jobs": job_list(&running).await }).to_string())).await?;
+    let send_inventory = |x: &Exposure, jobs: Vec<String>| { let x = exposure_json(x); async move { let mut inv = crate::inventory::collect().await; inv["sandbox_exposure"] = x; json!({ "t": "inventory", "inventory": inv, "jobs": jobs }).to_string() } };
     // Report what this machine is first, then check what its sandboxes can reach. No jobs until that check is clean.
-    tx.send(Message::text(send_inventory(&Exposure::default()).await)).await?;
+    tx.send(Message::text(send_inventory(&Exposure::default(), job_list(&running).await).await)).await?;
     // The probe runs a container (~10 s): in its own task, so the Gate's messages (a stream opened now) are read meanwhile.
     // Until it answers, `exposure` is unchecked, so jobs are refused as before.
     let mut exposure = Exposure::default();
@@ -134,6 +203,8 @@ async fn session(running: Arc<Mutex<HashMap<String, Running>>>) -> Result<()> {
     crate::roles::socket_up(out_tx.clone());
     crate::live::socket_up(out_tx.clone()); // the live line and model limits (live.rs, docs/WORK-ROUTING.md §4, §8)
     crate::platform::sleep::link_up(out_tx.clone());
+    // Job ends the Gate hasn't acknowledged (outbox.rs): sent again now, after `hello`, and on every reconnect.
+    crate::outbox::socket_up(out_tx.clone());
     let mut ping = tokio::time::interval(Duration::from_secs(30));
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     let mut watch = guard::Watch::default();
@@ -143,6 +214,10 @@ async fn session(running: Arc<Mutex<HashMap<String, Running>>>) -> Result<()> {
     let mut soft = tokio::time::interval(Duration::from_secs(900));
     let (mut soft_fp, mut soft_at): (String, Option<std::time::Instant>) = (String::new(), None);
     let mut st = st;
+    let (mut got_ready, mut got_pong, mut proved) = (false, false, false);
+    // The owner's pause (M6), as last seen by the guard's tick: while on, only `while_paused` messages are read.
+    let mut paused = state::paused();
+    let mut dropped: std::collections::BTreeSet<String> = Default::default();
     // A probe of what a sandbox can reach (on connect, then again when ports change) runs in its own task, so this loop
     // keeps reading the Gate (found 30 Nov: a stream opened right after connecting waited ~12 s for it).
 
@@ -150,21 +225,50 @@ async fn session(running: Arc<Mutex<HashMap<String, Running>>>) -> Result<()> {
         tokio::select! {
             done = async { probing.as_mut().expect("checked by the guard").await }, if probing.is_some() => {
                 probing = None;
-                if let Ok(e) = done { exposure = e; tx.send(Message::text(send_inventory(&exposure).await)).await?; }
+                if let Ok(e) = done { exposure = e; tx.send(Message::text(send_inventory(&exposure, job_list(&running).await).await)).await?; }
             }
             m = rx.next() => {
-                let Some(m) = m else { return Ok(()) };
+                let Some(m) = m else { return Ok(End::Again) };
                 let m = m?;
-                let Message::Text(t) = m else { if let Message::Close(_) = m { return Ok(()) } continue };
+                let Message::Text(t) = m else {
+                    if let Message::Close(f) = m {
+                        if let Some(why) = f.as_ref().and_then(|f| close_removed(u16::from(f.code), &f.reason)) { return Ok(End::Removed(why)); }
+                        return Ok(End::Again);
+                    }
+                    continue
+                };
                 let Ok(v) = serde_json::from_str::<Value>(&t) else { continue };
-                if crate::orders::incoming(&v, &out_tx) || crate::selfupdate::signal(&v) {
-                    // the pavilion's key list, signed by an owner (orders.rs); "there's a new node" (selfupdate.rs)
+                if v["t"] == "ready" || v["t"] == "pong" {
+                    // The Gate took this machine's hello (`ready`) and answered a heartbeat (`pong`): a new version on
+                    // trial after a self-update has proved itself (rollback.rs).
+                    if v["t"] == "ready" { got_ready = true } else { got_pong = true }
+                    if got_ready && got_pong && !proved {
+                        proved = true; crate::rollback::healthy();
+                        // A key moving into the Keychain gets a new key now (rekey.rs); the Gate then closes this link
+                        // (4000) and the next one uses the new key.
+                        let st2 = st.clone();
+                        tokio::spawn(async move { if let Some(s) = crate::rekey::run(&st2).await { eprintln!("key: {s}"); } });
+                    }
+                } else if paused && !while_paused(v["t"].as_str().unwrap_or_default()) {
+                    // Paused by the owner at this computer (M6): no door is open but what shows it paused, ends work and
+                    // acknowledges what it sent. Said once per kind.
+                    let t = v["t"].as_str().unwrap_or_default().chars().take(30).collect::<String>();
+                    if dropped.insert(t.clone()) { eprintln!("paused: not taking {t} from the pavilion"); }
+                } else if crate::orders::incoming(&v, &out_tx) || crate::access::incoming(&v, &out_tx) || crate::selfupdate::signal(&v) {
+                    // the pavilion's key list, signed by an owner (orders.rs); this machine's allow list, signed by its owner
+                    // (access.rs, docs/MACHINE-ACCESS.md §4); "there's a new node" (selfupdate.rs)
+                } else if crate::openh264::incoming(&v, &out_tx) {
+                    // the owner's H.264 switch from the console (openh264.rs, STREAMS.md step 7): exactly `h264 on|off`
                 } else if crate::sims::incoming(&v, || crate::sims::ctx_from_state(&out_tx)) {
                     // a simulator or emulator action (sims.rs, MACHINES.md §4d): checked, then done one at a time
                 } else if crate::devices::incoming(&v) {
                     // a device action: checked, asked and done in devices/ (one at a time)
                 } else if v["t"] == "event" && v["event"]["t"] == "job" {
                     handle_job(&mut st, &v["event"], &running, &out_tx, last_level, &exposure).await;
+                } else if v["t"] == "remote.asked" {
+                    // The pavilion asked this computer's owner about a member's agent's work (remote.rs): noted now, so an
+                    // unattended machine's own timer runs from here, never from a time the pavilion says.
+                    if let Some(w) = v["work"].as_str() { if crate::remote::note_seen(w, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)) { let _ = out_tx.send(json!({ "t": "remote.seen", "work": w })); } }
                 } else if v["t"] == "job.stop" {
                     // The pavilion paused or cancelled this job (a model limit, WORK-ROUTING §8): the machine is free at once.
                     // Only a job this node started, by its id; it then reports it like any stopped job.
@@ -174,6 +278,9 @@ async fn session(running: Arc<Mutex<HashMap<String, Running>>>) -> Result<()> {
                             let j = job.to_string(); tokio::spawn(async move { sandbox::stop(&j).await });
                         }
                     }
+                } else if v["t"] == "job.ack" {
+                    // The Gate has a job's end (outbox.rs): it isn't sent again.
+                    if let Some(job) = v["job"].as_str().filter(|j| j.len() <= 64) { crate::outbox::ack(job); }
                 } else if v["t"] == "host" {
                     crate::roles::nudge(); // a role changed, or work is waiting for one this machine holds
                 } else if v["t"] == "host.roles" {
@@ -189,7 +296,12 @@ async fn session(running: Arc<Mutex<HashMap<String, Running>>>) -> Result<()> {
                     // the sandbox that runs the lease's turn, when it has one (screen.rs), else `still.none` with why.
                     // It never answers with the host's own screen (that is devices/, owner-only, with its preview).
                     let out = out_tx.clone();
-                    tokio::spawn(async move { if let Some(a) = crate::screen::answer(&v).await { let _ = out.send(a); } });
+                    // A lease naming an emulator (`device`, signed by the pavilion) is watching an Android build live
+                    // (APP-BUILDS.md §7): that emulator's screen through adb (sims.rs `emulator_still`).
+                    tokio::spawn(async move {
+                        let a = if v["device"].is_string() { crate::sims::emulator_still(&v).await } else { crate::screen::answer(&v).await };
+                        if let Some(a) = a { let _ = out.send(a); }
+                    });
                 } else if v["t"] == "stream.open" {
                     // A member opened a live stream of an agent's screen (docs/STREAMS.md): sent on its own socket to its relay.
                     tokio::spawn(async move { crate::monitor::stream_opened(); crate::stream::open(v).await; crate::monitor::stream_closed(); });
@@ -198,6 +310,17 @@ async fn session(running: Arc<Mutex<HashMap<String, Running>>>) -> Result<()> {
                     // windows, names and sizes only, and only while the ceiling says `screen: watch: on` (stream.rs).
                     let out = out_tx.clone();
                     tokio::spawn(async move { if let Some(a) = crate::stream::sources(&v).await { let _ = out.send(a); } });
+                } else if v["t"] == "live.start" {
+                    // A live session placed here (docs/LIVE.md §11, live_agent.rs): checked, then its agent in a sandbox.
+                    let exposure = if !exposure.open.is_empty() { Err(format!("sandboxes on this machine can reach its own services ({}). Load the firewall rule: {}", exposure.open.join(", "), crate::platform::firewall_hint())) }
+                        else if !exposure.checked { Err(format!("couldn't check whether sandboxes can reach this machine's services: {}", exposure.error.clone().unwrap_or_else(|| "not checked yet".into()))) } else { Ok(()) };
+                    tokio::spawn(crate::live_agent::start(v, crate::live_agent::Ctx { level: last_level, exposure, out: out_tx.clone() }));
+                } else if v["t"] == "live.end" {
+                    crate::live_agent::end(&v); // the session's end: a closing sentence's grace, then its sandbox stops, then its room
+                } else if v["t"] == "live.consent" || v["t"] == "live.room" {
+                    // The session's room on this machine's LiveKit (live_agent.rs `room`): a person narrowed, or the room deleted.
+                    // Pavilion-signed with a room-admin token for that room; the node process alone calls its loopback API.
+                    tokio::spawn(crate::live_agent::room(v));
                 } else if v["t"] == "turn.stop" {
                     // An operator stopped an agent's turn (docs/STREAMS.md §4c). Only a turn this node runs now, by its
                     // id: anything else is refused here (roles.rs `stop_turn`). Its result then goes back as usual.
@@ -208,7 +331,7 @@ async fn session(running: Arc<Mutex<HashMap<String, Running>>>) -> Result<()> {
             }
             Some(v) = out_rx.recv() => { tx.send(Message::text(v.to_string())).await?; }
             _ = ping.tick() => { tx.send(Message::text(r#"{"t":"ping"}"#)).await?; }
-            _ = full.tick() => { tx.send(Message::text(send_inventory(&exposure).await)).await?; }
+            _ = full.tick() => { tx.send(Message::text(send_inventory(&exposure, job_list(&running).await).await)).await?; }
             _ = soft.tick() => {
                 let fp = tokio::task::spawn_blocking(crate::software::fingerprint).await.unwrap_or_default();
                 if fp != soft_fp || soft_at.map_or(true, |t| t.elapsed() > Duration::from_secs(86_400)) {
@@ -221,7 +344,7 @@ async fn session(running: Arc<Mutex<HashMap<String, Running>>>) -> Result<()> {
             }
             _ = reap.tick() => { let n = sandbox::reap_warm(false).await; if n > 0 { eprintln!("removed {n} warm sandbox(es) idle past their time"); } }
             _ = media_check.tick() => {
-                if crate::media::inventory_changed() { tx.send(Message::text(send_inventory(&exposure).await)).await?; }
+                if crate::media::inventory_changed() { tx.send(Message::text(send_inventory(&exposure, job_list(&running).await).await)).await?; }
             }
             _ = recheck.tick() => {
                 // Probe again when the set of listening ports changes (a new dev server, Screen Sharing turned on…), and
@@ -234,7 +357,16 @@ async fn session(running: Arc<Mutex<HashMap<String, Running>>>) -> Result<()> {
             _ = tick.tick() => {
                 let s = guard::sample();
                 let growth = watch.push(s.clone());
-                let (lvl, why) = guard::level(&s, &guard::Limits::configured(&s), growth);
+                // Paused (M6): the pavilion sees the machine as unable to take anything (critical, with why), and the
+                // first tick after `pavilion-node pause` stops everything still running.
+                let now_paused = state::paused();
+                if now_paused && !paused {
+                    let n = stop_everything("this computer's owner paused pavilion-node", &running).await;
+                    eprintln!("paused by this computer's owner: stopped {n} job(s) and sandbox(es); `pavilion-node resume` here starts it again");
+                    dropped.clear();
+                } else if paused && !now_paused { eprintln!("resumed by this computer's owner"); }
+                paused = now_paused;
+                let (lvl, why) = if paused { (Level::Critical, "paused by this computer's owner (pavilion-node resume, on it, starts it again)".to_string()) } else { guard::level(&s, &guard::Limits::configured(&s), growth) };
                 if lvl != last_level {
                     eprintln!("guard: {:?} → {:?} ({why})", last_level, lvl);
                     tx.send(Message::text(json!({ "t": "pressure", "level": lvl, "why": why, "sample": s }).to_string())).await?;
@@ -245,15 +377,35 @@ async fn session(running: Arc<Mutex<HashMap<String, Running>>>) -> Result<()> {
                 crate::relay::on_level(lvl);
                 shed(lvl, &why, &running).await;
                 // The live line, when it is due (live.rs): what the router reads to place work here.
-                let (n, used) = { let r = running.lock().await; (r.len(), r.values().map(|x| x.memory_mib).sum::<u64>()) };
+                let (n, used, jobs) = { let r = running.lock().await; (r.len(), r.values().map(|x| x.memory_mib).sum::<u64>(), r.keys().cloned().collect::<Vec<_>>()) };
                 crate::selfupdate::set_jobs(n); // an update waits until nothing runs
-                let used = used + sandbox::warm_idle_memory_mib().await + crate::roles::memory_mib();
-                let line = crate::live::line(&s, &guard::Limits::defaults(&s), lvl, n, used, crate::media::loaded_model(), sandbox::warm_keys().await, crate::accounts::current());
+                let used = used + sandbox::warm_idle_memory_mib().await + crate::roles::memory_mib() + crate::live_agent::memory_mib();
+                let mut line = crate::live::line(&s, &guard::Limits::defaults(&s), lvl, n, used, crate::media::loaded_model(), sandbox::warm_keys().await, crate::accounts::current());
+                line["jobs"] = json!(sorted(jobs)); // which jobs run here: the Gate's reconcile (WORK-ROUTING §4)
+                line["live_agent"] = crate::live_agent::line_now(); // live sessions' lease: on, places free, the LiveKit server (LIVE.md §3)
                 if let Some(m) = crate::live::tick(line) { tx.send(Message::text(m.to_string())).await?; }
             }
         }
     }
 }
+
+/// What the link still reads while the owner paused the node (M6): the Gate's answers (`ready`, `pong`, a renewal's
+/// answer, an acknowledged end), job events (refused, in words, by the ceiling's pause check, so the pavilion learns),
+/// owner-signed key and allow lists (they only say who is believed), and anything that only ends work.
+pub fn while_paused(t: &str) -> bool {
+    matches!(t, "ready" | "pong" | "event" | "job.ack" | "host.roles" | "keys" | "access" | "job.stop" | "turn.stop" | "live.end" | "model.cancel")
+}
+
+/// A job starts on this node: in the running list, and in the outbox's (outbox.rs), so a restart reports it cut short.
+async fn begin(running: &Arc<Mutex<HashMap<String, Running>>>, job: impl Into<String>, r: Running) {
+    let job = job.into();
+    crate::outbox::started(&job);
+    running.lock().await.insert(job, r);
+}
+/// The jobs running here now, for `hello`, the inventory and the live line: the Gate closes any it thinks run here that
+/// aren't listed, after a grace for their end to arrive (docs/WORK-ROUTING.md §4). An older Gate ignores the field.
+async fn job_list(running: &Arc<Mutex<HashMap<String, Running>>>) -> Vec<String> { sorted(running.lock().await.keys().cloned().collect()) }
+fn sorted(mut v: Vec<String>) -> Vec<String> { v.sort(); v }
 
 /// Red: stop the newest job (least work lost), one at a time. Critical: stop them all. Never anything the node didn't start.
 async fn shed(lvl: Level, why: &str, running: &Arc<Mutex<HashMap<String, Running>>>) {
@@ -268,7 +420,13 @@ async fn shed(lvl: Level, why: &str, running: &Arc<Mutex<HashMap<String, Running
         v.sort_by_key(|(_, x)| std::cmp::Reverse((x.started_ms, x.memory_mib)));
         if lvl == Level::Critical { v.iter().map(|(k, _)| (*k).clone()).collect() } else { v.first().map(|(k, _)| vec![(*k).clone()]).unwrap_or_default() }
     };
-    for job in victims { eprintln!("guard: stopping {job} ({why})"); sandbox::stop(&job).await; }
+    for job in victims {
+        eprintln!("guard: stopping {job} ({why})");
+        sandbox::stop(&job).await;
+        // Its end goes through the outbox at once, in the guard's words: kept until the Gate has it, whatever the link
+        // does meanwhile. The exit that follows from the job's own task is a repeat, and the first end wins (outbox.rs).
+        crate::outbox::end(json!({ "t": "job", "job": job, "status": "failed", "note": format!("stopped by this machine's resource guard: {why}") }));
+    }
 }
 
 /// The kind of a job (`agent`, `command`, `cli`), for the monitor, from its payload; `job` when it can't be read.
@@ -282,7 +440,8 @@ async fn handle_job(st: &mut State, ev: &Value, running: &Arc<Mutex<HashMap<Stri
     let report = |job: &str, status: &str, extra: Value| {
         // The monitor on this computer (monitor.rs) sees the same as the pavilion: running, and how each one ended.
         if status == "running" { crate::monitor::begin(&kind, job, ""); } else { crate::monitor::end(&kind, job, status, extra["note"].as_str().unwrap_or("")); }
-        let mut m = json!({ "t": "job", "job": job, "status": status }); if let (Some(o), Some(e)) = (m.as_object_mut(), extra.as_object()) { o.extend(e.clone()); } let _ = out.send(m);
+        let mut m = json!({ "t": "job", "job": job, "status": status }); if let (Some(o), Some(e)) = (m.as_object_mut(), extra.as_object()) { o.extend(e.clone()); }
+        if status == "running" { let _ = out.send(m); } else { crate::outbox::end(m); } // an end, however it ended, through the outbox
     };
     // Signed by the pavilion's key pinned when joining; for this machine; newer than anything seen; not expired.
     if !verify_pavilion(&st.pavilion_key, payload, sig) { eprintln!("refused a job with a bad signature"); return; }
@@ -290,6 +449,8 @@ async fn handle_job(st: &mut State, ev: &Value, running: &Arc<Mutex<HashMap<Stri
     let job = env["job"].as_str().unwrap_or_default().to_string();
     let seq = env["seq"].as_u64().unwrap_or(0);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    // The id names sandboxes, folders and log lines here (security audit 3 Dec 2026, low): letters, digits, _ and - only.
+    if !crate::agent::job_id_ok(&job) { eprintln!("refused a job whose id isn't letters, digits, _ and -"); return; }
     if env["machine"] != st.machine.as_str() { report(&job, "refused", json!({ "note": "meant for another machine" })); return; }
     if seq <= st.last_seq { return; } // already handled (replayed on reconnect)
     st.last_seq = seq;
@@ -304,25 +465,49 @@ async fn handle_job(st: &mut State, ev: &Value, running: &Arc<Mutex<HashMap<Stri
     // The local ceiling's `jobs:` section (ceiling.rs), read once for this job: the kind first, the image once it's known.
     // A section the node can't use refuses every job, with why.
     let limits = crate::ceiling::load_jobs();
-    if let Some(kind) = env["kind"].as_str().filter(|k| ["command", "agent", "cli"].contains(k)) {
+    if let Some(kind) = env["kind"].as_str().filter(|k| ["command", "agent", "cli", "remote", "ios-build", "ios-release"].contains(k)) {
         if let Err(why) = limits.as_ref().map_err(Clone::clone).and_then(|j| j.allows_kind(kind)) { report(&job, "refused", json!({ "note": why })); return; }
     }
-    // Command jobs, agent jobs (agent.rs: Claude Code on a task branch), and a CLI connector's operation (cli.rs). Nothing else.
+    // Command jobs, agent jobs (agent.rs: Claude Code on a task branch), a CLI connector's operation (cli.rs), and work a
+    // member's own agent sent (remote.rs: always in a fresh VM in this node's own image). Nothing else.
     let mut cli_job = None;
+    if env["kind"] == "remote" {
+        let r = match crate::remote::validate(&env, now) { Ok(r) => r, Err(why) => { report(&job, "refused", json!({ "note": why })); return; } };
+        return handle_remote(st, r, crate::accounts::askers(&env), &job, &kind, running, out, level, exposure, limits).await;
+    }
+    // A client's iOS app (ios.rs): built in a macOS VM, or signed and sent to TestFlight outside any VM.
+    if env["kind"] == "ios-build" || env["kind"] == "ios-release" {
+        if signed { report(&job, "refused", json!({ "note": "iOS jobs can't carry a member's signature yet" })); return; }
+        // The owner's list of images, as for every job (review, plausible #4).
+        if env["kind"] == "ios-build" { if let Err(why) = limits.as_ref().map_err(Clone::clone).and_then(|j| j.allows_image(env["image"].as_str().unwrap_or_default())) { report(&job, "refused", json!({ "note": why })); return; } }
+        return handle_ios(st, env, &job, &kind, now, running, out, level).await;
+    }
     let agent = match env["kind"].as_str() {
         Some("command") => None,
         Some("agent") => match crate::agent::validate(&env, now) { Ok(a) => Some(a), Err(why) => { report(&job, "refused", json!({ "note": why })); return; } },
         Some("cli") => match crate::cli::validate(&env, &crate::cli::configured_tools()) { Ok(c) => { cli_job = Some(c); None } Err(why) => { report(&job, "refused", json!({ "note": why })); return; } },
-        _ => { report(&job, "refused", json!({ "note": "this node runs command, agent and cli jobs only" })); return; }
+        _ => { report(&job, "refused", json!({ "note": "this node runs command, agent, cli and remote jobs only" })); return; }
     };
     // The image the sandbox would actually run: the node's own for an agent job, the configured tool's for a cli job,
     // the job's for a command. Checked against the ceiling's image list (and always for a sane name).
+    // An agent job for a macOS VM names the Xcode image its VM is cloned from (and a signature over it covers it, orders.rs).
+    let macos = env["sandbox"] == "macos-vm";
     let image = match (&agent, &cli_job) {
+        (Some(_), _) if macos => env["image"].as_str().unwrap_or_default().to_string(),
         (Some(_), _) => crate::agent::image(),
         (_, Some(c)) => c.image.clone(),
         _ => env["image"].as_str().unwrap_or_default().to_string(),
     };
     if let Err(why) = limits.and_then(|j| j.allows_image(&image)) { report(&job, "refused", json!({ "note": why })); return; }
+
+    // A command or an agent job for a macOS VM (sandbox/macos_vm.rs, MACHINES.md §13c): its image is one of this Mac's
+    // Xcode images, it has no network device (so the exposure probe, which is about job networks, doesn't apply), and it
+    // takes one of the (at most two) macOS VM places as well as the guard's memory. A member's signature covers the
+    // sandbox (orders.rs OPTIONAL), so signed work runs here only when it was signed for here.
+    if macos {
+        if cli_job.is_some() { report(&job, "refused", json!({ "note": "only command, agent and iOS build jobs run in macOS VMs on this node" })); return; }
+        return handle_macos_command(st, env, agent, &job, &kind, image, signed, running, out, level).await;
+    }
 
     if !exposure.open.is_empty() {
         report(&job, "refused", json!({ "note": format!("sandboxes on this machine can reach its own services ({}). Load the firewall rule: {}", exposure.open.join(", "), crate::platform::firewall_hint()) }));
@@ -349,29 +534,32 @@ async fn handle_job(st: &mut State, ev: &Value, running: &Arc<Mutex<HashMap<Stri
     let grants = crate::agent::grants_of(&env);
     let spec = sandbox::JobSpec {
         job: job.clone(), project: env["project"].as_str().unwrap_or("default").into(), image,
-        cmd: env["cmd"].as_str().unwrap_or_default().into(), cpus: env["cpus"].as_u64().unwrap_or(2) as u32, memory_mib, timeout_s: env["timeoutS"].as_u64().unwrap_or(600), grants, env: vec![],
+        cmd: env["cmd"].as_str().unwrap_or_default().into(), cpus: env["cpus"].as_u64().unwrap_or(2) as u32, memory_mib, timeout_s: env["timeoutS"].as_u64().unwrap_or(600), grants,
+        // A command job's package door (docs/MACHINES.md §5f): its clients pointed at the broker, for the registries the envelope names.
+        env: crate::agent::package_env(&crate::agent::packages_of(&env)),
         // A signed command runs in a fresh sandbox: the signature doesn't cover a warm one, which something else may have
         // left behind (review of 30 Nov 2026).
         warm: if signed { None } else { env["warm"]["key"].as_str().filter(|k| k.len() <= 200).map(|k| sandbox::Warm { key: k.to_string(), keep_s: env["warm"]["keepS"].as_u64().unwrap_or(600) }) },
-        slot: None,
+        slot: None, packages: crate::agent::packages_of(&env), rosetta: false,
     };
     // An agent job on one of this machine's account slots takes the slot now: one job per slot at a time, whatever the
     // pavilion's lease says (accounts.rs). It is given back when the job ends, however it ends.
     let slot = agent.as_ref().and_then(|a| a.slot.clone());
-    if let (Some(s), Some(a)) = (&slot, &agent) { if let Err(why) = crate::accounts::take(s, &job, a.harness) { report(&job, "refused", json!({ "note": why })); return; } }
-    running.lock().await.insert(job.clone(), Running { started_ms: now, memory_mib });
+    if let (Some(s), Some(a)) = (&slot, &agent) { if let Err(why) = crate::accounts::take(s, &job, a.harness, &crate::accounts::askers(&env), &st.owner_key_id) { report(&job, "refused", json!({ "note": why })); return; } }
+    begin(running, job.clone(), Running { started_ms: now, memory_mib }).await;
     report(&job, "running", json!({}));
     let what = match (&agent, &cli_job) { (Some(a), _) => a.harness.to_string(), (_, Some(c)) => c.image.clone(), _ => spec.image.clone() };
     crate::monitor::begin(&kind, &job, &what);
-    let (gate, pavilion, out, running) = (st.gate.clone(), st.pavilion.clone(), out.clone(), running.clone());
-    let key = match state::key() { Ok(k) => k, Err(e) => { report(&job, "failed", json!({ "note": e.to_string() })); return; } };
+    let (gate, pavilion, running) = (st.gate.clone(), st.pavilion.clone(), running.clone());
+    // No key: the job ends here, and leaves the running list (it used to stay there) and gives its slot back.
+    let key = match state::key() { Ok(k) => k, Err(e) => { if let Some(s) = &slot { crate::accounts::release(s, &job); } running.lock().await.remove(&job); report(&job, "failed", json!({ "note": e.to_string() })); return; } };
     if let Some(c) = cli_job {
         // A CLI connector's operation: its own sandbox, no network, an argument array (cli.rs).
         tokio::spawn(async move {
             let msg = crate::cli::run(c, &gate, &pavilion, key).await;
             running.lock().await.remove(&job);
             crate::monitor::end("cli", &job, msg["status"].as_str().unwrap_or("done"), msg["note"].as_str().unwrap_or(""));
-            let _ = out.send(msg);
+            crate::outbox::end(msg);
         });
         return;
     }
@@ -392,6 +580,196 @@ async fn handle_job(st: &mut State, ev: &Value, running: &Arc<Mutex<HashMap<Stri
             Err(e) => json!({ "t": "job", "job": job, "status": "failed", "note": e.to_string() }),
         };
         crate::monitor::end(&kind, &job, msg["status"].as_str().unwrap_or("done"), msg["note"].as_str().unwrap_or(""));
-        let _ = out.send(msg);
+        crate::outbox::end(msg);
     });
+}
+
+/// An `ios-build` (a fresh macOS VM) or an `ios-release` (signing and the upload, on this Mac outside any VM).
+#[allow(clippy::too_many_arguments)]
+async fn handle_ios(st: &State, env: Value, job: &str, kind: &str, now: u64, running: &Arc<Mutex<HashMap<String, Running>>>, out: &mpsc::UnboundedSender<Value>, level: Level) {
+    let report = |status: &str, extra: Value| {
+        if status == "running" { crate::monitor::begin(kind, job, ""); } else { crate::monitor::end(kind, job, status, extra["note"].as_str().unwrap_or("")); }
+        let mut m = json!({ "t": "job", "job": job, "status": status }); if let (Some(o), Some(e)) = (m.as_object_mut(), extra.as_object()) { o.extend(e.clone()); }
+        if status == "running" { let _ = out.send(m); } else { crate::outbox::end(m); } // an end, however it ended, through the outbox
+    };
+    #[cfg(not(unix))]
+    { let _ = (st, env, now, running, level); report("refused", json!({ "note": "iOS jobs need a Mac with Apple silicon" })); }
+    #[cfg(unix)]
+    {
+        use crate::sandbox::macos_vm as mvm;
+        let key = match state::key() { Ok(k) => k, Err(e) => { report("failed", json!({ "note": e.to_string() })); return; } };
+        let (gate, pavilion) = (st.gate.clone(), st.pavilion.clone());
+        if env["kind"] == "ios-build" {
+            let b = match crate::ios::validate_build(&env, now) { Ok(b) => b, Err(why) => { report("refused", json!({ "note": why })); return; } };
+            if b.job != job { report("refused", json!({ "note": "the job id doesn't match" })); return; }
+            let ms = mvm::settings();
+            let imgs = mvm::images_in(&ms.store);
+            if let Some(why) = mvm::why_not(&ms, mvm::helper().as_deref(), &imgs) { report("refused", json!({ "note": why })); return; }
+            if let Some(why) = mvm::image_refusal(&ms, &imgs, &b.image) { report("refused", json!({ "note": why })); return; }
+            if mvm::running() >= ms.max.min(mvm::LICENCE_MAX) { report("refused", json!({ "note": if ms.max >= 2 { "both macOS VMs on this Mac are busy" } else { "this Mac's macOS VM is busy" } })); return; }
+            let s = guard::sample();
+            let used = (running.lock().await.values().map(|r| r.memory_mib).sum::<u64>() + sandbox::warm_idle_memory_mib().await + crate::roles::memory_mib()).max(sandbox::running_memory_mib().await);
+            if let Err(why) = guard::admit(&s, &guard::Limits::defaults(&s), level, used, ms.memory_mib, 0) { report("refused", json!({ "note": why })); return; }
+            begin(running, job.to_string(), Running { started_ms: now, memory_mib: ms.memory_mib }).await;
+            report("running", json!({}));
+            let (running, job, kind) = (running.clone(), job.to_string(), kind.to_string());
+            tokio::spawn(async move {
+                let r = crate::ios::run_build(b, &gate, &pavilion, key).await;
+                running.lock().await.remove(&job);
+                let msg = match r {
+                    Ok((o, result)) => json!({ "t": "job", "job": job, "status": if o.exit_code == 0 { "done" } else { "failed" }, "exitCode": o.exit_code, "output": o.output, "note": o.note, "result": result }),
+                    Err(e) => json!({ "t": "job", "job": job, "status": "failed", "note": e.to_string() }),
+                };
+                crate::monitor::end(&kind, &job, msg["status"].as_str().unwrap_or("done"), msg["note"].as_str().unwrap_or(""));
+                crate::outbox::end(msg);
+            });
+        } else {
+            let r = match crate::ios::validate_release(&env, now) { Ok(r) => r, Err(why) => { report("refused", json!({ "note": why })); return; } };
+            if r.job != job { report("refused", json!({ "note": "the job id doesn't match" })); return; }
+            if let Err(why) = crate::ios::release_ready(&r) { report("refused", json!({ "note": why })); return; }
+            begin(running, job.to_string(), Running { started_ms: now, memory_mib: 0 }).await;
+            report("running", json!({}));
+            let (running, job, kind) = (running.clone(), job.to_string(), kind.to_string());
+            tokio::spawn(async move {
+                let r = crate::ios::run_release(r, &gate, &pavilion, key).await;
+                running.lock().await.remove(&job);
+                let msg = match r {
+                    Ok(result) => json!({ "t": "job", "job": job, "status": "done", "exitCode": 0, "output": "", "note": "signed on this Mac outside any VM; sent to App Store Connect", "result": result }),
+                    Err(e) => json!({ "t": "job", "job": job, "status": "failed", "note": e.to_string() }),
+                };
+                crate::monitor::end(&kind, &job, msg["status"].as_str().unwrap_or("done"), msg["note"].as_str().unwrap_or(""));
+                crate::outbox::end(msg);
+            });
+        }
+    }
+}
+
+/// A `command` or `agent` job for a macOS VM: refused with the reason when this Mac can't take it now, else run in a
+/// fresh VM. An agent job runs Claude Code there with the same placeholders and broker as in the Linux sandbox
+/// (agent.rs `macos_spec`); its account slot is taken for the job and given back however it ends.
+#[allow(clippy::too_many_arguments)]
+async fn handle_macos_command(st: &State, env: Value, agent: Option<crate::agent::AgentJob>, job: &str, kind: &str, image: String, signed: bool, running: &Arc<Mutex<HashMap<String, Running>>>,
+    out: &mpsc::UnboundedSender<Value>, level: Level) {
+    let report = |status: &str, extra: Value| {
+        if status == "running" { crate::monitor::begin(kind, job, "macos-vm"); } else { crate::monitor::end(kind, job, status, extra["note"].as_str().unwrap_or("")); }
+        let mut m = json!({ "t": "job", "job": job, "status": status }); if let (Some(o), Some(e)) = (m.as_object_mut(), extra.as_object()) { o.extend(e.clone()); }
+        if status == "running" { let _ = out.send(m); } else { crate::outbox::end(m); } // an end, however it ended, through the outbox
+    };
+    #[cfg(not(unix))]
+    { let _ = (st, env, agent, image, signed, running, level); report("refused", json!({ "note": "macOS VMs need a Mac with Apple silicon" })); }
+    #[cfg(unix)]
+    {
+        use crate::sandbox::macos_vm as mvm;
+        let _ = signed; // a macOS VM is always fresh: nothing warm to cover; the signature covers the sandbox (orders.rs)
+        let ms = mvm::settings();
+        let imgs = mvm::images_in(&ms.store);
+        if let Some(why) = mvm::why_not(&ms, mvm::helper().as_deref(), &imgs) { report("refused", json!({ "note": why })); return; }
+        if !mvm::image_name_ok(&image) { report("refused", json!({ "note": format!("this Mac has no macOS image {image}") })); return; }
+        if let Some(why) = mvm::image_refusal(&ms, &imgs, &image) { report("refused", json!({ "note": why })); return; }
+        if let Some(a) = &agent {
+            let agents = imgs.iter().find(|i| i.name == image).map(|i| i.agents.clone()).unwrap_or_default();
+            if let Some(why) = crate::agent::macos_refusal(a, &agents) { report("refused", json!({ "note": why })); return; }
+        }
+        if mvm::running() >= ms.max.min(mvm::LICENCE_MAX) { report("refused", json!({ "note": if ms.max >= 2 { "both macOS VMs on this Mac are busy" } else { "this Mac's macOS VM is busy" } })); return; }
+        let s = guard::sample();
+        let used = (running.lock().await.values().map(|r| r.memory_mib).sum::<u64>() + sandbox::warm_idle_memory_mib().await + crate::roles::memory_mib()).max(sandbox::running_memory_mib().await);
+        // The guard's large slot: the VM's whole memory, fixed when it starts. Disk is checked on the store's own drive.
+        if let Err(why) = guard::admit(&s, &guard::Limits::defaults(&s), level, used, ms.memory_mib, 0) { report("refused", json!({ "note": why })); return; }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        let spec = sandbox::JobSpec { job: job.to_string(), project: env["project"].as_str().unwrap_or("default").into(), image: image.clone(), cmd: env["cmd"].as_str().unwrap_or_default().into(),
+            cpus: ms.cpus, memory_mib: ms.memory_mib, timeout_s: env["timeoutS"].as_u64().unwrap_or(1800).clamp(5, 4 * 3600), grants: crate::agent::grants_of(&env), env: vec![], warm: None, slot: None, packages: vec![], rosetta: false };
+        // An agent job on one of this machine's account slots takes the slot now, as in the Linux sandbox (accounts.rs).
+        let slot = agent.as_ref().and_then(|a| a.slot.clone());
+        if let (Some(sl), Some(a)) = (&slot, &agent) { if let Err(why) = crate::accounts::take(sl, job, a.harness, &crate::accounts::askers(&env), &st.owner_key_id) { report("refused", json!({ "note": why })); return; } }
+        let key = match state::key() { Ok(k) => k, Err(e) => { if let Some(sl) = &slot { crate::accounts::release(sl, job); } report("failed", json!({ "note": e.to_string() })); return; } };
+        begin(running, job.to_string(), Running { started_ms: now, memory_mib: ms.memory_mib }).await;
+        report("running", json!({}));
+        let (gate, pavilion, running, job, kind) = (st.gate.clone(), st.pavilion.clone(), running.clone(), job.to_string(), kind.to_string());
+        let (memory, cpus) = (ms.memory_mib, ms.cpus);
+        tokio::spawn(async move {
+            let r = match agent {
+                Some(a) => crate::agent::run_in_macos_vm(a, &image, memory, cpus, &gate, &pavilion, key).await.map(|(o, r)| (o, Some(r.to_json()))),
+                None => mvm::run_command(spec, &gate, &pavilion, key).await.map(|o| (o, None)),
+            };
+            if let Some(sl) = &slot { crate::accounts::release(sl, &job); }
+            running.lock().await.remove(&job);
+            let msg = match r {
+                Ok((o, result)) => {
+                    let mut m = json!({ "t": "job", "job": job, "status": if o.exit_code == 0 { "done" } else { "failed" }, "exitCode": o.exit_code, "output": o.output, "note": o.note });
+                    if let Some(r) = result { m["result"] = r; }
+                    m
+                }
+                Err(e) => json!({ "t": "job", "job": job, "status": "failed", "note": e.to_string() }),
+            };
+            crate::monitor::end(&kind, &job, msg["status"].as_str().unwrap_or("done"), msg["note"].as_str().unwrap_or(""));
+            crate::outbox::end(msg);
+        });
+    }
+}
+
+/// Work a member's own agent sent (remote.rs): the same refusals as every job (the ceiling's kinds and images, the
+/// exposure probe, the guard), then its four steps in one fresh VM. Its result says what came back for each thing brought.
+#[allow(clippy::too_many_arguments)]
+async fn handle_remote(st: &State, r: crate::remote::RemoteJob, askers: Vec<String>, job: &str, kind: &str, running: &Arc<Mutex<HashMap<String, Running>>>, out: &mpsc::UnboundedSender<Value>,
+    level: Level, exposure: &Exposure, limits: Result<crate::ceiling::Jobs, String>) {
+    let report = |status: &str, extra: Value| {
+        if status == "running" { crate::monitor::begin(kind, job, ""); } else { crate::monitor::end(kind, job, status, extra["note"].as_str().unwrap_or("")); }
+        let mut m = json!({ "t": "job", "job": job, "status": status }); if let (Some(o), Some(e)) = (m.as_object_mut(), extra.as_object()) { o.extend(e.clone()); }
+        if status == "running" { let _ = out.send(m); } else { crate::outbox::end(m); } // an end, however it ended, through the outbox
+    };
+    if cfg!(windows) { report("refused", json!({ "note": "this node doesn't run members' agents' work on Windows yet" })); return; }
+    let harness = match &r.what { crate::remote::What::Agent { harness, .. } => Some(*harness), _ => None };
+    let image = match harness { Some(h) => crate::agent::image_for(h).await, None => if crate::agent::ready().await { Some(crate::agent::image()) } else { None } };
+    let Some(image) = image else { report("refused", json!({ "note": format!("this machine has no worker image{} ({}); build it with node/images/dev/build.sh", harness.map(|h| format!(" with {h}")).unwrap_or_default(), crate::agent::image()) })); return; };
+    if let Err(why) = limits.and_then(|j| j.allows_image(&image)) { report("refused", json!({ "note": why })); return; }
+    if !exposure.open.is_empty() { report("refused", json!({ "note": format!("sandboxes on this machine can reach its own services ({}). Load the firewall rule: {}", exposure.open.join(", "), crate::platform::firewall_hint()) })); return; }
+    if !exposure.checked { report("refused", json!({ "note": format!("couldn't check whether sandboxes can reach this machine's services: {}", exposure.error.clone().unwrap_or_else(|| "not checked yet".into())) })); return; }
+    let s = guard::sample();
+    let used = (running.lock().await.values().map(|r| r.memory_mib).sum::<u64>() + sandbox::warm_idle_memory_mib().await + crate::roles::memory_mib()).max(sandbox::running_memory_mib().await);
+    if let Err(why) = guard::admit(&s, &guard::Limits::defaults(&s), level, used, r.memory_mib, 3 * 1024) { report("refused", json!({ "note": why })); return; }
+    let slot = r.slot.clone();
+    if let (Some(sl), Some(h)) = (&slot, harness) { if let Err(why) = crate::accounts::take(sl, job, h, &askers, &st.owner_key_id) { report("refused", json!({ "note": why })); return; } }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    begin(running, job.to_string(), Running { started_ms: now, memory_mib: r.memory_mib }).await;
+    report("running", json!({}));
+    crate::monitor::begin(kind, job, &image);
+    let (gate, pavilion, running, job, kind) = (st.gate.clone(), st.pavilion.clone(), running.clone(), job.to_string(), kind.to_string());
+    let key = match state::key() { Ok(k) => k, Err(e) => { if let Some(sl) = &slot { crate::accounts::release(sl, &job); } running.lock().await.remove(&job); crate::outbox::end(json!({ "t": "job", "job": job, "status": "failed", "note": e.to_string() })); return; } };
+    tokio::spawn(async move {
+        let res = crate::remote::run(r, &gate, &pavilion, key).await;
+        if let Some(sl) = &slot { crate::accounts::release(sl, &job); }
+        running.lock().await.remove(&job);
+        let msg = match res {
+            Ok((o, result)) => json!({ "t": "job", "job": job, "status": if o.exit_code == 0 { "done" } else { "failed" }, "exitCode": o.exit_code, "output": o.output, "note": o.note, "result": result }),
+            Err(e) => json!({ "t": "job", "job": job, "status": "failed", "note": e.to_string() }),
+        };
+        crate::monitor::end(&kind, &job, msg["status"].as_str().unwrap_or("done"), msg["note"].as_str().unwrap_or(""));
+        crate::outbox::end(msg);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_removed_machine_is_told_apart_from_a_dropped_link() {
+        assert_eq!(close_removed(4001, "this machine was removed from the pavilion").as_deref(), Some("this machine was removed from the pavilion"));
+        assert_eq!(close_removed(4001, "").as_deref(), Some("removed from the pavilion"));
+        // The Gate's reason is shown, but never with control characters and never long.
+        assert_eq!(close_removed(4001, &format!("a\u{1b}[2Jb{}", "x".repeat(500))).unwrap().chars().count(), 120);
+        assert!(!close_removed(4001, "a\u{1b}b").unwrap().contains('\u{1b}'));
+        assert_eq!(close_removed(4000, "replaced by a newer connection"), None);
+        assert_eq!(close_removed(1000, "bye"), None);
+        assert!(refused_removed(401, r#"{"error":"this machine was removed from the pavilion"}"#).is_some());
+        assert_eq!(refused_removed(401, r#"{"error":"bad signature"}"#), None);
+        assert_eq!(refused_removed(500, "this machine was removed from the pavilion"), None);
+        assert!(removed_words("removed from the pavilion").contains("pavilion-node join"));
+    }
+
+    #[test]
+    fn while_paused_only_what_ends_work_or_shows_the_pause_gets_in() {
+        for t in ["ready", "pong", "job.stop", "turn.stop", "live.end", "model.cancel", "job.ack", "keys", "access"] { assert!(while_paused(t), "{t}"); }
+        for t in ["model.call", "stream.open", "screen.sources", "live.start", "live.consent", "live.room", "still.lease", "sim", "device", "h264", "remote.asked", "host", "update", ""] { assert!(!while_paused(t), "{t}"); }
+    }
 }

@@ -1771,7 +1771,7 @@ dependencies = [
 
 [[package]]
 name = "pavilion-node"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1790,7 +1790,9 @@ dependencies = [
  "p256 0.13.2",
  "pavilion-screen-core",
  "pavilion-standards",
+ "pavilion-vmguest",
  "rand 0.8.8",
+ "rcgen",
  "reqwest",
  "ring",
  "rumqttc",
@@ -1816,6 +1818,13 @@ version = "0.1.0"
 
 [[package]]
 name = "pavilion-standards"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "pavilion-vmguest"
 version = "0.1.0"
 dependencies = [
  "serde_json",
@@ -2136,6 +2145,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8774e05a7d0de114588e6a28fe7e71694b82614ed569d86d8b389dfbc98b8ad8"
 dependencies = [
  "aws-lc-rs",
+ "ring",
  "rustls-pki-types",
  "time",
  "x509-parser",
@@ -3511,6 +3521,7 @@ dependencies = [
  "lazy_static",
  "nom 7.1.3",
  "oid-registry",
+ "ring",
  "rusticata-macros",
  "thiserror 2.0.21",
  "time",

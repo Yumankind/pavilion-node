@@ -1,0 +1,37 @@
+// Cloud Pavilion (docs/APP-BUILDS.md §2, MACHINES.md §5f): the VM has no internet, only the job's broker. Every Maven
+// repository a build declares — in settings (plugins and dependencies), in a buildscript, in a project — is pointed at
+// the broker's package door when it is one the door knows and the job's project has on, and refused in plain words
+// otherwise, before Gradle tries the network it doesn't have.
+def broker = System.getenv('PAVILION_BROKER')
+def on = (System.getenv('PAVILION_PACKAGES') ?: '').split(',').findAll { it } as Set
+def doors = [
+  'https://repo.maven.apache.org/maven2': 'maven-central', 'https://repo1.maven.org/maven2': 'maven-central',
+  'https://dl.google.com/dl/android/maven2': 'google-maven', 'https://maven.google.com': 'google-maven',
+  'https://dl.google.com/android/maven2': 'google-maven', 'https://plugins.gradle.org/m2': 'gradle-plugins',
+]
+def point = { repo ->
+  if (!(repo instanceof org.gradle.api.artifacts.repositories.MavenArtifactRepository)) return
+  def u = repo.url.toString().replaceAll('/+$', '')
+  if (u.startsWith("${broker}/pkg/")) return
+  def id = doors[u]
+  if (id == null) {
+    logger.warn("pavilion: the repository ${u} is not one the package door passes (Google Maven, Maven Central, the Gradle plugin portal); its downloads will fail")
+    return
+  }
+  if (!on.contains(id)) {
+    logger.warn("pavilion: ${id} is not on for this project's package door: an Owner turns it on in the project's Settings › Agent work › Packages")
+    return
+  }
+  repo.url = "${broker}/pkg/${id}/"
+  repo.allowInsecureProtocol = true // the broker is plain HTTP on the job's own host-only network
+}
+if (broker) {
+  settingsEvaluated { settings ->
+    settings.pluginManagement.repositories.configureEach(point)
+    settings.dependencyResolutionManagement.repositories.configureEach(point)
+  }
+  allprojects {
+    buildscript.repositories.configureEach(point)
+    repositories.configureEach(point)
+  }
+}

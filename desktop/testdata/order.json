@@ -1,0 +1,117 @@
+{
+ "t": "order",
+ "order": {
+  "order": [
+   {
+    "harness": "claude-code",
+    "label": "work",
+    "provider": "Claude",
+    "cli": "Claude Code",
+    "slots": [
+     {
+      "machine": "mch_mini",
+      "machine_name": "Bruno’s Mac mini",
+      "slot": "slt_x",
+      "auth": "plan",
+      "state": "limited"
+     },
+     {
+      "machine": "mch_lap",
+      "machine_name": "Bruno’s laptop",
+      "slot": "slt_x",
+      "auth": "plan",
+      "state": "limited"
+     }
+    ]
+   },
+   {
+    "harness": "claude-code",
+    "label": "laptop",
+    "provider": "Claude",
+    "cli": "Claude Code",
+    "slots": [
+     {
+      "machine": "mch_lap",
+      "machine_name": "Bruno’s laptop",
+      "slot": "slt_x",
+      "auth": "plan",
+      "state": "in-use"
+     }
+    ]
+   },
+   {
+    "harness": "claude-code",
+    "label": "personal",
+    "provider": "Claude",
+    "cli": "Claude Code",
+    "slots": [
+     {
+      "machine": "mch_mini",
+      "machine_name": "Bruno’s Mac mini",
+      "slot": "slt_x",
+      "auth": "plan",
+      "state": "ready"
+     }
+    ]
+   },
+   {
+    "harness": "codex",
+    "label": "team-key",
+    "provider": "Codex",
+    "cli": "Codex CLI",
+    "slots": [
+     {
+      "machine": "mch_mini",
+      "machine_name": "Bruno’s Mac mini",
+      "slot": "slt_x",
+      "auth": "api-key",
+      "state": "ready"
+     }
+    ]
+   },
+   {
+    "credits": true,
+    "provider": "Pavilion credits"
+   }
+  ],
+  "set": true,
+  "providers": [
+   "claude-code",
+   "codex",
+   "gemini-cli",
+   "credits"
+  ],
+  "may_change": true,
+  "credits_on": [
+   "Bruno’s laptop"
+  ]
+ },
+ "slots": [
+  {
+   "machine": "mch_lap",
+   "machine_name": "Bruno’s laptop",
+   "slot": "slt_lap1",
+   "harness": "claude-code",
+   "harness_name": "Claude",
+   "label": "laptop",
+   "auth": "plan",
+   "state": "in-use",
+   "mine": true,
+   "limited_until": null,
+   "tokens_today": 30211,
+   "plan": {
+    "read_at": "2026-12-01T13:59:00Z",
+    "status": "allowed",
+    "windows": [
+     {
+      "window": "PT5H",
+      "model": null,
+      "used_pct": 64,
+      "resets_at": "2026-12-01T18:00:00Z"
+     }
+    ]
+   }
+  }
+ ],
+ "read_at": "2026-12-01T14:00:00Z"
+}

@@ -7,6 +7,15 @@
 //!          refused for jobs from the pavilion.
 //!   Windows: the Linux path, run inside the node's WSL distro as rootless Podman (sandbox/wsl.rs; marked "Windows" below).
 pub mod wsl;
+/// macOS VMs for Xcode and the iOS Simulator (docs/MACHINES.md §13c).
+#[cfg(unix)]
+pub mod macos_vm;
+/// `pavilion-node macos-image`: making and keeping the Xcode images (docs/MACHINES.md §14b).
+#[cfg(unix)]
+pub mod macos_image;
+/// An iOS build's simulator, watched live (docs/STREAMS.md).
+#[cfg(unix)]
+pub mod macos_screen;
 
 use crate::broker::{parse_subnet, with_ssh_setup, Broker, Grant};
 use anyhow::{anyhow, Context, Result};
@@ -32,6 +41,12 @@ pub struct JobSpec {
     pub warm: Option<Warm>,
     /// An agent job on one of this machine's account slots (accounts.rs): its broker adds that slot's token.
     pub slot: Option<String>,
+    /// The package door's registries (docs/MACHINES.md §5f): the broker answers `/pkg/<id>/…` for these only.
+    pub packages: Vec<String>,
+    /// Apple `container` only: Rosetta in the VM, so x86-64 Linux programs in the image (Android's aapt2) run translated
+    /// (docs/MACHINES.md §5c, "Rosetta for x86-64 tools"). It adds no file, folder or network to the sandbox. Off unless
+    /// the image is listed in config.json's `rosetta_images` (agent.rs `rosetta_for`).
+    pub rosetta: bool,
 }
 
 pub struct Warm { pub key: String, pub keep_s: u64 }
@@ -41,7 +56,7 @@ pub fn with_broker(env: &[(String, String)], broker: &str) -> Vec<(String, Strin
     env.iter().map(|(k, v)| (k.clone(), match v.strip_prefix("{broker}") { Some(rest) => format!("{broker}{rest}"), None => v.clone() })).collect()
 }
 /// `-e K=V` for each, as the runtime CLI takes them: arguments, never a shell.
-fn env_args(env: &[(String, String)], broker: &str) -> Vec<String> {
+pub(crate) fn env_args(env: &[(String, String)], broker: &str) -> Vec<String> {
     with_broker(env, broker).into_iter().flat_map(|(k, v)| ["-e".to_string(), format!("{k}={v}")]).collect()
 }
 
@@ -81,7 +96,7 @@ pub struct Outcome { pub exit_code: i32, pub output: String, pub note: String }
 pub enum Runtime { Apple, Podman { oci: &'static str } }
 
 impl Runtime {
-    fn cli(&self) -> &'static str { match self { Runtime::Apple => "container", Runtime::Podman { .. } => "podman" } }
+    pub(crate) fn cli(&self) -> &'static str { match self { Runtime::Apple => "container", Runtime::Podman { .. } => "podman" } }
     pub fn describe(&self) -> String { match self { Runtime::Apple => "apple-container (VM)".into(), Runtime::Podman { oci } => format!("podman + {oci}{}", if cfg!(windows) { " in WSL distro pavilion" } else { "" }) } }
 }
 
@@ -147,6 +162,9 @@ fn sweeps_unlabelled() -> bool { std::env::var_os("PAVILION_NODE_HOME").is_none(
 
 /// Sandboxes this node started earlier and no longer knows about (it crashed or restarted): stop them.
 pub async fn sweep() -> Vec<String> {
+    #[cfg(unix)]
+    let Ok(rt) = detect() else { return macos_vm::sweep() };
+    #[cfg(not(unix))]
     let Ok(rt) = detect() else { return vec![] };
     let (me, legacy) = (node_id(), sweeps_unlabelled());
     let mut names = vec![];
@@ -161,6 +179,8 @@ pub async fn sweep() -> Vec<String> {
     for n in &names { remove(&rt, n).await; }
     #[cfg(windows)]
     wsl::sweep_relays().await;
+    #[cfg(unix)]
+    names.extend(macos_vm::sweep());
     names
 }
 
@@ -173,6 +193,8 @@ pub async fn running_memory_mib() -> u64 {
 }
 
 pub async fn stop(job: &str) {
+    #[cfg(unix)]
+    if macos_vm::stop_job(job) { return; }
     let Ok(rt) = detect() else { return };
     // A job running in a task's warm sandbox (agent jobs always do): that sandbox goes, and isn't reused.
     let warm = { let mut m = warm_boxes().lock().await; let k = m.iter().find(|(_, b)| b.busy && b.job == job).map(|(k, _)| k.clone()); k.and_then(|k| m.remove(&k)) };
@@ -210,10 +232,14 @@ pub(crate) async fn make_network(rt: &Runtime, name: &str, label: &str) -> Resul
 }
 
 /// The flags every sandbox gets: fixed memory and CPUs, no host folders, no DNS; on Linux no capabilities either.
-fn sandbox_flags(rt: &Runtime, name: &str, spec: &JobSpec) -> Vec<String> {
+pub(crate) fn sandbox_flags(rt: &Runtime, name: &str, spec: &JobSpec) -> Vec<String> {
     let cpus = spec.cpus.to_string();
     let rest: Vec<String> = match rt {
-        Runtime::Apple => ["--name", name, "--network", name, "--no-dns", "--arch", "arm64", "-m", &format!("{}M", spec.memory_mib), "-c", &cpus].iter().map(|s| s.to_string()).collect(),
+        Runtime::Apple => {
+            let mut a: Vec<String> = ["--name", name, "--network", name, "--no-dns", "--arch", "arm64", "-m", &format!("{}M", spec.memory_mib), "-c", &cpus].iter().map(|s| s.to_string()).collect();
+            if spec.rosetta { a.push("--rosetta".into()); }
+            a
+        }
         Runtime::Podman { oci } => ["--name", name, "--network", name, "--dns", "none", "--runtime", oci, "--memory", &format!("{}m", spec.memory_mib), "--cpus", &cpus,
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "512"].iter().map(|s| s.to_string()).collect(),
     };
@@ -222,7 +248,7 @@ fn sandbox_flags(rt: &Runtime, name: &str, spec: &JobSpec) -> Vec<String> {
     f
 }
 
-async fn finish(child: impl std::future::Future<Output = std::io::Result<std::process::Output>>, timeout_s: u64, note: String) -> (i32, String, String) {
+pub(crate) async fn finish(child: impl std::future::Future<Output = std::io::Result<std::process::Output>>, timeout_s: u64, note: String) -> (i32, String, String) {
     match tokio::time::timeout(Duration::from_secs(timeout_s), child).await {
         Ok(Ok(out)) => {
             let mut s = String::from_utf8_lossy(&out.stdout).to_string();
@@ -234,10 +260,27 @@ async fn finish(child: impl std::future::Future<Output = std::io::Result<std::pr
         Err(_) => (-1, String::new(), format!("stopped after the {timeout_s} s time limit")),
     }
 }
-fn tail(s: String) -> String { s.chars().rev().take(16_000).collect::<String>().chars().rev().collect() }
+pub(crate) fn tail(s: String) -> String { s.chars().rev().take(16_000).collect::<String>().chars().rev().collect() }
 
-pub async fn run(spec: JobSpec, gate: &str, pavilion: &str, key: ed25519_dalek::SigningKey) -> Result<Outcome> {
-    if spec.warm.is_some() { return run_warm(spec, gate, pavilion, key).await; }
+pub async fn run(spec: JobSpec, gate: &str, pavilion: &str, key: ed25519_dalek::SigningKey) -> Result<Outcome> { run_hooked(spec, gate, pavilion, key, None).await }
+
+/// What a live session's sandbox adds around an ordinary job's run (live_agent.rs): once its host-only network exists,
+/// `up` opens the one packet-filter rule it needs (its gateway's LiveKit media ports, for this network only); `down`
+/// closes it when the sandbox is gone. Nothing else differs.
+pub struct NetHook {
+    pub up: Box<dyn Fn(&str, (u32, u32)) -> Result<()> + Send + Sync>,
+    pub down: Box<dyn Fn() + Send + Sync>,
+}
+/// Runs the hook's `down` when the run is over however it ends: returned, failed, or cut short (its future dropped
+/// mid-run, a panic). `down` is idempotent on the live side (live_agent.rs `NetDown`).
+struct HookDown<'a>(&'a NetHook);
+impl Drop for HookDown<'_> { fn drop(&mut self) { (self.0.down)(); } }
+/// The broker stops with its sandbox's run, a cut-short run included (it would otherwise answer for a sandbox gone).
+pub(crate) struct AbortOnDrop(pub tokio::task::JoinHandle<()>);
+impl Drop for AbortOnDrop { fn drop(&mut self) { self.0.abort(); } }
+
+pub async fn run_hooked(spec: JobSpec, gate: &str, pavilion: &str, key: ed25519_dalek::SigningKey, hook: Option<NetHook>) -> Result<Outcome> {
+    if spec.warm.is_some() { if hook.is_some() { return Err(anyhow!("a hooked sandbox is never warm")); } return run_warm(spec, gate, pavilion, key).await; }
     let rt = detect()?;
     #[cfg(windows)]
     let net = wsl::ensure_ready().await?;
@@ -245,16 +288,20 @@ pub async fn run(spec: JobSpec, gate: &str, pavilion: &str, key: ed25519_dalek::
     // 1. A host-only network for this job alone.
     let label = format!("pavilion.job={}", spec.job);
     let (gw, sub) = make_network(&rt, &name, &label).await?;
+    if let Some(h) = &hook { if let Err(e) = (h.up)(&gw, sub) { remove(&rt, &name).await; return Err(e); } }
+    // From here the hook's rule is open: it closes when this function is left, however it is left (review finding 3).
+    let _down = hook.as_ref().map(HookDown);
     // Windows: the broker sees the job's relay in WSL, so it answers WSL's subnet; the relay answers only the job's.
     #[cfg(windows)]
     let (job_sub, sub) = (sub, net.subnet);
 
     // 2. The broker, answering only this subnet.
     let broker = Arc::new(Broker { gate: gate.into(), pavilion: pavilion.into(), job: spec.job.clone(), key, grants: spec.grants.clone(), subnet: sub,
-        http: reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build()?, role: None, slot: spec.slot.as_deref().and_then(|s| crate::accounts::door_for(s, &spec.job)).map(Arc::new) });
-    let (port, broker_task) = broker.serve().await?;
+        http: reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build()?, role: None, work: None, slot: spec.slot.as_deref().and_then(|s| crate::accounts::door_for(s, &spec.job)).map(Arc::new), packages: spec.packages.clone() });
+    let (port, broker_task) = match broker.serve().await { Ok(x) => x, Err(e) => { remove(&rt, &name).await; return Err(e); } };
+    let broker_task = AbortOnDrop(broker_task);
     #[cfg(windows)]
-    let _relay = match wsl::relay(&net, port, job_sub).await { Ok(r) => r, Err(e) => { broker_task.abort(); remove(&rt, &name).await; return Err(e); } };
+    let _relay = match wsl::relay(&net, port, job_sub).await { Ok(r) => r, Err(e) => { drop(broker_task); remove(&rt, &name).await; return Err(e); } };
 
     // 3. The sandbox, with only the broker's address (and SSH through it, when the image has ssh).
     let broker_url = format!("PAVILION_BROKER=http://{gw}:{port}");
@@ -266,8 +313,9 @@ pub async fn run(spec: JobSpec, gate: &str, pavilion: &str, key: ed25519_dalek::
     args.extend(env_args(&spec.env, &format!("http://{gw}:{port}")));
     for a in ["--label", &label, "--label", &proj_l, "-e", &broker_url, "-e", &job_env, &spec.image, "sh", "-c", &cmd] { args.push(a.to_string()); }
     let (exit_code, output, note) = finish(runtime_command(rt.cli()).args(&args).output(), spec.timeout_s, format!("sandbox: {}", rt.describe())).await;
-    // 4. Nothing is kept: sandbox, disk and network go; the next job (or project) starts from scratch.
-    broker_task.abort();
+    // 4. Nothing is kept: sandbox, disk and network go; the next job (or project) starts from scratch. The hook's rule
+    // closes after the network goes (`_down`, when this returns).
+    drop(broker_task);
     remove(&rt, &name).await;
     Ok(Outcome { exit_code, output: tail(output), note })
 }
@@ -302,7 +350,7 @@ async fn run_warm(spec: JobSpec, gate: &str, pavilion: &str, key: ed25519_dalek:
     #[cfg(windows)]
     let (job_sub, sub) = (sub, net.subnet);
     let broker = Arc::new(Broker { gate: gate.into(), pavilion: pavilion.into(), job: spec.job.clone(), key, grants: spec.grants.clone(), subnet: sub,
-        http: reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build()?, role: None, slot: spec.slot.as_deref().and_then(|s| crate::accounts::door_for(s, &spec.job)).map(Arc::new) });
+        http: reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build()?, role: None, work: None, slot: spec.slot.as_deref().and_then(|s| crate::accounts::door_for(s, &spec.job)).map(Arc::new), packages: spec.packages.clone() });
     let (port, broker_task) = broker.serve().await?;
     #[cfg(windows)]
     let _relay = match wsl::relay(&net, port, job_sub).await { Ok(r) => r, Err(e) => {
@@ -334,7 +382,7 @@ pub async fn start_long(name: &str, label: &str, image: &str, memory_mib: u64, c
     return Err(anyhow!("hosted roles run on macOS and Linux for now"));
     let rt = detect()?;
     let (gw, sub) = make_network(&rt, name, label).await?;
-    let spec = JobSpec { job: String::new(), project: String::new(), image: image.into(), cmd: String::new(), cpus, memory_mib, timeout_s: 0, grants: HashMap::new(), env: vec![], warm: None, slot: None };
+    let spec = JobSpec { job: String::new(), project: String::new(), image: image.into(), cmd: String::new(), cpus, memory_mib, timeout_s: 0, grants: HashMap::new(), env: vec![], warm: None, slot: None, packages: vec![], rosetta: false };
     let mut args: Vec<String> = vec!["run".into(), "-d".into()];
     if rt == Runtime::Apple { args.extend(["--progress".into(), "none".into()]); }
     args.extend(sandbox_flags(&rt, name, &spec));
@@ -433,6 +481,41 @@ pub fn exposed_ports() -> Vec<u16> {
         if let Ok(p) = port.parse::<u16>() { ports.insert(p); }
     }
     ports.into_iter().collect()
+}
+
+/// Every address this computer holds now, IPv4 and IPv6 (getifaddrs; on Windows its IPv4 ones). A LAN device's address
+/// is checked against these (devices/caps.rs `device_ip_ok`), so an adopted "device" is never this computer itself.
+#[cfg_attr(windows, allow(unreachable_code))]
+pub fn own_ips() -> Vec<std::net::IpAddr> {
+    #[cfg(windows)]
+    return crate::platform::windows::host_ipv4s().iter().filter_map(|s| s.parse().ok()).collect();
+    #[cfg(unix)]
+    {
+        let mut out = vec![];
+        // SAFETY: getifaddrs gives a list we only read and then free; every pointer is checked before use.
+        unsafe {
+            let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+            if libc::getifaddrs(&mut ifap) != 0 { return out; }
+            let mut p = ifap;
+            while !p.is_null() {
+                let a = &*p;
+                if !a.ifa_addr.is_null() {
+                    match (*a.ifa_addr).sa_family as i32 {
+                        libc::AF_INET => { let sin = &*(a.ifa_addr as *const libc::sockaddr_in); out.push(std::net::IpAddr::V4(std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)))); }
+                        libc::AF_INET6 => {
+                            let mut b = (*(a.ifa_addr as *const libc::sockaddr_in6)).sin6_addr.s6_addr;
+                            if b[0] == 0xfe && b[1] & 0xc0 == 0x80 { b[2] = 0; b[3] = 0; } // macOS keeps the scope in bytes 2–3
+                            out.push(std::net::IpAddr::V6(std::net::Ipv6Addr::from(b)));
+                        }
+                        _ => {}
+                    }
+                }
+                p = a.ifa_next;
+            }
+            libc::freeifaddrs(ifap);
+        }
+        out
+    }
 }
 
 /// This machine's own addresses beyond loopback (the LAN address, say), IPv4.
@@ -574,7 +657,7 @@ mod sweep_tests {
     #[test]
     fn every_kind_of_sandbox_carries_the_node_label() {
         let spec = JobSpec { job: "job_x".into(), project: "p".into(), image: "alpine:3.22".into(), cmd: String::new(), cpus: 1, memory_mib: 512, timeout_s: 1,
-            grants: HashMap::new(), env: vec![], warm: None, slot: None };
+            grants: HashMap::new(), env: vec![], warm: None, slot: None, packages: vec![], rosetta: false };
         for rt in [Runtime::Apple, Runtime::Podman { oci: "krun" }] {
             let f = sandbox_flags(&rt, "pav-job_x", &spec);
             assert!(f.windows(2).any(|w| w[0] == "--label" && w[1] == node_label()), "{f:?}");
@@ -582,6 +665,20 @@ mod sweep_tests {
         let m = crate::media::vm::vm_args(&Runtime::Apple, "pav-media-x-0", "mj_x", std::path::Path::new("/j/in"), std::path::Path::new("/j/out"), crate::media::vm::Kind::Audio);
         let img = m.iter().position(|a| a == crate::media::vm::FFMPEG_IMAGE).unwrap();
         assert!(m[..img].windows(2).any(|w| w[0] == "--label" && w[1] == node_label()), "before the image: {m:?}");
+    }
+
+    #[test]
+    fn rosetta_only_when_asked_and_only_on_apple_container() {
+        let mut spec = JobSpec { job: "job_x".into(), project: "p".into(), image: "pavilion-android:1".into(), cmd: String::new(), cpus: 2, memory_mib: 4096, timeout_s: 1,
+            grants: HashMap::new(), env: vec![], warm: None, slot: None, packages: vec![], rosetta: false };
+        for rt in [Runtime::Apple, Runtime::Podman { oci: "krun" }] { assert!(!sandbox_flags(&rt, "pav-job_x", &spec).contains(&"--rosetta".to_string())); }
+        spec.rosetta = true;
+        let apple = sandbox_flags(&Runtime::Apple, "pav-job_x", &spec);
+        assert!(apple.contains(&"--rosetta".to_string()));
+        // Everything else is as it was: the job's own network, no DNS, arm64, fixed memory and CPUs.
+        for w in [["--network", "pav-job_x"], ["--arch", "arm64"], ["-m", "4096M"], ["-c", "2"]] { assert!(apple.windows(2).any(|x| x[0] == w[0] && x[1] == w[1]), "{w:?} {apple:?}"); }
+        assert!(apple.contains(&"--no-dns".to_string()));
+        assert!(!sandbox_flags(&Runtime::Podman { oci: "krun" }, "pav-job_x", &spec).contains(&"--rosetta".to_string()), "Podman has no Rosetta");
     }
 }
 

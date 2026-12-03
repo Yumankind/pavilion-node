@@ -3,6 +3,27 @@
 //! model storage live in the pavilion WSL distro (sandbox/wsl.rs), so the Linux code paths run there unchanged.
 #[cfg(unix)]
 pub mod service;
+/// The words of `pavilion-node service …`, the same on every system (service.rs on macOS and Linux, windows.rs).
+pub mod service_words {
+    use anyhow::{bail, Result};
+    pub const NOT_JOINED: &str = "This computer hasn't joined a pavilion yet, so there is nothing to start. Join it first: pavilion-node join";
+    /// What `pavilion-node service …` asks for.
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum Cmd { Install, Uninstall, Status, Start, Stop, Restart }
+    pub const USAGE: &str = "service install | uninstall | status | start | stop | restart";
+    pub fn parse(args: &[String]) -> Result<Cmd> {
+        if args.len() > 1 { bail!("service takes one word: {USAGE}"); }
+        Ok(match args.first().map(String::as_str) {
+            Some("install") => Cmd::Install,
+            Some("uninstall") | Some("remove") => Cmd::Uninstall,
+            None | Some("status") => Cmd::Status,
+            Some("start") => Cmd::Start,
+            Some("stop") => Cmd::Stop,
+            Some("restart") => Cmd::Restart,
+            Some(x) => bail!("unknown: service {x}. Use: {USAGE}"),
+        })
+    }
+}
 pub mod sleep;
 pub mod windows;
 

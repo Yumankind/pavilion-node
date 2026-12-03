@@ -4,7 +4,9 @@
 //! (`UserConsentVerifier`). Bluetooth LE and the local network are the shared code in caps.rs (btleplug's WinRT
 //! backend, mdns-sd). Compile-checked from macOS, not run yet (node/windows/TESTING.md §devices).
 use super::caps::{round_position, Op, Output};
+use super::video::{Cam, Frame};
 use super::{Ask, Decision, Preview};
+use tokio::sync::mpsc;
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -22,7 +24,7 @@ use windows::Security::Credentials::UI::{UserConsentVerificationResult, UserCons
 use windows::Storage::Streams::{DataReader, DataWriter, IRandomAccessStream, InMemoryRandomAccessStream};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::{BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY};
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetSystemMetrics, MessageBoxW, PostMessageW, IDOK, IDNO, IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_ICONINFORMATION, MB_OKCANCEL, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WM_COMMAND};
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetSystemMetrics, MessageBoxW, PostMessageW, IDOK, IDNO, IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_ICONINFORMATION, MB_OK, MB_OKCANCEL, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WM_COMMAND};
 
 fn e(err: windows::core::Error) -> String {
     let s = err.message().to_string();
@@ -70,24 +72,87 @@ fn capture(mode: StreamingCaptureMode, camera: Option<&str>) -> Result<MediaCapt
 fn photo(camera: &str, max_px: u32) -> Result<Vec<u8>, String> {
     let mc = capture(StreamingCaptureMode::Video, Some(camera))?;
     std::thread::sleep(Duration::from_millis(1200)); // exposure settles
+    let r = grab(&mc, max_px);
+    let _ = mc.Close();
+    r.map(|(_, _, b)| b)
+}
+
+/// One photo from an open camera, scaled to max_px on its long side and re-encoded as a fresh JPEG: (width, height, bytes).
+fn grab(mc: &MediaCapture, max_px: u32) -> Result<(u32, u32, Vec<u8>), String> {
     let raw = InMemoryRandomAccessStream::new().map_err(e)?;
     mc.CapturePhotoToStreamAsync(&ImageEncodingProperties::CreateJpeg().map_err(e)?, &raw).map_err(e)?.join().map_err(e)?;
-    let _ = mc.Close();
-    // Scaled to max_px on the long side, re-encoded as a fresh JPEG.
     raw.Seek(0).map_err(e)?;
     let dec = BitmapDecoder::CreateAsync(&raw).map_err(e)?.join().map_err(e)?;
     let (w, h) = (dec.PixelWidth().map_err(e)?, dec.PixelHeight().map_err(e)?);
     let scale = (max_px as f64 / w.max(h) as f64).min(1.0);
+    let (sw, sh) = ((((w as f64) * scale).round() as u32).max(1), (((h as f64) * scale).round() as u32).max(1));
     let px = dec.GetPixelDataAsync().map_err(e)?.join().map_err(e)?.DetachPixelData().map_err(e)?;
     let out = InMemoryRandomAccessStream::new().map_err(e)?;
     let enc = BitmapEncoder::CreateAsync(BitmapEncoder::JpegEncoderId().map_err(e)?, &out).map_err(e)?.join().map_err(e)?;
     enc.SetPixelData(dec.BitmapPixelFormat().map_err(e)?, dec.BitmapAlphaMode().map_err(e)?, w, h, 96.0, 96.0, &px).map_err(e)?;
     let t = enc.BitmapTransform().map_err(e)?;
-    t.SetScaledWidth(((w as f64) * scale).round() as u32).map_err(e)?;
-    t.SetScaledHeight(((h as f64) * scale).round() as u32).map_err(e)?;
+    t.SetScaledWidth(sw).map_err(e)?;
+    t.SetScaledHeight(sh).map_err(e)?;
     t.SetInterpolationMode(BitmapInterpolationMode::Fant).map_err(e)?;
     enc.FlushAsync().map_err(e)?.join().map_err(e)?;
-    read_all(&out)
+    Ok((sw, sh, read_all(&out)?))
+}
+
+/// A live camera (DEVICES-PROTOCOL §24, video.rs): photos from one open camera, about two a second, until the session
+/// lets go of its channel; and, for as long as it runs, a window saying the camera is shared, whose OK stops it.
+/// Windows shows its own camera-in-use sign too. Compile-checked from macOS, not run yet (node/windows/TESTING.md).
+pub async fn camera_frames(camera: String, max_px: u32, agent: String, minutes: u32) -> Result<mpsc::Receiver<Cam>, String> {
+    let (tx, rx) = mpsc::channel(2);
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+    let cam_tx = tx.clone();
+    std::thread::spawn(move || {
+        let mc = match capture(StreamingCaptureMode::Video, Some(&camera)) { Ok(m) => m, Err(why) => { let _ = ready_tx.send(Err(why)); return; } };
+        let _ = ready_tx.send(Ok(()));
+        std::thread::sleep(Duration::from_millis(1200)); // exposure settles
+        while !cam_tx.is_closed() {
+            let t = std::time::Instant::now();
+            match grab(&mc, max_px) {
+                Ok((w, h, jpeg)) if w <= 4096 && h <= 4096 => { let _ = cam_tx.try_send(Cam::Frame(Frame { w: w as u16, h: h as u16, jpeg: Arc::new(jpeg) })); }
+                Ok(_) => {}
+                Err(why) => { let _ = cam_tx.blocking_send(Cam::Failed(why)); break; }
+            }
+            std::thread::sleep(Duration::from_millis(500).saturating_sub(t.elapsed()));
+        }
+        let _ = mc.Close();
+    });
+    ready_rx.await.map_err(|_| "the camera stopped before it started".to_string())??;
+    std::thread::spawn(move || {
+        let who: String = agent.chars().filter(|c| !c.is_control()).take(80).collect();
+        let text = format!("Your camera is shared with {who} for up to {minutes} min. People this pavilion allows can watch it.\n\nOK: stop sharing now.");
+        let watch = tx.clone();
+        let by_us = held_box("Pavilion Node: camera shared", &text, MB_OK | MB_ICONINFORMATION, move || watch.is_closed());
+        if !by_us { let _ = tx.blocking_send(Cam::Person); }
+    });
+    Ok(rx)
+}
+
+/// A message box that stays until the person answers or `gone()` says it should close (then it is closed by us: true).
+fn held_box(title: &str, text: &str, style: windows::Win32::UI::WindowsAndMessaging::MESSAGEBOX_STYLE, gone: impl Fn() -> bool + Send + 'static) -> bool {
+    let title = format!("{title} ({:04x})", rand::random::<u16>()); // unique, so the watcher finds this one
+    let closed = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicBool::new(false));
+    {
+        let (title, closed, done) = (title.clone(), closed.clone(), done.clone());
+        std::thread::spawn(move || {
+            while !gone() { if done.load(Ordering::Relaxed) { return; } std::thread::sleep(Duration::from_millis(300)); }
+            let t = wide(&title);
+            unsafe {
+                if let Ok(h) = FindWindowW(PCWSTR::null(), PCWSTR(t.as_ptr())) {
+                    closed.store(true, Ordering::Relaxed);
+                    let _ = PostMessageW(Some(h), WM_COMMAND, WPARAM(IDOK.0 as usize), LPARAM(0));
+                }
+            }
+        });
+    }
+    let (t, b) = (wide(&title), wide(text));
+    unsafe { MessageBoxW(None::<HWND>, PCWSTR(b.as_ptr()), PCWSTR(t.as_ptr()), style | MB_TOPMOST | MB_SETFOREGROUND) };
+    done.store(true, Ordering::Relaxed);
+    closed.load(Ordering::Relaxed)
 }
 
 fn record(mode: StreamingCaptureMode, camera: Option<&str>, profile: MediaEncodingProfile, seconds: u32) -> Result<Vec<u8>, String> {

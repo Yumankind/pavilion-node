@@ -87,6 +87,13 @@ fn sandboxes() -> Value {
     Value::Array(v)
 }
 
+fn macos_vm() -> Value {
+    #[cfg(unix)]
+    return crate::sandbox::macos_vm::inventory();
+    #[cfg(not(unix))]
+    json!({ "ready": false, "why_not": "macOS VMs need a Mac with Apple silicon" })
+}
+
 /// Xcode and its simulator runtimes (docs/WORK-ROUTING.md §4): what an iOS build or test needs. macOS only; read with
 /// `xcodebuild -version` and `xcrun simctl list runtimes -j`, never by opening Xcode. Null without Xcode.
 fn xcode() -> Value {
@@ -237,7 +244,15 @@ pub async fn collect() -> Value {
     let relay = crate::relay::settings_from(&cfg);
     let agent = crate::agent::resolved().await;
     let harnesses: Vec<&str> = agent.as_ref().map(|(_, h)| h.clone()).unwrap_or_default();
-    let mut caps = capabilities(&g, &t, &m, &sb, &harnesses); caps.extend(caps_hw); caps.sort(); caps.dedup();
+    let mut caps = capabilities(&g, &t, &m, &sb, &harnesses); caps.extend(caps_hw);
+    // macOS VMs (sandbox/macos_vm.rs, MACHINES.md §13c): the helper and at least one ready Xcode image. The router
+    // places `sandbox: macos-vm` work only where this is reported, and counts `macos_vms` on the live line.
+    let mvm = macos_vm();
+    if mvm["ready"] == true { caps.push("sandbox:macos-vm".into()); }
+    // Work from members' own agents (remote.rs, MACHINES.md §5e): a worker image here, a strong sandbox, and the ceiling's
+    // jobs: kinds allowing `remote`. The pavilion also needs the owner's switch; this says only that the node can.
+    if agent.is_some() && !cfg!(windows) && crate::ceiling::load_jobs().is_ok_and(|j| j.allows_kind("remote").is_ok()) { caps.push("remote-jobs".into()); }
+    caps.sort(); caps.dedup();
     json!({
         "os": os(), "cpu": cpu(),
         "memory_mib": s.mem_total_mib,
@@ -249,6 +264,8 @@ pub async fn collect() -> Value {
         "model_runtimes": runtimes,
         "model_relay": { "on": relay.on, "slots": relay.slots, "offered": relay.only },
         "capabilities": caps,
+        // Whether nobody operates this computer, and its own auto-approval of members' agents' work (ceiling `remote:`).
+        "remote_approval": crate::ceiling::load_remote().0.to_json(),
         "agent_image": agent.as_ref().map(|(i, _)| json!(i)).unwrap_or(Value::Null),
         "slots": { "vm_budget_mib": limits.vm_budget_mib(&s), "small_1gib": crate::guard::slots(&s, &limits, 1024), "large_3gib": crate::guard::slots(&s, &limits, 3072),
                    "small_now": crate::guard::slots_now(&s, &limits, 1024, 0), "large_now": crate::guard::slots_now(&s, &limits, 3072, 0), "vm_storage": s.storage,
@@ -259,6 +276,8 @@ pub async fn collect() -> Value {
         "media_loaded_model": crate::media::loaded_model(),
         // The capability record's new fields (docs/WORK-ROUTING.md §4): simulators for iOS work, and the power state.
         "xcode": xcode(), "power": power(),
+        // What the macOS VMs offer: images by name with their Xcode, runtimes and devices; why not, when they can't run.
+        "macos_vm": mvm,
         // This machine's own account slots (accounts.rs, WORK-ROUTING §9): labels and states only, never a credential.
         "accounts": crate::accounts::current(),
         // This node sends live lines (live.rs): until this connection's first one, the router places nothing here.
@@ -275,7 +294,15 @@ pub async fn collect() -> Value {
         // Phase 4 (orders.rs, selfupdate.rs): the key list it holds and what it requires signed; its update level and the
         // newest release it has seen.
         "orders": crate::state::load().map(|st| crate::orders::Policy::now(&st).describe()).unwrap_or(Value::Null),
+        // Who may use it (access.rs, docs/MACHINE-ACCESS.md §7): the allow list it holds, {version, kind, paused, damaged}.
+        "access": crate::access::describe_now(),
         "self_update": crate::selfupdate::status(),
+        // After an automatic rollback of a bad update (rollback.rs): {from, to, why, at}, from the bad version to the one
+        // put back; null otherwise, and again once a later update passes its trial.
+        "update_rolled_back": crate::rollback::report(),
+        // H.264 for sandbox streams (openh264.rs, docs/STREAMS.md step 7): on or off, Cisco's version, why it can't be
+        // used when it can't, and whether the console may switch it on here (the ceiling's `h264:` line).
+        "h264": crate::openh264::state(),
     })
 }
 

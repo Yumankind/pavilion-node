@@ -83,6 +83,61 @@ pub fn allowed_words(harness: &str) -> &'static str {
     }
 }
 
+/* ---------------------------------------------------------------- a person's own API key as a slot */
+
+/// The API host a slot holding the person's own API key reaches (WORK-ROUTING §9, "Your own API keys", 2 Dec 2026):
+/// the provider's public API, not the plan's backend. Fixed here, so nothing in an envelope or a VM can point a key
+/// anywhere else.
+pub fn api_host(harness: &str) -> Option<&'static str> {
+    match harness { "claude-code" => Some("api.anthropic.com"), "codex" => Some("api.openai.com"), "gemini-cli" => Some("generativelanguage.googleapis.com"), _ => None }
+}
+/// Who the person types for an API key (`accounts key anthropic <label>`) → the harness that uses it.
+pub fn harness_of_vendor(v: &str) -> Option<&'static str> {
+    match v { "anthropic" | "claude" | "claude-code" => Some("claude-code"), "openai" | "codex" => Some("codex"), "google" | "gemini" | "gemini-cli" => Some("gemini-cli"), _ => None }
+}
+/// The vendor whose key a harness takes, in words: "Anthropic", "OpenAI", "Google".
+pub fn vendor_name(harness: &str) -> &'static str { match harness { "codex" => "OpenAI", "gemini-cli" => "Google", _ => "Anthropic" } }
+/// The calls an API key may go on, on its API host: the model calls each CLI makes, and nothing else — never key
+/// management, files, batches, fine-tuning, billing or another model family's endpoints. `path` has no query.
+///   Claude Code with ANTHROPIC_API_KEY: POST /v1/messages (+ count_tokens).
+///   Codex with an API key (`openai_base_url` = …/v1): POST /v1/responses, /v1/responses/compact, GET /v1/models.
+///   Gemini CLI with GEMINI_API_KEY (GOOGLE_GEMINI_BASE_URL): POST /v1beta/models/<model>:{generateContent,
+///   streamGenerateContent, countTokens}; GET /v1beta/models/<model>.
+pub fn allowed_key(harness: &str, method: &str, path: &str) -> bool {
+    match harness {
+        "claude-code" => method == "POST" && ["/v1/messages", "/v1/messages/count_tokens"].contains(&path),
+        "codex" => (method == "POST" && ["/v1/responses", "/v1/responses/compact"].contains(&path)) || (method == "GET" && path == "/v1/models"),
+        "gemini-cli" => {
+            let Some(rest) = path.strip_prefix("/v1beta/models/") else { return false };
+            let (model, call) = match rest.split_once(':') { Some((m, c)) => (m, Some(c)), None => (rest, None) };
+            let model_ok = !model.is_empty() && model.len() <= 64 && model.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-');
+            model_ok && match call { Some(c) => method == "POST" && ["generateContent", "streamGenerateContent", "countTokens"].contains(&c), None => method == "GET" }
+        }
+        _ => false,
+    }
+}
+/// What the refusal says an API key carries.
+pub fn allowed_key_words(harness: &str) -> &'static str {
+    match harness {
+        "codex" => "the OpenAI Responses API only (POST /v1/responses, GET /v1/models)",
+        "gemini-cli" => "the Gemini API's model calls only (POST /v1beta/models/<model>:generateContent and streamGenerateContent)",
+        _ => "the Anthropic Messages API only (POST /v1/messages)",
+    }
+}
+/// A key's shape for its provider, checked before it is kept (never sent anywhere to check it). A plan's token pasted
+/// as a key is refused: plan logins are signed in with `accounts add`, in the provider's own flow.
+pub fn key_shape(harness: &str, key: &str) -> std::result::Result<(), String> {
+    let ok_chars = key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if !(20..=256).contains(&key.len()) || !ok_chars { return Err(format!("that doesn't look like an {} API key", vendor_name(harness))); }
+    match harness {
+        "claude-code" if key.starts_with("sk-ant-oat") => Err("that is a Claude plan token, not an API key: sign the plan in with Add a plan instead".into()),
+        "claude-code" if !key.starts_with("sk-ant-") => Err("an Anthropic API key starts with sk-ant-".into()),
+        "codex" if !key.starts_with("sk-") => Err("an OpenAI API key starts with sk-".into()),
+        "gemini-cli" if !key.starts_with("AIza") => Err("a Google AI Studio API key starts with AIza".into()),
+        _ => Ok(()),
+    }
+}
+
 /* ---------------------------------------------------------------- the slot's own folder */
 
 /// A slot's private folder (0700): CODEX_HOME for a Codex slot, GEMINI_CLI_HOME for a Gemini one. Never the person's own
@@ -322,6 +377,33 @@ pub(crate) fn tests_jwt(exp_s: u64) -> String { fake_jwt(json!({ "exp": exp_s })
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A person's own API key: its provider's model calls on its API host, never the plan's backend; shapes checked.
+    #[test]
+    fn an_api_key_reaches_its_providers_model_calls_only() {
+        assert!(allowed_key("claude-code", "POST", "/v1/messages"));
+        assert!(!allowed_key("claude-code", "POST", "/v1/organizations/api_keys"));
+        assert!(!allowed_key("claude-code", "GET", "/v1/messages"));
+        assert!(allowed_key("codex", "POST", "/v1/responses"));
+        assert!(allowed_key("codex", "GET", "/v1/models"));
+        assert!(!allowed_key("codex", "POST", "/v1/files"));
+        assert!(!allowed_key("codex", "POST", "/backend-api/codex/responses"), "a key never reaches the plan's backend");
+        assert!(allowed_key("gemini-cli", "POST", "/v1beta/models/gemini-2.5-pro:streamGenerateContent"));
+        assert!(allowed_key("gemini-cli", "GET", "/v1beta/models/gemini-2.5-pro"));
+        assert!(!allowed_key("gemini-cli", "POST", "/v1beta/models/../files:upload"));
+        assert!(!allowed_key("gemini-cli", "POST", "/v1beta/models/gemini-2.5-pro:batchGenerateContent"));
+        assert!(!allowed_key("gemini-cli", "POST", "/v1beta/tunedModels"));
+        assert!(!allowed_key("gemini-cli", "POST", "/v1internal:generateContent"));
+        assert_eq!(api_host("codex"), Some("api.openai.com"));
+        // Shapes: the plan's own token is never taken as a key; each vendor's prefix.
+        assert!(key_shape("claude-code", "sk-ant-api03-abcdefghijklmnopqrstuvwxyz").is_ok());
+        assert!(key_shape("claude-code", "sk-ant-oat01-abcdefghijklmnopqrstuvwxyz").is_err());
+        assert!(key_shape("claude-code", "sk-proj-abcdefghijklmnopqrstuvwxyz").is_err());
+        assert!(key_shape("codex", "sk-proj-abcdefghijklmnopqrstuvwxyz").is_ok());
+        assert!(key_shape("gemini-cli", "AIzaSyabcdefghijklmnopqrstuvwxyz012345").is_ok());
+        assert!(key_shape("gemini-cli", "AIza bad key with spaces in it").is_err());
+        assert!(key_shape("codex", "sk-short").is_err());
+    }
 
     /// The swap's allowlists: each provider's exact calls; nothing else, and never another provider's.
     #[test]

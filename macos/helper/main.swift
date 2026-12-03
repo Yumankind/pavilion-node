@@ -13,10 +13,12 @@
 //   screen_capture {out}   location {accuracy_m}   play_audio {text? | path?}
 //   screen_stream {fps, max_w, by, control, codec?, window?}   the screen, or one window, live: binary messages on stdout until stopped (below)
 //   screen_sources                      the displays and the windows on screen a stream may show: ids, names, sizes, no pictures
+//   camera_stream {camera, max_px, fps, by, minutes}   a live camera, watch only: binary messages until stopped (below)
 import AppKit
 import AVFoundation
 import AVKit
 import CoreBluetooth
+import CoreImage
 import CoreLocation
 import Foundation
 import LocalAuthentication
@@ -863,6 +865,97 @@ func liveScreen() async throws -> Never {
     while true { try await Task.sleep(nanoseconds: 3_600_000_000_000) }
 }
 
+/* ---------- a live camera (docs/DEVICES-PROTOCOL.md §24, node/src/devices/video.rs) ---------- */
+//   camera_stream {camera, max_px, fps, by, minutes}: binary messages on stdout, framed like screen_stream's:
+//   "R" {"camera","max_px"} as JSON: capturing    "J" W u16, H u16, then one JPEG (a fresh image: no EXIF): a picture,
+//   at most `fps` a second    "S": the person pressed Stop in the menu bar    "E" UTF-8: why it ended
+// Watch only: nothing on stdin is read but its end, which stops it (the node ended the session). The person already
+// allowed this session on the ask window; the menu bar says the camera is shared, with whom, and has Stop. macOS
+// lights the camera's own green light too.
+
+final class CamLive: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
+    let q = DispatchQueue(label: "pavilion.camera")
+    let gap: Double, maxPx: Int
+    let ctx = CIContext(options: [.cacheIntermediates: false])
+    var last = 0.0
+    /// Nothing is sent before "R" (the node reads "R" first, as for the screen).
+    var ready = false
+    init(fps: Int, maxPx: Int) { gap = 1 / Double(fps); self.maxPx = maxPx }
+    func captureOutput(_ o: AVCaptureOutput, didOutput sb: CMSampleBuffer, from c: AVCaptureConnection) {
+        guard ready, let pb = CMSampleBufferGetImageBuffer(sb) else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - last < gap { return }
+        last = now
+        var img = CIImage(cvPixelBuffer: pb)
+        let k = min(1, Double(maxPx) / Double(max(img.extent.width, img.extent.height)))
+        if k < 1 { img = img.transformed(by: CGAffineTransform(scaleX: k, y: k)) }
+        let w = Int(img.extent.width.rounded(.down)), h = Int(img.extent.height.rounded(.down))
+        guard w > 0, h > 0, w <= 4096, h <= 4096,
+              let cg = ctx.createCGImage(img, from: CGRect(x: img.extent.minX, y: img.extent.minY, width: CGFloat(w), height: CGFloat(h))) else { return }
+        let out = NSMutableData()
+        guard let dst = CGImageDestinationCreateWithData(out, "public.jpeg" as CFString, 1, nil) else { return }
+        CGImageDestinationAddImage(dst, cg, [kCGImageDestinationLossyCompressionQuality: 0.7] as CFDictionary)
+        guard CGImageDestinationFinalize(dst), out.length > 4, out.length <= 900 * 1024 - 16 else { return } // under the relay's message limit (and the Gate's 1 MiB for a still)
+        var body = Data(capacity: out.length + 4)
+        body.append(contentsOf: [UInt8(w >> 8), UInt8(w & 0xff), UInt8(h >> 8), UInt8(h & 0xff)])
+        body.append(out as Data)
+        sendMsg("J", body)
+    }
+}
+
+@MainActor func cameraShared(by: String, camera: String, minutes: Int) {
+    let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    item.button?.title = "● Camera shared"
+    item.button?.contentTintColor = .systemRed
+    let menu = NSMenu()
+    let who = NSMenuItem(title: "\(camera) is shared with \(by), up to \(minutes) min", action: nil, keyEquivalent: ""); who.isEnabled = false
+    let note = NSMenuItem(title: "People this pavilion allows can watch it", action: nil, keyEquivalent: ""); note.isEnabled = false
+    final class CamStopper: NSObject { @objc func stop() { sendMsg("S", Data()); exit(0) } }
+    let st = CamStopper(); liveRefs.append(st)
+    let stop = NSMenuItem(title: "Stop sharing the camera", action: #selector(CamStopper.stop), keyEquivalent: ""); stop.target = st
+    menu.addItem(who); menu.addItem(note); menu.addItem(.separator()); menu.addItem(stop)
+    item.menu = menu
+    liveRefs.append(item)
+}
+
+func liveCamera() async -> Never {
+    do {
+        try await needAccess(.video, "Camera", "Camera")
+        let dev = try pickCamera(str("camera") ?? "front")
+        let fps = int("fps", 1, 10, 5), maxPx = int("max_px", 320, 1280, 960), minutes = int("minutes", 1, 30, 5)
+        let by = String((str("by") ?? "an agent").filter { !$0.isNewline }.prefix(80))
+        let session = AVCaptureSession()
+        session.sessionPreset = .high
+        let input = try AVCaptureDeviceInput(device: dev)
+        let output = AVCaptureVideoDataOutput()
+        output.alwaysDiscardsLateVideoFrames = true
+        output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+        let live = CamLive(fps: fps, maxPx: maxPx)
+        output.setSampleBufferDelegate(live, queue: live.q)
+        guard session.canAddInput(input), session.canAddOutput(output) else { endLive("the camera can't be shared right now") }
+        session.addInput(input); session.addOutput(output)
+        liveRefs.append(contentsOf: [live, session, output, input])
+        NotificationCenter.default.addObserver(forName: AVCaptureSession.runtimeErrorNotification, object: session, queue: nil) { n in
+            endLive("the camera stopped: \((n.userInfo?[AVCaptureSessionErrorKey] as? Error)?.localizedDescription ?? "?")")
+        }
+        NotificationCenter.default.addObserver(forName: AVCaptureDevice.wasDisconnectedNotification, object: dev, queue: nil) { _ in endLive("the camera was disconnected") }
+        session.startRunning()
+        if !session.isRunning { endLive("the camera didn't start (another app may be using it)") }
+        await MainActor.run { cameraShared(by: by, camera: dev.localizedName, minutes: minutes) }
+        sendMsg("R", (try? JSONSerialization.data(withJSONObject: ["camera": dev.localizedName, "max_px": maxPx])) ?? Data("{}".utf8))
+        try? await Task.sleep(nanoseconds: 800_000_000) // exposure settles before the first picture
+        live.q.sync { live.ready = true }
+        Thread { while readLine(strippingNewline: true) != nil {}; exit(0) }.start() // the node ended the session
+        // Its own end too, a minute after the session's, should the node not close it.
+        try? await Task.sleep(nanoseconds: UInt64(minutes * 60 + 60) * 1_000_000_000)
+        endLive("time")
+    } catch let e as HelperError {
+        endLive(e.why)
+    } catch {
+        endLive(error.localizedDescription)
+    }
+}
+
 /* ---------- run ---------- */
 
 let app = NSApplication.shared
@@ -890,6 +983,7 @@ Task {
         case "location": r = try await location()
         case "play_audio": r = try await play()
         case "screen_stream": try await liveScreen()
+        case "camera_stream": await liveCamera()
         case "screen_sources": r = try await screenSources()
         default: fail("\(op) isn't something this helper does")
         }

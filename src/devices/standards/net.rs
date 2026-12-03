@@ -28,8 +28,11 @@ pub fn parse_addr(a: &str, schemes: &[&str], default_scheme: &str, default_port:
     Ok(Addr { scheme, host, port, path: path.to_string() })
 }
 
-/// Only private, link-local and unique-local addresses. Tests also reach their simulators on loopback.
-pub fn allowed_ip(ip: &IpAddr) -> bool { crate::devices::caps::lan::lan_ip(ip) || (cfg!(test) && ip.is_loopback()) }
+/// Only private, link-local and unique-local addresses of another device: never this computer's own or a job network's
+/// (caps.rs `device_ip_ok`). Tests also reach their simulators on loopback.
+pub fn allowed_ip(ip: &IpAddr) -> bool {
+    (cfg!(test) && ip.is_loopback()) || crate::devices::caps::lan::device_ip_ok(ip, &crate::sandbox::own_ips())
+}
 
 /// Resolves `host:port` once and checks every answer is on the local network.
 pub async fn resolve(host: &str, port: u16) -> Result<SocketAddr, String> {

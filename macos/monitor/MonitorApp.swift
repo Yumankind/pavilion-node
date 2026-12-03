@@ -1,11 +1,14 @@
 // Pavilion Monitor: what this Mac does for the pavilion, live (docs/MACHINES.md §5d, node/src/monitor.rs).
 //
-// It only reads. It runs the node it came with, `pavilion-node status --json --follow`, and draws each line: the
-// guard, the Gate link, VMs, work, CPU, memory, drives, network, account slots and the ceiling. It opens no port, sends
-// nothing anywhere, and changes nothing: stopping work is `pavilion-node pause`, in a terminal, on purpose.
+// It runs the node it came with, `pavilion-node status --json --follow`, and draws each line: the guard, the Gate link,
+// VMs, work, CPU, memory, drives, network, account slots and the ceiling. It opens no port and sends nothing anywhere.
+// Its one button fits the node's state (NodeAction): Start (`service start`), Resume (`resume`), or a quiet Pause
+// (`pause`, asked first) with Restart (`service restart`) beside it. Those four fixed argument lists of that same node
+// are all it runs besides the status: never a shell, never words anyone typed, nothing as root or as an administrator.
 //
 // It lives inside Pavilion Node.app (Contents/Helpers/Pavilion Monitor.app) and finds the node two folders up.
-// `--snapshot <out.png> [--width <pt>] [--dark]` renders one reading to a picture and quits (for docs and checks).
+// `--snapshot <out.png> [--width <pt>] [--dark] [--from <status.json>] [--busy <action>] [--failed <words>]` renders
+// one reading to a picture and quits (for docs and checks).
 import AppKit
 import SwiftUI
 
@@ -26,11 +29,56 @@ struct J {
 
 // MARK: - Reading the node
 
+/// What the node's button does. The Linux and Windows windows choose the same way (node/desktop/src/model.rs).
+enum NodeAction: String {
+    case start, resume, pause, restart
+    var label: String { switch self { case .start: return "Start"; case .resume: return "Resume"; case .pause: return "Pause"; case .restart: return "Restart" } }
+    var busy: String { switch self { case .start: return "Starting…"; case .resume: return "Resuming…"; case .pause: return "Pausing…"; case .restart: return "Restarting…" } }
+    var failed: String { switch self { case .start: return "Couldn't start"; case .resume: return "Couldn't resume"; case .pause: return "Couldn't pause"; case .restart: return "Couldn't restart" } }
+    /// The commands, in order: these argument lists only. Resuming a Mac whose node isn't running also starts it.
+    func steps(running: Bool) -> [[String]] {
+        switch self {
+        case .start: return [["service", "start"]]
+        case .resume: return running ? [["resume"]] : [["resume"], ["service", "start"]]
+        case .pause: return [["pause"]]
+        case .restart: return [["service", "restart"]]
+        }
+    }
+    /// Whether a status shows it done.
+    func done(_ node: J) -> Bool {
+        switch self {
+        case .start, .restart, .resume: return node["running"].bool && !node["paused"].bool
+        case .pause: return node["paused"].bool
+        }
+    }
+    /// The main button for the node's state and the quiet one beside it. Not joined: none.
+    static func choose(_ node: J) -> (main: NodeAction?, beside: NodeAction?) {
+        let joined = node["joined"].isNil ? node["pavilion"].str != nil : node["joined"].bool
+        if !joined { return (nil, nil) }
+        if node["paused"].bool { return (.resume, nil) }
+        if !node["running"].bool { return (.start, nil) }
+        return (.pause, .restart)
+    }
+    static let pauseBody = "Agents can't use it until you resume."
+    /// Pause and Restart stop what agents are doing here: they ask first, with these words.
+    var question: (title: String, body: String)? {
+        switch self {
+        case .pause: return ("Pause this computer?", NodeAction.pauseBody)
+        case .restart: return ("Restart the node?", "Work running on this computer stops and is reported as cut short.")
+        default: return nil
+        }
+    }
+}
+
 final class Feed: ObservableObject {
     @Published var status: J? = nil
     @Published var problem: String? = nil
+    /// The node's button: the action running now, and why the last one failed.
+    @Published var busy: NodeAction? = nil
+    @Published var actionError: String? = nil
     private var proc: Process?
     private var buffer = Data()
+    private var doneBy: Date? = nil
 
     /// The node beside this app: Pavilion Node.app/Contents/MacOS/pavilion-node, else an installed one.
     static func nodeBinary() -> URL? {
@@ -72,12 +120,90 @@ final class Feed: ObservableObject {
 
     func stop() { proc?.terminationHandler = nil; proc?.terminate(); proc = nil }
 
+    /// Runs an action's commands, one after another, off the main thread. Pause asks first.
+    func perform(_ a: NodeAction) { perform(a, ask: true) }
+    func perform(_ a: NodeAction, ask: Bool) {
+        guard busy == nil, let bin = Feed.nodeBinary() else { return }
+        if ask, let q = a.question, !Feed.confirm(q, yes: a.label) { return }
+        let running = status?["node"]["running"].bool ?? false
+        busy = a
+        actionError = nil
+        DispatchQueue.global(qos: .userInitiated).async {
+            var failure: String? = nil
+            for args in a.steps(running: running) {
+                if let e = Feed.run(bin, args) { failure = e; break }
+            }
+            DispatchQueue.main.async {
+                if let f = failure { self.busy = nil; self.actionError = Feed.failureWords(a, f); return }
+                // Done: the button waits for a reading that shows it (at most 6 s), so it doesn't flick back.
+                if let s = self.status?["node"], a.done(s) { self.busy = nil; return }
+                self.doneBy = Date().addingTimeInterval(6)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 6.2) { if self.doneBy != nil && Date() >= self.doneBy! { self.doneBy = nil; self.busy = nil } }
+            }
+        }
+    }
+
+    static func confirm(_ q: (title: String, body: String), yes: String) -> Bool {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.icon = NSImage(systemSymbolName: yes == "Pause" ? "pause.circle" : "arrow.clockwise.circle", accessibilityDescription: nil)
+        alert.messageText = q.title
+        alert.informativeText = q.body
+        alert.addButton(withTitle: yes)
+        alert.addButton(withTitle: "Cancel")
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    /// One command of the node, by argument list. Returns nil when it worked, else why not in its own words.
+    static func run(_ bin: URL, _ args: [String]) -> String? {
+        let p = Process()
+        p.executableURL = bin
+        p.arguments = args
+        p.standardInput = FileHandle.nullDevice
+        let out = Pipe(), err = Pipe()
+        p.standardOutput = out
+        p.standardError = err
+        do { try p.run() } catch { return "Couldn't run \(bin.path): \(error.localizedDescription)" }
+        // `service start` waits up to 15 s for the node; past a minute something is wrong.
+        let killer = DispatchWorkItem { if p.isRunning { p.terminate() } }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 60, execute: killer)
+        // Both pipes are read at once, so neither can fill up and hold the other.
+        var o = Data()
+        let g = DispatchGroup()
+        g.enter()
+        DispatchQueue.global().async { o = out.fileHandleForReading.readDataToEndOfFile(); g.leave() }
+        let said = err.fileHandleForReading.readDataToEndOfFile()
+        g.wait()
+        p.waitUntilExit()
+        killer.cancel()
+        if p.terminationStatus == 0 { return nil }
+        let text = String(decoding: said.isEmpty ? o : said, as: UTF8.self)
+        return plainError(text)
+    }
+
+    /// Its last `error: …` line, else the last line it said; one line, no control characters, capitalised.
+    static func plainError(_ text: String) -> String {
+        let lines = text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        var l = lines.last(where: { $0.hasPrefix("error:") }) ?? lines.last ?? ""
+        if l.hasPrefix("error:") { l = String(l.dropFirst(6)).trimmingCharacters(in: .whitespaces) }
+        l = String(String(l.unicodeScalars.map { CharacterSet.controlCharacters.contains($0) ? " " : Character($0) }).prefix(300))
+        return l.isEmpty ? "pavilion-node said nothing" : l.prefix(1).uppercased() + l.dropFirst()
+    }
+    static func failureWords(_ a: NodeAction, _ said: String) -> String {
+        var why = said
+        for p in ["It didn't start: ", "it didn't start: "] where why.hasPrefix(p) { why = String(why.dropFirst(p.count)) }
+        return "\(a.failed): \(why.prefix(1).uppercased() + why.dropFirst())"
+    }
+
     private func take(_ d: Data) {
         buffer.append(d)
         while let nl = buffer.firstIndex(of: 0x0A) {
             let line = buffer.subdata(in: buffer.startIndex..<nl)
             buffer.removeSubrange(buffer.startIndex...nl)
-            if let obj = try? JSONSerialization.jsonObject(with: line) { status = J(obj); problem = nil }
+            if let obj = try? JSONSerialization.jsonObject(with: line) {
+                status = J(obj); problem = nil
+                if let a = busy, doneBy != nil, a.done(J(obj)["node"]) { busy = nil; doneBy = nil }
+            }
         }
         if buffer.count > 4 << 20 { buffer.removeAll() } // never grow without end
     }
@@ -193,6 +319,9 @@ struct StatusView: View {
     let s: J?
     let problem: String?
     let width: CGFloat
+    var busy: NodeAction? = nil
+    var actionError: String? = nil
+    var act: (NodeAction) -> Void = { _ in }
 
     var wide: Bool { width >= 720 }
 
@@ -209,7 +338,8 @@ struct StatusView: View {
                 } else {
                     health(s); Hairline(); vms(s); Hairline(); work(s); Hairline(); setup(s)
                 }
-                Text("Read only. Pause this computer with pavilion-node pause.").font(.system(size: 11)).foregroundStyle(.tertiary).padding(.vertical, 12)
+                Text("Buttons run pavilion-node on this Mac: service start, pause, resume, service restart.\(s["node"]["version"].str.map { " v\($0)" } ?? "")")
+                    .font(.system(size: 11)).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true).padding(.vertical, 12)
             } else {
                 Text(problem ?? "Reading…").font(.system(size: 13)).foregroundStyle(.secondary).padding(.vertical, 24)
             }
@@ -217,20 +347,31 @@ struct StatusView: View {
         .padding(.horizontal, 16)
     }
 
-    // The machine, the guard, the Gate.
+    // The machine, its button, the guard, the Gate.
     var header: some View {
         let node = s?["node"] ?? J(nil)
         let level = s?["guard"]["level"].str
         let gate = s?["gate"] ?? J(nil)
-        let running = node["running"].bool
-        let state = node["paused"].bool ? "Paused" : running ? "Running since \(Fmt.time(node["since"].str))" : "Not running"
+        let running = node["running"].bool, paused = node["paused"].bool
+        let (main, beside) = s == nil ? (nil, nil) : NodeAction.choose(node)
+        let joined = main != nil || beside != nil
+        let state = s == nil ? "" : !joined ? "Not joined" : paused ? "Paused" : running ? "Running since \(Fmt.time(node["since"].str))" : "Not running"
+        let tone: Color = paused ? Tone.warn.color : running || !joined ? Color.secondary : Tone.bad.color
         return VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(node["name"].str ?? "This Mac").font(.system(size: 17, weight: .semibold))
-                Text(state).font(.system(size: 12)).foregroundStyle(running ? Color.secondary : Tone.bad.color)
-                Spacer()
-                if let v = node["version"].str { Text("v\(v)").font(.system(size: 11).monospacedDigit()).foregroundStyle(.tertiary) }
+            HStack(alignment: .center, spacing: 8) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(node["name"].str ?? "This Mac").font(.system(size: 17, weight: .semibold)).lineLimit(1)
+                    if !state.isEmpty { Text(state).font(.system(size: 12)).foregroundStyle(tone) }
+                }
+                Spacer(minLength: 8)
+                control(main, beside)
             }
+            if s != nil && !joined {
+                Text("This Mac hasn't joined a pavilion. To join, run in Terminal:").font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Text("pavilion-node join").font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
+            }
+            if paused && busy == nil { Text("Agents can't use this Mac until you resume.").font(.system(size: 12)).foregroundStyle(.secondary) }
+            if let e = actionError { Text(e).font(.system(size: 12)).foregroundStyle(Tone.bad.color).fixedSize(horizontal: false, vertical: true).textSelection(.enabled) }
             HStack(alignment: .top, spacing: 8) {
                 Circle().fill(Tone.level(level).color).frame(width: 9, height: 9).padding(.top, 3)
                 VStack(alignment: .leading, spacing: 2) {
@@ -246,9 +387,24 @@ struct StatusView: View {
                     if !detail.isEmpty { Text(detail).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(2).fixedSize(horizontal: false, vertical: true) }
                 }
             }
-            if let note = node["live_note"].str { Text(note).font(.system(size: 12)).foregroundStyle(Tone.warn.color).fixedSize(horizontal: false, vertical: true) }
+            // An older node that runs but doesn't share its work says so; "not running" and "not joined" are said above.
+            if running, let note = node["live_note"].str { Text(note).font(.system(size: 12)).foregroundStyle(Tone.warn.color).fixedSize(horizontal: false, vertical: true) }
         }
         .padding(.vertical, 14)
+    }
+
+    /// The node's button: Start or Resume (prominent), or a quiet Pause with Restart in its menu; while one runs, its words.
+    @ViewBuilder func control(_ main: NodeAction?, _ beside: NodeAction?) -> some View {
+        if let b = busy {
+            HStack(spacing: 6) { ProgressView().controlSize(.small); Text(b.busy).font(.system(size: 12)).foregroundStyle(.secondary) }
+        } else if let m = main, m == .pause {
+            Menu {
+                if let r = beside { Button(r.label) { act(r) } }
+            } label: { Text(m.label) } primaryAction: { act(m) }
+            .menuStyle(.borderlessButton).fixedSize().help(NodeAction.pauseBody)
+        } else if let m = main {
+            Button(m.label) { act(m) }.buttonStyle(.borderedProminent).controlSize(.regular)
+        }
     }
 
     func health(_ s: J) -> some View {
@@ -397,7 +553,7 @@ struct MonitorWindow: View {
     @ObservedObject var feed: Feed
     var body: some View {
         GeometryReader { g in
-            ScrollView { StatusView(s: feed.status, problem: feed.problem, width: g.size.width) }
+            ScrollView { StatusView(s: feed.status, problem: feed.problem, width: g.size.width, busy: feed.busy, actionError: feed.actionError, act: feed.perform) }
         }
         .frame(minWidth: 340, idealWidth: 400, minHeight: 420, idealHeight: 760)
         .background(Color(nsColor: .windowBackgroundColor))
@@ -411,9 +567,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 @main
 struct PavilionMonitor: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
-    @StateObject private var feed: Feed = {
+    init() {
+        // A snapshot is drawn and written before SwiftUI starts the app (AppKit can't lay out a view during its update).
         if let i = CommandLine.arguments.firstIndex(of: "--snapshot") { MainActor.assumeIsolated { Snapshot.run(CommandLine.arguments, at: i) } }
-        let f = Feed(); f.start(); return f
+    }
+    @StateObject private var feed: Feed = {
+        let f = Feed(); f.start()
+        #if DEBUG
+        MainActor.assumeIsolated { DebugDrive.attach(f) }
+        #endif
+        return f
     }()
 
     var body: some Scene {
@@ -435,6 +598,16 @@ struct MenuContent: View {
     @Environment(\.openWindow) private var openWindow
     var body: some View {
         let s = feed.status
+        let node = s?["node"] ?? J(nil)
+        let (main, beside) = s == nil ? (nil, nil) : NodeAction.choose(node)
+        if let b = feed.busy { Text(b.busy) }
+        else if s != nil && main == nil { Text("Not joined to a pavilion") }
+        else if node["paused"].bool { Text("Paused") }
+        else if s != nil && !node["running"].bool { Text("Not running") }
+        if feed.busy == nil, let m = main { Button(m.question == nil ? m.label : "\(m.label)…") { feed.perform(m) } }
+        if feed.busy == nil, let b = beside { Button(b.question == nil ? b.label : "\(b.label)…") { feed.perform(b) } }
+        if let e = feed.actionError { Text(e) }
+        Divider()
         Text("Guard \(s?["guard"]["level"].str ?? "—")")
         Text("\(s?["vms"].arr.filter { $0["state"].str == "running" }.count ?? 0) VMs running · \(s?["work"]["running"].arr.count ?? 0) jobs")
         Text(s?["gate"]["connected"].bool == true ? "Gate connected" : "Gate offline")
@@ -462,20 +635,79 @@ enum Snapshot {
         }
         let status = data.flatMap { try? JSONSerialization.jsonObject(with: $0) }.map(J.init)
         let dark = args.contains("--dark")
-        let view = StatusView(s: status, problem: status == nil ? "No reading." : nil, width: width)
+        // The button mid-action, or after one failed: `--busy start|resume|pause|restart`, `--failed "<what it said>"`.
+        let busy = arg("--busy").flatMap(NodeAction.init(rawValue:))
+        let failed = arg("--failed").map { Feed.failureWords(.start, Feed.plainError($0)) }
+        let view = StatusView(s: status, problem: status == nil ? "No reading." : nil, width: width, busy: busy, actionError: failed)
             .frame(width: width)
             .background(Color(nsColor: .windowBackgroundColor))
             .environment(\.colorScheme, dark ? .dark : .light)
         let app = NSApplication.shared
         app.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-        var png: Data?
-        NSAppearance(named: dark ? .darkAqua : .aqua)!.performAsCurrentDrawingAppearance {
-            let r = ImageRenderer(content: view)
-            r.scale = 2
-            if let img = r.nsImage, let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff) { png = rep.representation(using: .png, properties: [:]) }
-        }
+        // Drawn by AppKit in an offscreen window, so buttons and menus look as they do on screen (ImageRenderer draws
+        // AppKit controls as placeholders).
+        let host = NSHostingView(rootView: view)
+        host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: 100), styleMask: [.borderless], backing: .buffered, defer: false)
+        win.contentView = host
+        host.frame = NSRect(origin: .zero, size: NSSize(width: width, height: host.fittingSize.height))
+        win.setContentSize(host.frame.size)
+        host.layoutSubtreeIfNeeded()
+        let png = Snapshot.png(of: host)
         guard let png else { FileHandle.standardError.write(Data("couldn't render\n".utf8)); exit(1) }
         do { try png.write(to: out) } catch { FileHandle.standardError.write(Data("\(error)\n".utf8)); exit(1) }
         exit(0)
     }
+
+    /// A view as AppKit draws it, at 2x, as PNG.
+    static func png(of v: NSView) -> Data? {
+        let (w, h) = (Int(v.bounds.width * 2), Int(v.bounds.height * 2))
+        guard w > 0, h > 0, let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h, bitsPerSample: 8, samplesPerPixel: 4,
+                                                      hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else { return nil }
+        rep.size = v.bounds.size
+        v.cacheDisplay(in: v.bounds, to: rep)
+        return rep.representation(using: .png, properties: [:])
+    }
 }
+
+#if DEBUG
+/// Debug builds only, for checking the buttons end to end against a test node (its own PAVILION_NODE_HOME and
+/// PAVILION_NODE_BIN): `--do start|resume|pause|restart` presses that button once the first reading is in (Pause
+/// without asking; `pause-ask`, `restart-ask` ask, draw the question and answer Cancel), `--shots <folder>` saves the window each time what the header shows changes, `--quit-after <s>`.
+@MainActor
+enum DebugDrive {
+    static func arg(_ k: String) -> String? { let a = CommandLine.arguments; return a.firstIndex(of: k).flatMap { $0 + 1 < a.count ? a[$0 + 1] : nil } }
+    static func attach(_ feed: Feed) {
+        let act = arg("--do").flatMap(NodeAction.init(rawValue:))
+        let dir = arg("--shots")
+        if let q = arg("--quit-after").flatMap(Double.init) { DispatchQueue.main.asyncAfter(deadline: .now() + q) { exit(0) } }
+        guard act != nil || dir != nil || arg("--do") != nil else { return }
+        var pressed = false, last = "", n = 0
+        Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { _ in
+            MainActor.assumeIsolated {
+                let node = feed.status?["node"] ?? J(nil)
+                if let a = act, !pressed, feed.status != nil { pressed = true; feed.perform(a, ask: false) }
+                // `--do pause-ask|restart-ask`: as a click does it, the question drawn to <shots>/question.png, then Cancel.
+                if let d = arg("--do"), d.hasSuffix("-ask"), let a = NodeAction(rawValue: String(d.dropLast(4))), !pressed, feed.status != nil {
+                    pressed = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                        if let d = dir, let v = NSApp.modalWindow?.contentView, let png = Snapshot.png(of: v) { try? png.write(to: URL(fileURLWithPath: "\(d)/question.png")); print("\(d)/question.png") }
+                        NSApp.abortModal()
+                    }
+                    feed.perform(a)
+                }
+                let key = "\(feed.busy?.rawValue ?? "-") \(node["running"].bool) \(node["paused"].bool) \(feed.actionError ?? "")"
+                guard let dir, key != last, feed.status != nil else { return }
+                last = key
+                n += 1
+                let name = "\(dir)/\(String(format: "%02d", n))-\(feed.busy.map { "busy-\($0.rawValue)" } ?? (feed.actionError != nil ? "failed" : node["paused"].bool ? "paused" : node["running"].bool ? "running" : "not-running")).png"
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                    guard let v = NSApp.windows.first(where: { $0.title == "Pavilion Monitor" })?.contentView, let png = Snapshot.png(of: v) else { return }
+                    try? png.write(to: URL(fileURLWithPath: name))
+                    print(name)
+                }
+            }
+        }
+    }
+}
+#endif

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Inside a Cloud Pavilion macOS VM (docs/MACHINES.md §14b): the guest program, started in the job account's login
+     session (the Simulator needs one) and restarted if it ends. Installed by setup.sh, root-owned. -->
+<plist version="1.0">
+<dict>
+	<key>Label</key><string>com.cloudpavilion.vmguest</string>
+	<key>ProgramArguments</key>
+	<array><string>/usr/local/libexec/pavilion/pavilion-vmguest</string><string>serve</string></array>
+	<key>LimitLoadToSessionType</key><string>Aqua</string>
+	<key>RunAtLoad</key><true/>
+	<key>KeepAlive</key><true/>
+	<key>ThrottleInterval</key><integer>5</integer>
+	<key>ProcessType</key><string>Interactive</string>
+</dict>
+</plist>

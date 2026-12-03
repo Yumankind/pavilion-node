@@ -1,0 +1,36 @@
+[package]
+name = "pavilion-live-agent"
+version = "0.1.0"
+edition = "2021"
+description = "Runs inside a live session's sandbox (the pavilion-live:1 image): joins the session's LiveKit room through the broker, carries the room's voice to the session's model and back, calls its tools, shows it consented stills, keeps what was said (docs/LIVE.md §11b #6)."
+license = "Apache-2.0"
+publish = false
+
+# Its own crate, not a member of the node's: it is built for Linux into the image, and the node never links it.
+[workspace]
+
+[[bin]]
+name = "pavilion-live-agent"
+path = "src/main.rs"
+
+# What we write ourselves: LiveKit's signalling (protobuf by hand, pb.rs and signal.rs), G.711, WAV, resampling, the
+# voice detector, HTTP/1.1 to the broker, the models' events. What we adopt: str0m, the one WebRTC library the node
+# already uses rather than writes (ICE, DTLS, SRTP, SCTP), and tokio with its WebSocket.
+[dependencies]
+str0m = { version = "0.26", default-features = false, features = ["rust-crypto"] }
+tokio = { version = "1", features = ["rt", "macros", "net", "time", "sync", "io-util"] }
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+serde_json = "1"
+base64 = "0.22"
+rand = "0.8"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[profile.dev]
+debug = false

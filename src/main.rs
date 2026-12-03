@@ -16,21 +16,28 @@
 //!   pavilion-node status --json [--follow]   everything this computer does for the pavilion, as JSON, read only:
 //!                             VMs, work, guard, CPU, memory, drives, network, Gate link (monitor.rs, MACHINES.md §5d)
 //!   pavilion-node top         the same, live in the terminal
-//!   pavilion-node monitor     macOS: the same in a window and the menu bar (Pavilion Monitor.app, inside Pavilion Node.app)
+//!   pavilion-node monitor     macOS: the same in a window and the menu bar (Pavilion Monitor.app, inside Pavilion Node.app),
+//!                             with Start, Pause, Resume and Restart, which run these same commands
 //!   pavilion-node storage [folder]   where VM images and disks live, e.g. a folder on an external drive
 //!   pavilion-node models …    the media model catalog, where models live, add and verify one (media/store.rs)
 //!   pavilion-node wsl …       Windows: install, check or remove the WSL distro jobs run in (sandbox/wsl.rs)
 //!   pavilion-node service install|uninstall|status   start `run` by itself at login: a LaunchAgent on macOS, a systemd
 //!                             user unit on Linux (platform/service.rs), Task Scheduler on Windows (platform/windows.rs).
 //!                             `join` installs it
-//!   pavilion-node update [--check]   look for a newer release signed by our release key, and install it (selfupdate.rs)
+//!   pavilion-node service start|stop|restart   the same service, now, as this user (start installs it if it isn't;
+//!                             never a second node beside a running one). The monitor's Start button runs `service start`
+//!   pavilion-node update [--check]   look for a newer release signed by a release key and still current, and install it (selfupdate.rs)
 //!   pavilion-node project push|pull <project> <folder>   a project's files to and from the pavilion (project.rs)
+//!   pavilion-node project sync <project> <folder>        keeps a folder and a project's files in step until stopped (project_sync.rs)
 //!   pavilion-node devices status|history|scan …   device actions on this computer (devices/, docs/DEVICES.md)
 //!   pavilion-node bridge add <broker> … | code | status | run | remove   a LAN broker's plugs and sensors as connected
 //!                             devices, with this machine as their gateway (bridge.rs, docs/IOT.md step 6)
 //!   pavilion-node h264 on|off|status|license   Cisco's openh264 for H.264 sandbox streams, downloaded from Cisco
 //!                             only when the owner switches it on (openh264.rs, docs/STREAMS.md step 7)
+mod access;
 mod accounts;
+mod accounts_app;
+mod add_ssh;
 mod blake2b;
 mod bridge;
 mod mqtt_ws;
@@ -42,29 +49,43 @@ mod cli;
 mod devices;
 mod guard;
 mod hardware;
+mod asc;
+#[cfg(unix)]
+mod ios;
 mod inventory;
 mod lan;
 mod probe;
+mod pty;
 mod software;
 mod link;
 mod live;
+mod live_agent;
 mod media;
 mod minisign;
+mod model_guard;
 mod monitor;
 mod onboard;
 mod openh264;
 mod orders;
+mod outbox;
 mod plan_usage;
 mod platform;
 mod project;
+mod project_sync;
 mod relay;
+mod remote;
+mod release_keys;
 mod roles;
+mod rollback;
 mod rtc;
 mod sandbox;
 mod screen;
 mod selfupdate;
 mod stream;
 mod signing;
+mod rekey;
+#[cfg(target_os = "macos")]
+mod keychain;
 mod sims;
 mod slot_auth;
 mod state;
@@ -79,28 +100,43 @@ async fn main() {
     let cmd = std::env::args().nth(1).unwrap_or_default();
     let r = match cmd.as_str() {
         "version" | "--version" | "-V" => { println!("pavilion-node {}", env!("CARGO_PKG_VERSION")); Ok(()) }
-        "pause" => pause(true),
-        "resume" => pause(false),
+        "pause" => pause(true).await,
+        "resume" => pause(false).await,
         "join" => onboard::join(&std::env::args().skip(2).collect::<Vec<_>>()).await,
+        "add" => add_ssh::cli(&std::env::args().skip(2).collect::<Vec<_>>()).await,
         "login" => onboard::login(&std::env::args().skip(2).collect::<Vec<_>>()).await,
         "accounts" => accounts::cli(&std::env::args().skip(2).collect::<Vec<_>>()).await,
         "run" => run().await,
         "inventory" => inventory::cli(std::env::args().nth(2).as_deref()).await,
         "guard" => { guard_now(); Ok(()) }
         "storage" => storage(std::env::args().nth(2)).await,
+        #[cfg(unix)]
+        "macos-image" => sandbox::macos_image::cli(&std::env::args().skip(2).collect::<Vec<_>>()).await,
         "exposure" => exposure().await,
+        "live" => live_agent::cli(&std::env::args().skip(2).collect::<Vec<_>>()),
         "models" => media::store::cli(&std::env::args().skip(2).collect::<Vec<_>>()).await,
         "project" => project::cli(&std::env::args().skip(2).collect::<Vec<_>>()).await,
         "devices" => devices::cli(&std::env::args().skip(2).collect::<Vec<_>>()).await,
         "bridge" => bridge::cli(&std::env::args().skip(2).collect::<Vec<_>>()).await,
         "cli-tools" => cli::cli(&std::env::args().skip(2).collect::<Vec<_>>()),
         "h264" => openh264::cli(&std::env::args().skip(2).collect::<Vec<_>>()).await,
+        "sims" => sims::cli(&std::env::args().skip(2).collect::<Vec<_>>()),
+        "ceiling" if std::env::args().nth(2).as_deref() == Some("remote") => match ceiling::remote_lines(&std::env::args().skip(3).collect::<Vec<_>>()) {
+            Ok(s) => { println!("Add this to {} (root's file; this command never writes it):\n\n{s}", ceiling::path().display()); Ok(()) }
+            Err(e) => Err(anyhow!(e)),
+        },
+        "ceiling" if std::env::args().nth(2).as_deref() == Some("jobs") => match ceiling::jobs_lines(&std::env::args().skip(3).collect::<Vec<_>>()) {
+            Ok(s) => { println!("Put this in {} in place of any jobs: section there (root's file; this command never writes it, e.g. sudo nano it), then pavilion-node status shows it:\n\n{s}\nKinds: {}", ceiling::path().display(), ceiling::JOB_KINDS.join(", ")); Ok(()) }
+            Err(e) => Err(anyhow!(e)),
+        },
         "status" if std::env::args().skip(2).any(|a| a == "--json") => monitor::status_json(std::env::args().skip(2).any(|a| a == "--follow")).await,
         "top" => monitor::top().await,
         "monitor" => open_monitor(),
         "update" => selfupdate::cli(&std::env::args().skip(2).collect::<Vec<_>>()).await,
-        "status" => state::load().map(|s| println!("{} · pavilion {} · machine {} · last event {}\n{}\n{}", s.name, s.pavilion, s.machine, s.last_seq, guard::SwapRule::configured().describe(), ceiling::status_line()))
-            .map(|()| println!("{}\nupdates: {}", orders::status_line(), selfupdate::status())),
+        "status" => state::load().map(|s| println!("{}{}{} · pavilion {} · machine {} · last event {}\nkey: {}\n{}\n{}",
+                state::removed().map(|w| format!("REMOVED: {w}\n")).unwrap_or_default(), if state::paused() { "PAUSED (pavilion-node resume starts it again)\n" } else { "" },
+                s.name, s.pavilion, s.machine, s.last_seq, state::key_place(), guard::SwapRule::configured().describe(), ceiling::status_line()))
+            .map(|()| println!("{}\n{}\nupdates: {}", orders::status_line(), access::status_line(), selfupdate::status())),
         #[cfg(windows)]
         "wsl" => sandbox::wsl::cli(&std::env::args().skip(2).collect::<Vec<_>>()).await,
         #[cfg(windows)]
@@ -109,32 +145,39 @@ async fn main() {
         "service" => platform::service::cli(&std::env::args().skip(2).collect::<Vec<_>>()),
         #[cfg(not(windows))]
         "wsl" => Err(anyhow!("`{cmd}` is for Windows")),
-        _ => { eprintln!("usage: pavilion-node version | pause | resume | join [<CODE> [--gate <url>] | <link>] | login claude|codex | accounts [add claude <label>|disable|enable|remove <label>] | run | inventory [software|lan] | guard | status [--json [--follow]] | top | monitor | storage [folder] | exposure | models [storage|add|verify] | project push|pull <project> <folder> | devices status|history|scan … | bridge add <broker>|code|status|run|remove | cli-tools [list|add|remove] | h264 [on|off|status|license] | update [--check] | service [install|uninstall|status]{}",
+        _ => { eprintln!("usage: pavilion-node version | pause | resume | join [<CODE> [--gate <url>] | <link>] | add ssh [user@]host [--port N] | login claude|codex | accounts [add claude <label>|disable|enable|remove <label>] | run | inventory [software|lan] | guard | status [--json [--follow]] | top | monitor | storage [folder] | macos-image [create|prepare|finish|remove <name>] | exposure | models [storage|add|verify] | project push|pull|sync <project> <folder> | devices status|history|scan … | bridge add <broker>|code|status|run|remove | cli-tools [list|add|remove] | h264 [on|off|status|license] | sims [on|off|status|urls public|local] | ceiling jobs [kinds]|remote … | update [--check] | service [install|uninstall|status|start|stop|restart]{}",
             if cfg!(windows) { " | wsl [install <rootfs.tar>|status|remove]" } else { "" }); std::process::exit(2) }
     };
     if let Err(e) = r { eprintln!("error: {e:#}"); std::process::exit(1); }
 }
 
-/// The owner's stop switch, at the machine: no jobs, host roles, media jobs, device actions or model calls while paused.
-/// Running job sandboxes are stopped too. Only `pavilion-node resume`, here, undoes it.
-fn pause(on: bool) -> Result<()> {
+/// The owner's stop switch, at the machine (security audit 3 Dec 2026, M6): a full stop. The running node, within two
+/// seconds, stops every job (each reported as stopped), every sandbox and VM it started (warm ones, roles, live sessions),
+/// media work on the host and model calls, ends every stream, and reads nothing from the pavilion but what shows it
+/// paused and ends work (link.rs `while_paused`); the pavilion sees it as unable to take work. Sandboxes are removed here
+/// too, in case no node runs. Only `pavilion-node resume`, here, undoes it.
+async fn pause(on: bool) -> Result<()> {
     let f = state::pause_file();
     if on {
         std::fs::create_dir_all(state::dir())?;
-        std::fs::write(&f, b"paused by this computer's owner\n")?;
-        // Every sandbox the node starts is named pav-… (jobs, roles, probes). Apple's `container ls -q` prints names.
+        state::write_private(&f, b"paused by this computer's owner\n")?;
+        // Every sandbox a node starts is named pav-… (jobs, roles, probes, any node's on this computer): all stopped, as
+        // before; then this node's own are removed, VMs included (sandbox::sweep). Apple's `container ls -q` prints names.
+        let tool = if cfg!(target_os = "macos") { "container" } else { "podman" };
         let list: &[&str] = if cfg!(target_os = "macos") { &["ls", "-q"] } else { &["ps", "--format", "{{.Names}}"] };
-        let stopped = std::process::Command::new(if cfg!(target_os = "macos") { "container" } else { "podman" }).args(list).output().ok()
+        let mut stopped = std::process::Command::new(tool).args(list).output().ok()
             .map(|o| String::from_utf8_lossy(&o.stdout).lines().filter(|n| n.starts_with("pav-")).map(String::from).collect::<Vec<_>>()).unwrap_or_default();
-        for n in &stopped { let _ = std::process::Command::new(if cfg!(target_os = "macos") { "container" } else { "podman" }).args(["stop", n]).output(); }
-        println!("Paused: this computer takes no pavilion work until you run `pavilion-node resume` here.{}", if stopped.is_empty() { String::new() } else { format!(" Stopped {} running sandbox(es).", stopped.len()) });
+        for n in &stopped { let _ = std::process::Command::new(tool).args(["stop", n]).output(); }
+        for n in sandbox::sweep().await { if !stopped.contains(&n) { stopped.push(n); } }
+        println!("Paused: this computer takes no pavilion work until you run `pavilion-node resume` here. A running node stops all it runs for the pavilion within a few seconds.{}", if stopped.is_empty() { String::new() } else { format!(" Stopped {} sandbox(es).", stopped.len()) });
     } else {
         match std::fs::remove_file(&f) { Ok(()) => println!("Resumed: this computer takes pavilion work again."), Err(_) => println!("It wasn't paused.") }
     }
     Ok(())
 }
 
-/// Opens the monitor window (macOS): Pavilion Monitor.app beside this binary in Pavilion Node.app. It only reads.
+/// Opens the monitor window (macOS): Pavilion Monitor.app beside this binary in Pavilion Node.app. It reads, and its
+/// buttons run this binary's own `service start`, `service restart`, `pause` and `resume`.
 fn open_monitor() -> Result<()> {
     if !cfg!(target_os = "macos") { bail!("the monitor window is macOS only for now; `pavilion-node top` shows the same in a terminal"); }
     let exe = std::env::current_exe()?;
@@ -249,12 +292,21 @@ async fn join_with(gate: &str, pavilion: &str, token: &str, name: &str) -> Resul
                     || body["code"].as_str() != Some(&code) || body["machineKey"].as_str() != Some(&my_id) || owner.is_empty() || kid != owner {
                     bail!("the confirmation isn't signed by the owner for this code and this machine; not joining");
                 }
+                // Signed mode from the start (orders.rs, security audit 3 Dec 2026 H2): this owner's signature is needed on
+                // command jobs and simulator actions, and the ceiling's job kinds default to the short list. Written
+                // before the state, so a machine is never joined without it.
+                orders::set_signed(&format!("joined, confirmed by owner key {kid}"))?;
                 state::save(&state::State { gate: gate.clone(), pavilion: pavilion.clone(), machine: machine.clone(), name: name.into(), pavilion_key,
                     owner_key_id: kid.into(), owner_alg: alg.into(), owner_public_key: pk.into(), last_seq: 0 })?;
                 eprintln!("Joined {pavilion} as {machine}. Confirmed by {} ({kid}).", c["name"].as_str().unwrap_or("the owner"));
+                eprintln!("It is in signed mode: it runs command jobs and simulator actions only when that owner's device (or one on a key list they sign) signed them, and {} jobs only unless its ceiling lists more (pavilion-node ceiling jobs).", ceiling::DEFAULT_KINDS.join(", "));
+                // A member's own computer (docs/MACHINE-ACCESS.md §2b): it connects once a pavilion owner approves it.
+                if v["approval"].as_str() == Some("waiting") {
+                    eprintln!("It waits for a pavilion owner to approve it: until then it runs nothing, and it connects by itself once approved.");
+                }
                 // Start it now and at every login, so a restart or a power cut doesn't leave the machine offline.
                 #[cfg(unix)]
-                match platform::service::install() {
+                match platform::service::install_after_join() {
                     Ok(said) => eprintln!("{said} `pavilion-node service uninstall` stops that."),
                     Err(e) => eprintln!("Couldn't set it to start by itself ({e:#}). Run `pavilion-node run` to stay connected."),
                 }
@@ -325,6 +377,9 @@ async fn run() -> Result<()> {
             state::run_holder().map(|p| format!(" (pid {p})")).unwrap_or_default());
         return Ok(());
     }
+    // A new version on trial after a self-update: counts this start, rolls it back if it keeps stopping, and watches it
+    // until it reaches the Gate (rollback.rs). First, before anything else that could fail.
+    rollback::boot();
     #[cfg(target_os = "macos")]
     std::thread::spawn(vm_storage_watch);
     link::run_forever().await

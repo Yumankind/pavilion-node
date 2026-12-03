@@ -13,6 +13,8 @@ use std::time::Duration;
 pub enum Op {
     CameraSnapshot { camera: String, max_px: u32 },
     CameraClip { camera: String, seconds: u32 },
+    /// A live camera for one session (DEVICES-PROTOCOL §24): `every_s` 0 (no stills) or 5–60. Runs past the action (video.rs).
+    LiveVideo { camera: String, minutes: u32, every_s: u32, max_px: u32 },
     RecordAudio { seconds: u32 },
     ScreenCapture,
     PlayAudio { text: Option<String>, asset: Option<String> },
@@ -89,6 +91,11 @@ pub fn parse(tool: &str, args: &Value, ext: Option<&External>) -> Result<Op, Str
     Ok(match tool {
         "camera_snapshot" => Op::CameraSnapshot { camera: camera()?, max_px: int(args, "max_px", 256, 4096, Some(2048))? },
         "camera_clip" => Op::CameraClip { camera: camera()?, seconds: int(args, "seconds", 1, 30, None)? },
+        "live_video_start" => {
+            let every_s = int(args, "sample_every_s", 0, 60, Some(0))?;
+            if every_s > 0 && every_s < 5 { return Err("sample_every_s is 0 (no stills) or 5 to 60".into()); }
+            Op::LiveVideo { camera: camera()?, minutes: int(args, "minutes", 1, 30, None)?, every_s, max_px: int(args, "max_px", 320, 1280, Some(960))? }
+        }
         "record_audio" => Op::RecordAudio { seconds: int(args, "seconds", 1, 60, None)? },
         "screen_capture" => Op::ScreenCapture,
         "play_audio" => {
@@ -144,7 +151,7 @@ pub fn parse(tool: &str, args: &Value, ext: Option<&External>) -> Result<Op, Str
 
 impl Op {
     /// Whether the person sees what will be sent before it goes (DEVICES.md §6a step 8).
-    pub fn is_capture(&self) -> bool { matches!(self, Op::CameraSnapshot { .. } | Op::CameraClip { .. } | Op::RecordAudio { .. } | Op::ScreenCapture | Op::Location { .. }) || matches!(self, Op::Std(s) if s.is_capture()) }
+    pub fn is_capture(&self) -> bool { matches!(self, Op::CameraSnapshot { .. } | Op::CameraClip { .. } | Op::LiveVideo { .. } | Op::RecordAudio { .. } | Op::ScreenCapture | Op::Location { .. }) || matches!(self, Op::Std(s) if s.is_capture()) }
     /// The adopted device the operation acts on, if any.
     pub fn external(&self) -> Option<&External> {
         match self { Op::BleRead { ext, .. } | Op::BleWrite { ext, .. } | Op::BleSubscribe { ext, .. } | Op::LanRequest { ext, .. } => Some(ext), Op::Std(s) => Some(s.external()), _ => None }
@@ -389,6 +396,14 @@ pub mod lan {
         }
     }
 
+    /// A device's address, called from this node: on the LAN (`lan_ip`), and neither one of this computer's own
+    /// addresses (its LAN address reaches its own services as well as loopback does) nor a job network (10.89.0.0/16,
+    /// the sandboxes and their brokers) (security audit 23 Nov 2026, low).
+    pub fn device_ip_ok(ip: &IpAddr, own: &[IpAddr]) -> bool {
+        let job_net = matches!(ip, IpAddr::V4(v) if v.octets()[..2] == [10, 89]);
+        lan_ip(ip) && !job_net && !own.contains(ip)
+    }
+
     /// `host`, `host:port`, `http://host:port` → (scheme, host, port).
     pub fn split_address(a: &str) -> Result<(String, String, u16), String> {
         let a = a.trim();
@@ -412,7 +427,8 @@ pub mod lan {
         let (scheme, host, port) = split_address(&e.address)?;
         let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port)).await.map_err(|err| format!("can't find {host}: {err}"))?.collect();
         let addr = *addrs.first().ok_or_else(|| format!("{host} has no address"))?;
-        if !addrs.iter().all(|a| lan_ip(&a.ip())) { return Err(format!("{host} isn't on the local network ({}); only LAN devices can be called", addr.ip())); }
+        let own = crate::sandbox::own_ips();
+        if !addrs.iter().all(|a| device_ip_ok(&a.ip(), &own)) { return Err(format!("{host} isn't another device on the local network ({}); only LAN devices can be called, never this computer or its sandboxes", addr.ip())); }
         let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(15))
             .resolve(&host, addr).build().map_err(|e| e.to_string())?;
         let url_host = if host.contains(':') { format!("[{host}]") } else { host.clone() };
@@ -485,9 +501,17 @@ mod tests {
 
     #[test]
     fn lan_calls_stay_on_the_lan() {
-        use lan::{lan_ip, split_address};
+        use lan::{device_ip_ok, lan_ip, split_address};
+        use std::net::IpAddr;
         for ok in ["192.168.1.20", "10.0.0.3", "172.16.4.1", "169.254.3.3", "fe80::1", "fd00::5"] { assert!(lan_ip(&ok.parse().unwrap()), "{ok}"); }
         for no in ["127.0.0.1", "8.8.8.8", "::1", "2606:4700::1111", "0.0.0.0", "100.64.0.1"] { assert!(!lan_ip(&no.parse().unwrap()), "{no}"); }
+        // This computer's own LAN address and the job networks are LAN addresses, but never a device's.
+        let own: Vec<IpAddr> = vec!["192.168.1.20".parse().unwrap(), "fe80::1".parse().unwrap()];
+        for no in ["192.168.1.20", "fe80::1", "10.89.3.1", "10.89.200.7"] { assert!(!device_ip_ok(&no.parse().unwrap(), &own), "{no}"); }
+        for ok in ["192.168.1.21", "10.0.0.3", "fe80::2", "10.90.0.1"] { assert!(device_ip_ok(&ok.parse().unwrap(), &own), "{ok}"); }
+        // The real list has this computer's loopback in it, at least.
+        #[cfg(unix)]
+        assert!(crate::sandbox::own_ips().iter().any(|a| a.is_loopback()));
         assert_eq!(split_address("printer.local:631").unwrap(), ("http".into(), "printer.local".into(), 631));
         assert_eq!(split_address("https://192.168.1.4").unwrap(), ("https".into(), "192.168.1.4".into(), 443));
         assert_eq!(split_address("[fe80::1]:80").unwrap(), ("http".into(), "fe80::1".into(), 80));

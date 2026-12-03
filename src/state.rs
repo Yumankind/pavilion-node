@@ -1,5 +1,7 @@
-//! What the node keeps on disk: its key (0600), which pavilion it belongs to, the keys it pinned, and the last event seq.
-//! Phase 0 keeps the key in a file readable only by this user; the Keychain / Secure Enclave and the TPM come next.
+//! What the node keeps: its key, which pavilion it belongs to, the keys it pinned, and the last event seq.
+//! The key: on macOS (release builds) in the login keychain (keychain.rs, security audit 3 Dec 2026 M4). A node that
+//! still has the old `node.key` file gets a new key in its place once it has reached the pavilion (rekey.rs), so copies
+//! of the file stop working; on Linux and Windows still `node.key`, a file readable only by this user (the TPM later).
 //! On Windows the folder is %LOCALAPPDATA%\pavilion-node, and "only this user" is an ACL (icacls, platform/windows.rs).
 use anyhow::{anyhow, Context, Result};
 use ed25519_dalek::SigningKey;
@@ -27,9 +29,16 @@ pub struct State {
 pub fn pause_file() -> PathBuf { dir().join("paused") }
 pub fn paused() -> bool { pause_file().exists() }
 
+/// A machine its pavilion removed (link.rs, security audit 3 Dec 2026 L3): while this file is here `run` stops at once
+/// with its words, and `join` may replace the key. Written only by this node.
+pub fn removed_file() -> PathBuf { dir().join("removed") }
+pub fn removed() -> Option<String> { std::fs::read_to_string(removed_file()).ok().map(|t| t.trim().to_string()) }
+
 #[cfg_attr(windows, allow(unreachable_code))]
 pub fn dir() -> PathBuf {
-    if let Ok(d) = std::env::var("PAVILION_NODE_HOME") { return PathBuf::from(d); }
+    // Development and test builds only (security audit 23 Nov 2026): in a release, whatever can set this process's
+    // environment (a LaunchAgent the user can edit) could point the node at another folder, past its pause file.
+    if cfg!(debug_assertions) || cfg!(test) { if let Ok(d) = std::env::var("PAVILION_NODE_HOME") { return PathBuf::from(d); } }
     #[cfg(windows)]
     return crate::platform::windows::state_dir();
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
@@ -65,20 +74,181 @@ pub(crate) fn write_private(path: &PathBuf, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/* ---------------------------------------------------------------- the key */
+
+/// Where the key lives besides the file: the macOS Keychain in a release build (keychain.rs). Tests give a stand-in.
+pub trait KeyStore {
+    fn get(&self) -> std::result::Result<Option<Vec<u8>>, String>;
+    fn add(&self, secret: &[u8]) -> std::result::Result<(), String>;
+    fn delete(&self) -> std::result::Result<bool, String>;
+    /// In words, for errors and `pavilion-node status`.
+    fn name(&self) -> String;
+}
+#[cfg(target_os = "macos")]
+struct Keychain(String);
+#[cfg(target_os = "macos")]
+impl KeyStore for Keychain {
+    fn get(&self) -> std::result::Result<Option<Vec<u8>>, String> { crate::keychain::get(crate::keychain::SERVICE, &self.0) }
+    fn add(&self, secret: &[u8]) -> std::result::Result<(), String> { crate::keychain::add(crate::keychain::SERVICE, &self.0, "Pavilion node key", secret) }
+    fn delete(&self) -> std::result::Result<bool, String> { crate::keychain::delete(crate::keychain::SERVICE, &self.0) }
+    fn name(&self) -> String { format!("the login keychain (service {}, account {})", crate::keychain::SERVICE, self.0) }
+}
+/// The Keychain for this node's folder, when this build keeps its key there.
+fn store() -> Option<Box<dyn KeyStore>> { store_for("") }
+/// Where a new key waits while the pavilion is told about it (a key move, `rekey.rs`): its own Keychain item.
+fn pending_store() -> Option<Box<dyn KeyStore>> { store_for("#next") }
+#[allow(unused_variables)]
+fn store_for(suffix: &str) -> Option<Box<dyn KeyStore>> {
+    #[cfg(target_os = "macos")]
+    if !cfg!(test) && (!cfg!(debug_assertions) || std::env::var("PAVILION_KEYCHAIN").as_deref() == Ok("1")) {
+        return Some(Box::new(Keychain(format!("{}{suffix}", dir().to_string_lossy()))));
+    }
+    None
+}
+fn key_file() -> PathBuf { dir().join("node.key") }
+/// The key once read: the Keychain is asked once per run (a keychain locked later doesn't stop a running node).
+static CACHE: std::sync::Mutex<Option<[u8; 32]>> = std::sync::Mutex::new(None);
+/// The public key this run used before its key moved (rekey.rs), so anything still holding the old key signs with the
+/// new one from then on (signing.rs `signed_headers` asks `current_key`): the pavilion refuses the old one.
+static REPLACED: std::sync::Mutex<Option<[u8; 32]>> = std::sync::Mutex::new(None);
+
 pub fn new_key() -> Result<SigningKey> {
     std::fs::create_dir_all(dir())?;
-    let path = dir().join("node.key");
-    if path.exists() { return Err(anyhow!("{} already exists: this machine has a key. Remove it to join again.", path.display())); }
+    let k = new_key_in(store().as_deref(), &key_file(), removed().is_some())?;
+    if let Some(p) = pending_store() { let _ = p.delete(); }
+    *CACHE.lock().unwrap_or_else(|p| p.into_inner()) = Some(k.to_bytes());
+    Ok(k)
+}
+/// A new key, kept in `store` when there is one (else the file). A machine that has a key keeps it, unless its pavilion
+/// removed it (`replace`): then the old key is deleted first, so `join` works again with one step.
+pub fn new_key_in(store: Option<&dyn KeyStore>, file: &std::path::Path, replace: bool) -> Result<SigningKey> {
+    let held = file.exists() || store.map_or(Ok(false), |s| s.get().map(|k| k.is_some())).map_err(|e| anyhow!(e))?;
+    if held && !replace {
+        return Err(anyhow!("this machine has a key already ({}). It is joined, or was: `pavilion-node status` says where. To join again, remove it from the pavilion in the console first", store.map(|s| s.name()).unwrap_or_else(|| file.display().to_string())));
+    }
+    if held {
+        if let Some(s) = store { s.delete().map_err(|e| anyhow!(e))?; }
+        let _ = std::fs::remove_file(file);
+        let _ = std::fs::remove_file(file.with_file_name("removed"));
+    }
     let k = SigningKey::generate(&mut rand::thread_rng());
-    write_private(&path, &k.to_bytes())?;
+    match store {
+        Some(s) => s.add(&k.to_bytes()).map_err(|e| anyhow!(e))?,
+        None => write_private(&file.to_path_buf(), &k.to_bytes())?,
+    }
     Ok(k)
 }
 
 pub fn key() -> Result<SigningKey> {
-    let path = dir().join("node.key");
-    let b = std::fs::read(&path).with_context(|| format!("no key at {}; run `pavilion-node join` first", path.display()))?;
-    let b: [u8; 32] = b.as_slice().try_into().map_err(|_| anyhow!("{} is damaged", path.display()))?;
+    if let Some(b) = *CACHE.lock().unwrap_or_else(|p| p.into_inner()) { return Ok(SigningKey::from_bytes(&b)); }
+    let (b, said) = key_in(store().as_deref(), &key_file())?;
+    if let Some(s) = said { eprintln!("key: {s}"); }
+    *CACHE.lock().unwrap_or_else(|p| p.into_inner()) = Some(b);
     Ok(SigningKey::from_bytes(&b))
+}
+/// The key to sign with in place of `k`: the new one once this run moved its key away from `k`, else `k`.
+pub fn current_key(k: &SigningKey) -> SigningKey {
+    if *REPLACED.lock().unwrap_or_else(|p| p.into_inner()) == Some(k.verifying_key().to_bytes()) {
+        if let Some(b) = *CACHE.lock().unwrap_or_else(|p| p.into_inner()) { return SigningKey::from_bytes(&b); }
+    }
+    k.clone()
+}
+/// Reads the key: from `store` once it holds one, else the old `node.key` file (which a key move replaces, rekey.rs:
+/// the file's key keeps working until the pavilion took a new one). Returns the key and anything worth saying.
+pub fn key_in(store: Option<&dyn KeyStore>, file: &std::path::Path) -> Result<([u8; 32], Option<String>)> {
+    let read_file = || -> Result<Option<[u8; 32]>> {
+        match std::fs::read(file) {
+            Ok(b) => Ok(Some(b.as_slice().try_into().map_err(|_| anyhow!("{} is damaged", file.display()))?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(anyhow!("can't read {}: {e}", file.display())),
+        }
+    };
+    let Some(s) = store else {
+        return read_file()?.map(|k| (k, None)).ok_or_else(|| anyhow!("no key at {}; run `pavilion-node join` first", file.display()));
+    };
+    match s.get() {
+        Ok(Some(b)) => Ok((b.as_slice().try_into().map_err(|_| anyhow!("the key in {} is damaged", s.name()))?, None)),
+        Ok(None) => read_file()?.map(|k| (k, Some(format!("using {} until this machine has reached the pavilion; then a new key goes into {}", file.display(), s.name()))))
+            .ok_or_else(|| anyhow!("no key in {} or at {}; run `pavilion-node join` first", s.name(), file.display())),
+        // The Keychain can't be asked now (locked): a file still there works; otherwise say how to fix it.
+        Err(e) => read_file()?.map(|k| (k, Some(format!("used {}: {e}", file.display())))).ok_or_else(|| anyhow!(e)),
+    }
+}
+
+/// A key move: the old key's bytes and the new key's.
+pub type Move = ([u8; 32], [u8; 32]);
+/// A key move to do (security audit 3 Dec 2026, M4 and its review): the old file key, and the new key that replaces it,
+/// kept in `pending` until the pavilion has taken it (made now, or the one an interrupted move left there). None when
+/// there is nothing to move: no store, or the store holds the key already, or no file.
+pub fn rekey_plan_in(store: &dyn KeyStore, pending: &dyn KeyStore, file: &std::path::Path) -> std::result::Result<Option<Move>, String> {
+    if store.get()?.is_some() { return Ok(None); }
+    let old: [u8; 32] = match std::fs::read(file) {
+        Ok(b) => b.as_slice().try_into().map_err(|_| format!("{} is damaged", file.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("can't read {}: {e}", file.display())),
+    };
+    let new: [u8; 32] = match pending.get()? {
+        Some(b) => b.as_slice().try_into().map_err(|_| format!("the new key in {} is damaged", pending.name()))?,
+        None => {
+            let k = SigningKey::generate(&mut rand::thread_rng()).to_bytes();
+            pending.add(&k)?;
+            // Read back before the pavilion hears of it: a key it would switch to must be one this node can read again.
+            if pending.get()?.as_deref() != Some(&k[..]) { let _ = pending.delete(); return Err(format!("{} gave back something else", pending.name())); }
+            k
+        }
+    };
+    if new == old { return Err("the new key is the old one".into()); }
+    Ok(Some((old, new)))
+}
+/// The pavilion took the new key: it goes into `store`, the waiting copy and the old file go (written over first; on
+/// APFS old blocks may survive that, which is why the key itself changed: the old one is refused by the pavilion now).
+pub fn rekey_done_in(store: &dyn KeyStore, pending: &dyn KeyStore, file: &std::path::Path, new: &[u8; 32]) -> std::result::Result<String, String> {
+    match store.get()? {
+        Some(b) if b == new.as_slice() => {}
+        Some(_) => return Err(format!("{} holds another key; the new one stays in {}", store.name(), pending.name())),
+        None => store.add(new)?,
+    }
+    if store.get()?.as_deref() != Some(&new[..]) { return Err(format!("{} gave back something else; the new key stays in {}", store.name(), pending.name())); }
+    let _ = pending.delete();
+    Ok(match scrub_file(file) { Ok(()) => format!("this machine has a new key, in {}; the pavilion refuses the old one, and {} is removed", store.name(), file.display()),
+        Err(e) => format!("this machine has a new key, in {}; the pavilion refuses the old one, but {} couldn't be removed ({e}): remove it by hand", store.name(), file.display()) })
+}
+/// Once the store holds the key: an old key file still there (its move was cut short after the pavilion took the new
+/// key) goes, and so does a leftover waiting copy. Nothing when the store holds nothing.
+pub fn tidy_in(store: &dyn KeyStore, pending: &dyn KeyStore, file: &std::path::Path) -> Option<String> {
+    store.get().ok().flatten()?;
+    if pending.get().ok().flatten().is_some() { let _ = pending.delete(); }
+    if !file.exists() { return None; }
+    Some(match scrub_file(file) { Ok(()) => format!("removed {}, an old key the pavilion no longer takes", file.display()), Err(e) => format!("{} couldn't be removed ({e}); remove it by hand", file.display()) })
+}
+fn scrub_file(file: &std::path::Path) -> std::io::Result<()> {
+    if let Ok(mut h) = std::fs::OpenOptions::new().write(true).open(file) { let _ = std::io::Write::write_all(&mut h, &[0u8; 32]).and_then(|()| h.sync_all()); }
+    match std::fs::remove_file(file) { Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e), _ => Ok(()) }
+}
+/// This node's key move, if it has one to do (rekey.rs): the old key and the new one.
+pub fn rekey_plan() -> std::result::Result<Option<(SigningKey, SigningKey)>, String> {
+    let (Some(s), Some(p)) = (store(), pending_store()) else { return Ok(None) };
+    if let Some(said) = tidy_in(s.as_ref(), p.as_ref(), &key_file()) { eprintln!("key: {said}"); }
+    Ok(rekey_plan_in(s.as_ref(), p.as_ref(), &key_file())?.map(|(o, n)| (SigningKey::from_bytes(&o), SigningKey::from_bytes(&n))))
+}
+/// Whether a move was cut short with a new key waiting (rekey.rs then finishes it before connecting).
+pub fn rekey_waiting() -> bool { pending_store().is_some_and(|p| p.get().ok().flatten().is_some()) && store().is_some_and(|s| s.get().ok().flatten().is_none()) }
+/// The pavilion took `new` in place of `old`: kept, and this run signs with it from now on.
+pub fn rekey_done(old: &SigningKey, new: &SigningKey) -> std::result::Result<String, String> {
+    let (Some(s), Some(p)) = (store(), pending_store()) else { return Err("no keychain".into()) };
+    let said = rekey_done_in(s.as_ref(), p.as_ref(), &key_file(), &new.to_bytes());
+    // Whatever was said about the files, the pavilion now takes only `new`: this run uses it.
+    *CACHE.lock().unwrap_or_else(|p| p.into_inner()) = Some(new.to_bytes());
+    *REPLACED.lock().unwrap_or_else(|p| p.into_inner()) = Some(old.verifying_key().to_bytes());
+    said
+}
+/// Where the key is, in words, for `pavilion-node status`.
+pub fn key_place() -> String {
+    match store() {
+        Some(s) if s.get().ok().flatten().is_some() => s.name(),
+        Some(s) => format!("{} for now (readable only by this user); a new key goes into {} once this machine reaches the pavilion", key_file().display(), s.name()),
+        None => format!("{} (readable only by this user)", key_file().display()),
+    }
 }
 
 pub fn load() -> Result<State> {
@@ -130,3 +300,135 @@ pub fn run_holder() -> Option<u32> {
 }
 #[cfg(windows)]
 pub fn run_holder() -> Option<u32> { None }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    /// A stand-in Keychain: `fail_add` makes it refuse to take a key, `locked` makes every call fail.
+    #[derive(Default)]
+    struct Fake { held: RefCell<Option<Vec<u8>>>, fail_add: bool, locked: bool }
+    impl KeyStore for Fake {
+        fn get(&self) -> std::result::Result<Option<Vec<u8>>, String> { if self.locked { return Err("locked".into()) } Ok(self.held.borrow().clone()) }
+        fn add(&self, b: &[u8]) -> std::result::Result<(), String> {
+            if self.locked || self.fail_add { return Err("refused".into()) }
+            if self.held.borrow().is_some() { return Err("already holds".into()) }
+            *self.held.borrow_mut() = Some(b.to_vec()); Ok(())
+        }
+        fn delete(&self) -> std::result::Result<bool, String> { if self.locked { return Err("locked".into()) } Ok(self.held.borrow_mut().take().is_some()) }
+        fn name(&self) -> String { "the fake keychain".into() }
+    }
+    fn folder(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("pav-state-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn an_old_key_file_is_replaced_by_a_new_key_only_once_the_pavilion_took_it() {
+        let d = folder("move");
+        let file = d.join("node.key");
+        write_private(&file, &[5u8; 32]).unwrap();
+        let (ks, pending) = (Fake::default(), Fake::default());
+        // Before the pavilion was reached: the file's key, as before.
+        let (k, said) = key_in(Some(&ks), &file).unwrap();
+        assert_eq!(k, [5u8; 32]);
+        assert!(said.unwrap().contains("until this machine has reached the pavilion"));
+        // The move: a new key, waiting in its own item; asked again (a crash, a refusal), the same new key.
+        let (old, new) = rekey_plan_in(&ks, &pending, &file).unwrap().unwrap();
+        assert_eq!(old, [5u8; 32]);
+        assert_ne!(new, old);
+        assert_eq!(rekey_plan_in(&ks, &pending, &file).unwrap().unwrap().1, new);
+        assert!(ks.held.borrow().is_none() && file.exists(), "nothing changes until the pavilion took it");
+        assert_eq!(key_in(Some(&ks), &file).unwrap().0, old);
+        // The pavilion took it: the new key is the machine's, the waiting copy and the file are gone.
+        assert!(rekey_done_in(&ks, &pending, &file, &new).unwrap().contains("refuses the old one"));
+        assert_eq!(ks.held.borrow().as_deref(), Some(&new[..]));
+        assert!(pending.held.borrow().is_none() && !file.exists());
+        assert_eq!(key_in(Some(&ks), &file).unwrap(), (new, None));
+        assert_eq!(rekey_plan_in(&ks, &pending, &file).unwrap(), None);
+        // Done twice (a crash after the store took it): the same.
+        assert!(rekey_done_in(&ks, &pending, &file, &new).is_ok());
+        // Without a store (Linux, Windows, development builds) the file is the key and never moves.
+        write_private(&file, &[6u8; 32]).unwrap();
+        assert_eq!(key_in(None, &file).unwrap(), ([6u8; 32], None));
+    }
+
+    #[test]
+    fn a_move_cut_short_after_the_pavilion_took_the_key_is_tidied() {
+        let d = folder("tidy");
+        let file = d.join("node.key");
+        write_private(&file, &[3u8; 32]).unwrap();
+        let ks = Fake { held: RefCell::new(Some(vec![4u8; 32])), ..Default::default() };
+        let pending = Fake { held: RefCell::new(Some(vec![4u8; 32])), ..Default::default() };
+        // The store holds the key: the old file and the leftover waiting copy go; the store's key is used.
+        assert!(tidy_in(&ks, &pending, &file).unwrap().contains("removed"));
+        assert!(!file.exists() && pending.held.borrow().is_none());
+        assert_eq!(key_in(Some(&ks), &file).unwrap(), ([4u8; 32], None));
+        // A store holding nothing: nothing tidied.
+        write_private(&file, &[3u8; 32]).unwrap();
+        assert_eq!(tidy_in(&Fake::default(), &Fake::default(), &file), None);
+        assert!(file.exists());
+        // A store holding another key than the new one: refused, the new key stays waiting.
+        let other = Fake { held: RefCell::new(Some(vec![9u8; 32])), ..Default::default() };
+        let waiting = Fake { held: RefCell::new(Some(vec![8u8; 32])), ..Default::default() };
+        assert!(rekey_done_in(&other, &waiting, &file, &[8u8; 32]).unwrap_err().contains("another key"));
+        assert!(waiting.held.borrow().is_some());
+    }
+
+    #[test]
+    fn a_keychain_that_refuses_or_is_locked_leaves_the_file_working() {
+        let d = folder("refuse");
+        let file = d.join("node.key");
+        write_private(&file, &[9u8; 32]).unwrap();
+        let refusing = Fake { fail_add: true, ..Default::default() };
+        assert!(rekey_plan_in(&Fake::default(), &refusing, &file).is_err(), "no new key without a place to keep it");
+        assert_eq!(key_in(Some(&refusing), &file).unwrap().0, [9u8; 32]);
+        let locked = Fake { locked: true, ..Default::default() };
+        assert_eq!(key_in(Some(&locked), &file).unwrap().0, [9u8; 32]);
+        assert!(rekey_plan_in(&locked, &Fake::default(), &file).is_err());
+        std::fs::remove_file(&file).unwrap();
+        assert!(key_in(Some(&locked), &file).unwrap_err().to_string().contains("locked"));
+        // Nothing anywhere: join first.
+        assert!(key_in(Some(&Fake::default()), &file).unwrap_err().to_string().contains("join"));
+    }
+
+    #[test]
+    fn after_a_move_anything_holding_the_old_key_signs_with_the_new() {
+        let old = SigningKey::from_bytes(&[11u8; 32]);
+        let new = SigningKey::from_bytes(&[12u8; 32]);
+        let other = SigningKey::from_bytes(&[13u8; 32]);
+        assert_eq!(current_key(&old).to_bytes(), old.to_bytes());
+        *CACHE.lock().unwrap() = Some(new.to_bytes());
+        *REPLACED.lock().unwrap() = Some(old.verifying_key().to_bytes());
+        assert_eq!(current_key(&old).to_bytes(), new.to_bytes());
+        assert_eq!(current_key(&other).to_bytes(), other.to_bytes(), "only the replaced key is mapped");
+        *CACHE.lock().unwrap() = None;
+        *REPLACED.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn join_keeps_a_held_key_unless_the_pavilion_removed_the_machine() {
+        let d = folder("join");
+        let file = d.join("node.key");
+        let ks = Fake::default();
+        let first = new_key_in(Some(&ks), &file, false).unwrap();
+        assert_eq!(ks.held.borrow().as_deref(), Some(&first.to_bytes()[..]));
+        assert!(!file.exists(), "a new key never touches the file when a keychain is there");
+        assert!(new_key_in(Some(&ks), &file, false).unwrap_err().to_string().contains("has a key already"));
+        // Removed by its pavilion: `join` replaces the key and clears the marker.
+        write_private(&d.join("removed"), b"removed").unwrap();
+        let second = new_key_in(Some(&ks), &file, true).unwrap();
+        assert_ne!(first.to_bytes(), second.to_bytes());
+        assert_eq!(ks.held.borrow().as_deref(), Some(&second.to_bytes()[..]));
+        assert!(!d.join("removed").exists());
+        // No store: the file, owner-only.
+        let f2 = d.join("other.key");
+        new_key_in(None, &f2, false).unwrap();
+        #[cfg(unix)]
+        { use std::os::unix::fs::PermissionsExt; assert_eq!(std::fs::metadata(&f2).unwrap().permissions().mode() & 0o777, 0o600); }
+        assert!(new_key_in(None, &f2, false).is_err());
+    }
+}

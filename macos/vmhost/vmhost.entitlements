@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- pavilion-vmhost (docs/MACHINES.md §13c): runs macOS VMs, and that is all it may ask macOS for. No networking
+     entitlement for VMs (com.apple.vm.networking): its VMs have no network device; vsock to the broker is their way out. -->
+<plist version="1.0">
+<dict>
+	<key>com.apple.security.virtualization</key>
+	<true/>
+</dict>
+</plist>

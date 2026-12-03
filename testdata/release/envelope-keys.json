@@ -1,0 +1,14 @@
+[
+  {
+    "id": "f4d04f2d9290b907",
+    "alg": "ES256",
+    "public_key": "BFiPleQUVD+89NPXi4ZJeX1uVRollFYQgaaHolwgydmzB8MUH6sU/7Xzq7HbZBrggLkdol66lJoEzq3zk0KmVJw=",
+    "note": "test es256"
+  },
+  {
+    "id": "e543f7416e08b633",
+    "alg": "Ed25519",
+    "public_key": "0A11zYwMtomvZIWzLOl+qPPgQxUPEmsa1n5DCNngHdU=",
+    "note": "test ed25519"
+  }
+]

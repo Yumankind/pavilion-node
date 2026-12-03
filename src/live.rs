@@ -1,7 +1,8 @@
 //! The live line and model limits (docs/WORK-ROUTING.md §4, §8). Both go on the socket the machine already holds.
 //!
 //! **The live line** is what the pavilion's router reads to place work: guard level, memory a new sandbox can have
-//! now, slots, free memory and disk, what is running, the loaded model, the warm sandboxes, and this machine's account
+//! now, slots, free memory and disk, what is running (and, since the node after 0.3.0, which jobs by id: `jobs`, for the
+//! Gate's reconcile), the loaded model, the warm sandboxes, and this machine's account
 //! slots with their states (accounts.rs: labels and states only, never a credential). It is sent when it changes
 //! in a way that matters, and at least once a minute; a host renewal carries it instead when one falls due first (one
 //! message, not two). The Gate stops routing to a machine whose last line is 90 seconds old. A message on an open
@@ -42,8 +43,18 @@ pub fn line(s: &crate::guard::Sample, l: &crate::guard::Limits, level: crate::gu
         "level": level, "vm_free_mib": vm_free,
         "small_now": crate::guard::slots_now(s, l, 1024, 0).min(budget / 1024), "large_now": crate::guard::slots_now(s, l, 3072, 0).min(budget / 3072),
         "memory_free_mib": s.mem_total_mib * s.mem_free_pct as u64 / 100, "disk_free_mib": s.disk_free_mib,
-        "running": running, "macos_vms": 0, "loaded_model": loaded, "warm": warm, "accounts": accounts,
+        "running": running, "macos_vms": macos_vms(), "loaded_model": loaded, "warm": warm, "accounts": accounts,
+        // Whether the person's own work may fall to pavilion credits on this machine (accounts.rs, WORK-ROUTING §21e).
+        "credits": crate::accounts::credits_on(),
     })
+}
+
+/// macOS VMs running now (sandbox/macos_vm.rs): the router counts them against Apple's 2 per Mac.
+fn macos_vms() -> usize {
+    #[cfg(unix)]
+    return crate::sandbox::macos_vm::running();
+    #[cfg(not(unix))]
+    0
 }
 
 /// Whether a line is due: the first on this socket, a change that matters, or a minute since the last one.
@@ -55,7 +66,7 @@ pub fn due(prev: Option<&(u64, Value)>, line: &Value, now: u64) -> bool {
     // A slot signed in, taken, limited or freed is news at once: the router leases slots on what this says. Its token
     // count (WORK-ROUTING §12) is not: it rides on the next line, so a running turn doesn't send one every 5 seconds.
     let slots = |v: &Value| -> Value { v["accounts"].as_array().map(|a| a.iter().map(|s| { let mut s = s.clone(); if let Some(o) = s.as_object_mut() { o.remove("used_today"); o.remove("used_day"); } s }).collect()).unwrap_or(Value::Null) };
-    ["level", "small_now", "large_now", "running", "macos_vms", "loaded_model", "warm"].iter().any(|k| was[*k] != line[*k]) || slots(was) != slots(line)
+    ["level", "small_now", "large_now", "running", "jobs", "macos_vms", "loaded_model", "warm", "credits"].iter().any(|k| was[*k] != line[*k]) || slots(was) != slots(line)
         || moved("vm_free_mib", MEM_STEP_MIB) || moved("disk_free_mib", DISK_STEP_MIB)
 }
 

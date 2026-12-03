@@ -37,6 +37,23 @@ minisign -Vm SHA256SUMS -P <the key above> && shasum -a 256 -c SHA256SUMS --igno
 
 Then join it from your pavilion: **Machines › Add a machine** gives you the command, `pavilion-node join …`.
 
+## Updates
+
+`pavilion-node update --check` looks for a newer release; the node installs one by itself only if the machine's
+root-owned ceiling says `updates: node-only` or higher. Two keys, each able to do one thing:
+
+- **The release key says what to install.** Each release has `release.json` (version, and each platform's file with
+  its SHA-256 and size), signed by a key in [`release/release-keys.json`](release/release-keys.json): the
+  maintainer's YubiKey (`release.json.sig`, ES256 or Ed25519; a PIN and a touch per signature) or, until it is
+  retired, the minisign key above (`release.json.minisig`).
+- **The freshness key says it is still current.** `freshness.json` names that exact `release.json` (version and
+  SHA-256) and lasts at most 90 days; the `freshness` workflow signs it again every month with the key in
+  [`release/freshness.pub`](release/freshness.pub). On its own it can't make a machine install anything.
+
+The node checks both, refuses anything older than what it has already seen, and checks the downloaded file's SHA-256
+(and on a Mac the app's Developer ID signature) before swapping it in. Check a release yourself with
+`release/verify-release.sh release.json` (OpenSSL 3, minisign).
+
 ## What it does
 
 - **Joins a pavilion** with a one-time code or link and a 6-digit code you confirm in the console. The machine checks
@@ -45,8 +62,11 @@ Then join it from your pavilion: **Machines › Add a machine** gives you the co
   MAC addresses or user names. `pavilion-node inventory` prints exactly what it sends.
 - **Runs signed jobs.** Each one gets a new VM (macOS) or gVisor/krun sandbox (Linux) on its own host-only network,
   with fixed memory and CPUs, no host folders and no DNS. It's removed afterwards.
-- **Agent work on your own plans.** `pavilion-node accounts add claude|codex|gemini <label>` signs a slot in on this
-  machine; the sign-in stays here. Agent jobs run in the worker image (`images/dev/build.sh` builds it).
+- **Agent work on your own plans and keys.** `pavilion-node accounts add claude|codex|gemini <label>` signs a slot in on
+  this machine; `pavilion-node accounts key anthropic|openai|google <label>` keeps your own API key as one (read from
+  stdin). Both stay here. **Pavilion Accounts** (`pavilion-node accounts app`; macOS, Linux, Windows) shows each one's
+  usage and lets you set the order your work uses them in ([docs/ACCOUNTS-APP.md](../docs/ACCOUNTS-APP.md)). Agent jobs
+  run in the worker image (`images/dev/build.sh` builds it).
 - **A broker per job** is the sandbox's only way out. `http://<broker>/<SECRET>/<host>/<path>` goes to the Gate,
   signed by this machine's key; the Gate adds the secret and scrubs it from the reply.
 - **Devices and media:** cameras, microphones, Bluetooth and local-network devices the owner allows in the local

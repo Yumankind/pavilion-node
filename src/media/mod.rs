@@ -70,6 +70,9 @@ pub(crate) fn level_now() -> (Level, String) {
 /// Stops the running media job's processes (the node is stopping).
 /// (Warm re-encoding VMs go with every pavilion VM in the sweep that follows; their folders go here.)
 pub fn kill_running() { kill_group_hard(PGID.load(Ordering::Relaxed)); resident::kill_now(); warm::kill_now(); warmvm::clear_leftovers(); }
+/// A live session on the local pipeline starts (live_agent.rs, LIVE.md §6 "a reservation"): the models media keeps warm
+/// give their memory back, and no media job is asked for until it ends (`run_loop`). A job already running finishes.
+pub async fn make_room_for_live() { resident::evict().await; warm::evict_all().await; warmvm::evict_all("a live session holds this machine's models").await; }
 
 /// Whether what the inventory says about media changed since the last call (availability, verification, the loaded
 /// model): the link sends the inventory again when it did.
@@ -417,9 +420,26 @@ pub fn check_job(e: &catalog::Entry, task: &str, inputs: &Value, ram: u64) -> Re
     match &e.m.sizes { Some(s) => s.pick(inputs["size"].as_str()).map(Some), None => Ok(None) }
 }
 
+/// A member's agent's media work (MACHINES.md §5e, review M-C): it runs a model on this computer's host, so it needs this
+/// computer's own consent (`remote: media_on_host: on` in its ceiling) beside its owner's in the console; a job that names
+/// a member's work must say it is one; an auto-approval holds only by this machine's own time since it heard of it.
+pub fn member_agent_media_ok(job: &Value, cfg: &crate::ceiling::Remote, now_ms: u64, first_seen: impl Fn(&str) -> Option<u64>) -> Result<(), String> {
+    let work = job["remote_work"].as_str();
+    let member = job["origin"] == "member-agent";
+    if work.is_some() && !member { return Err("a job that names a member's work must say it is one".into()); }
+    if !member { return Ok(()); }
+    let work = work.filter(|w| crate::remote::work_id_ok(w)).ok_or("a member's agent's media job names its work")?;
+    if !cfg.media_on_host { return Err("this computer doesn't allow members' agents' media work on its host (its ceiling: remote: media_on_host: on)".into()); }
+    if !job["remote_approval"].is_null() { crate::remote::auto_ok(&job["remote_approval"], true, cfg, now_ms, first_seen(work))?; }
+    Ok(())
+}
+
 async fn run_job(gate: &Arc<Gate>, job: &Value, ctl: &Arc<Ctl>, dir: &Path) -> Result<(Option<Value>, Vec<String>), Stop> {
     let (id, model, task) = (job["id"].as_str().unwrap_or(""), job["model"].as_str().unwrap_or(""), job["task"].as_str().unwrap_or(""));
     let inputs = job["inputs"].clone();
+    // A member's agent's media work its machine approved by itself: only if this computer's own ceiling allows that for
+    // media on the host, and its time has passed (MACHINES.md §5e). Never the Gate's word alone.
+    member_agent_media_ok(job, &crate::ceiling::load_remote().0, now_ms(), crate::remote::first_seen).map_err(Stop::Failed)?;
     let ram = catalog::ram_gb();
     let e = catalog::catalog().into_iter().find(|e| e.m.id == model).ok_or_else(|| Stop::Failed(format!("this machine has no model called {model}")))?;
     let size = check_job(&e, task, &inputs, ram).map_err(Stop::Failed)?;
@@ -583,6 +603,8 @@ pub async fn run_loop() {
         if red && warm::any().await { warm::evict_all().await; }
         if red && warmvm::any().await { warmvm::evict_all("the guard is red").await; }
         if red || Instant::now() < quiet_until { continue; }
+        // A live session on the local pipeline holds the machine's models (LIVE.md §6): media work waits until it ends.
+        if crate::live_agent::pipeline_reserved() { continue; }
         // The local ceiling's `jobs:` section (ceiling.rs): no asking for media work while it refuses media jobs.
         let why = crate::ceiling::load_jobs().and_then(|j| j.allows_kind("media")).err();
         if why != refused { if let Some(w) = &why { eprintln!("media: not asking for work: {w}"); } else { eprintln!("media: the ceiling allows media jobs again"); } refused = why; }
@@ -698,6 +720,31 @@ pub async fn verify(id: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_members_agents_media_needs_this_computers_own_consent() {
+        use crate::ceiling::Remote;
+        let t = 1_800_000_000_000u64;
+        let job = |extra: Value| { let mut j = json!({ "id": "mj_1", "task": "speech.transcribe", "model": "whisper" }); if let (Some(o), Some(e)) = (j.as_object_mut(), extra.as_object()) { o.extend(e.clone()); } j };
+        let on = Remote { media_on_host: true, ..Remote::default() };
+        let never = |_: &str| None;
+        // Not a member's agent's: as before.
+        assert!(member_agent_media_ok(&job(json!({})), &Remote::default(), t, never).is_ok());
+        // A member's agent's: refused unless this computer's own ceiling allows media on its host.
+        let m = json!({ "origin": "member-agent", "remote_work": "wrk_0123456789abcdef" });
+        assert!(member_agent_media_ok(&job(m.clone()), &Remote::default(), t, never).unwrap_err().contains("media_on_host: on"));
+        assert!(member_agent_media_ok(&job(m.clone()), &on, t, never).is_ok());
+        // A work id with no origin (or another): refused.
+        assert!(member_agent_media_ok(&job(json!({ "remote_work": "wrk_0123456789abcdef" })), &on, t, never).is_err());
+        assert!(member_agent_media_ok(&job(json!({ "origin": "member-agent" })), &on, t, never).is_err());
+        // Auto-approved: only by its own ceiling and its own first sight of the request.
+        let auto = json!({ "origin": "member-agent", "remote_work": "wrk_0123456789abcdef", "remote_approval": { "auto": true, "asked_at": t - 7_200_000, "kind": "media" } });
+        assert!(member_agent_media_ok(&job(auto.clone()), &on, t, |_| Some(t - 7_200_000)).unwrap_err().contains("doesn't let"));
+        let unattended = Remote { unattended: true, media_after_s: Some(3600), media_on_host: true, work_after_s: None };
+        assert!(member_agent_media_ok(&job(auto.clone()), &unattended, t, |_| Some(t - 7_200_000)).is_ok());
+        assert!(member_agent_media_ok(&job(auto.clone()), &unattended, t, |_| Some(t - 60_000)).unwrap_err().contains("too soon"));
+        assert!(member_agent_media_ok(&job(auto), &unattended, t, never).unwrap_err().contains("never heard"));
+    }
     #[test]
     fn memory_headroom() {
         assert!(headroom_ok(12.0, 16.0, 0.0, false, 6.0).is_ok());

@@ -1,0 +1,44 @@
+name: freshness
+# Signs freshness.json for the latest release every month (release/sign-freshness.sh; docs in README.md "Updates" and
+# Cloud Pavilion's docs/NODE-RELEASE.md). A node updates only while a freshness.json for exactly that release's
+# release.json is good (90 days), so a run can be missed twice and nothing stops.
+#
+# The freshness key can't make a node install anything: it vouches only for a release.json the release key (the
+# owner's YubiKey, offline) signed, and the script checks that signature before signing. Its secret is the repository
+# secret FRESHNESS_MINISIGN_SECRET; the release key is never here.
+#
+# GitHub turns scheduled workflows off in a repository with no activity for 60 days: if it has, run it by hand
+# (Actions > freshness > Run workflow) and turn the schedule back on, or sign on the owner's Mac (scripts/sign-freshness.sh).
+on:
+  schedule:
+    - cron: '17 6 1 * *'   # 06:17 UTC on the 1st of every month
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release (X.Y.Z); empty for the latest'
+        required: false
+        default: ''
+permissions:
+  contents: write   # to upload the two files to the release
+concurrency:
+  group: freshness
+  cancel-in-progress: false
+jobs:
+  sign:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: minisign
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends minisign
+      - name: sign and upload
+        env:
+          FRESHNESS_MINISIGN_SECRET: ${{ secrets.FRESHNESS_MINISIGN_SECRET }}
+          GH_TOKEN: ${{ github.token }}
+          PAVILION_NODE_REPO: ${{ github.repository }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          test -n "$FRESHNESS_MINISIGN_SECRET" || { echo "the repository secret FRESHNESS_MINISIGN_SECRET isn't set"; exit 1; }
+          release/sign-freshness.sh ${VERSION:+"$VERSION"}

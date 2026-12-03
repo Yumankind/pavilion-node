@@ -108,7 +108,7 @@ pub fn floor_kind(tool: &str, args: &Value, external: Option<&External>) -> Opti
     let k = match tool {
         "ble_scan" | "lan_discover" => "look",
         "ble_read" | "ble_subscribe" | "sensor_read" => "read",
-        "camera_snapshot" | "camera_clip" | "record_audio" | "screen_capture" | "location" | "nfc_read" => "capture",
+        "camera_snapshot" | "camera_clip" | "live_video_start" | "record_audio" | "screen_capture" | "location" | "nfc_read" => "capture",
         "ble_write" | "play_audio" | "nfc_write" => "act",
         "lan_request" => if args["method"].as_str() == Some("GET") { "read" } else { "act" },
         // The first set of standards (DEVICES.md §4b). home_command is an act here; the node also asks the hub what

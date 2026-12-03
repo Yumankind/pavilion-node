@@ -17,21 +17,42 @@ devices:
   # Kinds this Mac may allow with nobody here: look (scans), read (adopted devices). Captures and acts always ask.
   # unattended: look
 
-# Jobs from the pavilion (docs/MACHINES.md §3). No jobs: section means every kind of job, in any image with a sane
-# name. To set limits, remove the "#" at the start of each line below. A mistake in this section, or a file the node
+# Jobs from the pavilion (docs/MACHINES.md §3). No jobs: section means command, agent and cli jobs on a machine in
+# signed mode (joined from 3 Dec 2026 on; pavilion-node status says the mode), and every kind of job on one joined
+# before, in any image with a sane name (`pavilion-node ceiling jobs <kinds>` prints a section to paste). To set limits, remove the "#" at the start of each line below. A mistake in this section, or a file the node
 # can't trust, stops every job until it's fixed (pavilion-node status says why). `jobs: none` means no jobs at all.
 #jobs:
-#  # command, agent, cli, media. A kind not listed is refused.
+#  # command, agent, cli, media, remote. A kind not listed is refused. remote: work a member's own agent sent
+#  # (docs/MACHINES.md §5e), always in a fresh VM in this node's own worker image; leave it out to refuse it here,
+#  # whatever the machine's switch in the console says.
 #  kinds: command, agent, media
 #  # The only images a sandbox may run, written exactly as the job names them (agent jobs: agent_image in config.json,
-#  # pavilion-dev:1 if unset; cli jobs: the images in cli_tools). Pin each one by digest, name@sha256:<64 hex>
+#  # pavilion-dev:1 if unset, and remote jobs too; cli jobs: the images in cli_tools). Pin each one by digest, name@sha256:<64 hex>
 #  # (container image inspect shows it): a tag like :1 can later be pointed at a different image.
 #  images:
 #    - pavilion-dev:1
 
 # This Mac's own screen (docs/STREAMS.md step 4). Off unless listed here. watch: the pavilion's owners may watch it live
 # from the console; macOS shows its recording sign and Pavilion Node a "being watched" item in the menu bar, whose Stop
-# ends it at once. control: they may also drive it with the mouse and keys (needs Accessibility for Pavilion Node).
+# ends it at once. control: they may also drive it with the mouse and keys (needs Accessibility for Pavilion Node):
+# `on` asks the person at the Mac to allow each viewer first; `without-asking` lets them drive at once (a Mac nobody sits at).
 #screen:
 #  watch: on
 #  control: off
+
+# H.264 for this Mac's sandbox streams (docs/STREAMS.md step 7): Cisco's openh264, downloaded from Cisco only when its
+# owner switches it on. Without this line its owner may also switch it on from the machine's page in the console (after
+# accepting Cisco's licence there, with their passkey). local-only: only `pavilion-node h264 on`, here, switches it on;
+# switching it off works from both.
+#h264: local-only
+
+# Work from members' own agents (docs/MACHINES.md §5e). Off unless written here; the pavilion can't set any of it.
+# unattended: on says nobody operates this computer: a request to its owner that nobody answers is then approved by
+# itself after this long (5m to 24h), timed from when this node first heard of it. media_on_host: on lets members'
+# agents' media work run its model on this computer outside a sandbox (its owner must allow it in the console too).
+# `pavilion-node ceiling remote --unattended --auto-approve-after 15m --media-on-host` prints these lines.
+#remote:
+#  unattended: on
+#  auto_approve: 15m
+#  media_on_host: on
+#  auto_approve_media_on_host: 1h

@@ -1,0 +1,8 @@
+[
+  {
+    "id": "AD38F9D8AFA16DC5",
+    "alg": "minisign",
+    "public_key": "RWTFbaGv2Pk4rXnW5bojYI2r/IajDkh2vugycbtHAcvR2qBn8w7Nuy1A",
+    "note": "Transition: the minisign release key (minisign.pub, secret in the owner's Keychain). It signs release.json.minisig until a release carrying the YubiKey's key has shipped; then this entry is removed (docs/NODE-RELEASE.md)."
+  }
+]

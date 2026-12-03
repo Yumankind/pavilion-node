@@ -435,6 +435,10 @@ fn read_live_from(path: &std::path::Path, holder: Option<u32>) -> Option<Value> 
     (fresh && ours).then_some(v)
 }
 
+/// Whether `pavilion-node run` runs on this computer: it holds the run lock, or (Windows, which has no run lock yet) it
+/// wrote live.json in the last few seconds. What the monitor, the accounts window and `service start` go by.
+pub fn running() -> bool { crate::state::run_holder().is_some() || (cfg!(windows) && read_live(None).is_some()) }
+
 /// Each drive the node uses, once: VM storage (with the guard's floor), the boot disk (macOS swaps there; media jobs
 /// keep 8 GiB free on it), the models' drive when the owner moved them, and the node's own folder.
 fn drives(s: &guard::Sample, l: &guard::Limits) -> Vec<Value> {
@@ -472,7 +476,7 @@ fn ceiling() -> Value {
     let (screen, screen_problem) = crate::ceiling::load_screen();
     json!({ "file": crate::ceiling::path().display().to_string(), "present": crate::ceiling::path().exists(), "jobs": jobs,
         "devices": c.devices.capabilities.iter().collect::<Vec<_>>(), "devices_problem": c.problem,
-        "screen": { "watch": screen.watch, "control": screen.control, "problem": screen_problem } })
+        "screen": { "watch": screen.watch, "control": screen.control, "without_asking": screen.without_asking, "problem": screen_problem } })
 }
 
 /// Everything the monitor shows, now. `prev` carries the last reading, for rates; the first reading waits 0.3 s to
@@ -515,10 +519,11 @@ pub async fn collect(prev: &mut Prev) -> Value {
         "node": {
             "version": env!("CARGO_PKG_VERSION"),
             "running": holder.is_some() || (cfg!(windows) && live.is_some()),
+            "joined": joined.is_some(),
             "pid": holder,
             "since": state("since"),
             "live": live.is_some(),
-            "live_note": if live.is_some() { Value::Null } else if holder.is_some() { json!("the running node is older and doesn't share its work; update it to see work, streams and the Gate link") } else { json!("the node isn't running (pavilion-node run)") },
+            "live_note": if live.is_some() { Value::Null } else if holder.is_some() { json!("the running node is older and doesn't share its work; update it to see work, streams and the Gate link") } else if joined.is_none() { json!("this computer hasn't joined a pavilion: pavilion-node join") } else { json!("the node isn't running: start it with pavilion-node service start") },
             "run_version": state("version"),
             "paused": crate::state::paused(),
             "cpu_pct": node_usage.map(|u| u.0),
@@ -635,6 +640,7 @@ pub fn render(v: &Value, width: usize, color: bool) -> String {
     o.push(format!("{dot} Guard {lvl}  {}", dim(&clip(v["guard"]["why"].as_str().unwrap_or(""), width.saturating_sub(16)))));
     o.push(gate_s);
     if let Some(n) = node["live_note"].as_str() { o.push(c("33", &clip(n, width))); }
+    if node["paused"] == true { o.push(c("33", "paused: it takes no pavilion work until you run pavilion-node resume")); }
     o.push(rule.clone());
 
     // Health
@@ -832,6 +838,11 @@ bridge100  1500  <Link#20>   aa:bb:cc:dd:ee:00      5     0        500        5 
     fn the_terminal_view_draws_any_status_even_an_empty_one() {
         let t = render(&json!({}), 80, false);
         assert!(t.contains("Pavilion node") && t.contains("not running"), "{t}");
+        let stopped = render(&json!({ "node": { "running": false, "joined": true, "live_note": "the node isn't running: start it with pavilion-node service start" } }), 100, false);
+        assert!(stopped.contains("pavilion-node service start"), "{stopped}");
+        let paused = render(&json!({ "node": { "running": true, "paused": true } }), 100, false);
+        assert!(paused.contains("pavilion-node resume") && paused.contains("paused"), "{paused}");
+        assert!(!render(&json!({ "node": { "running": true } }), 100, false).contains("pavilion-node resume"));
         let v = json!({ "at": "2026-11-30T11:00:00Z", "node": { "running": true, "live": true, "name": "studio", "since": "2026-11-30T09:00:00Z" },
             "gate": { "connected": true, "host": "cloudpavilion.net", "since": "2026-11-30T09:00:01Z" }, "guard": { "level": "amber", "why": "swap 80% full" },
             "host": { "cpu": { "used_pct": 12.0, "cores": 10 }, "memory": { "total_mib": 32768, "free_pct": 40, "pressure": "normal", "vm_budget_mib": 22528 },

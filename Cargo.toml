@@ -1,6 +1,6 @@
 [package]
 name = "pavilion-node"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 description = "Joins your own machine to a Cloud Pavilion: inventory, sandboxed jobs, a broker whose secrets are added by the Gate, and a resource guard."
 license = "Apache-2.0"
@@ -18,6 +18,8 @@ path = "src/main.rs"
 pavilion-standards = { path = "standards" }
 # A screen's pictures (XWD, tiles, our JPEG encoder), shared with the guest program screen-guest (docs/STREAMS.md).
 pavilion-screen-core = { path = "screen-core" }
+# The macOS VM guest program's frames and packing (docs/MACHINES.md §13c), shared with the program itself (vm-guest/).
+pavilion-vmguest = { path = "vm-guest" }
 anyhow = "1"
 base64 = "0.22"
 ed25519-dalek = { version = "2", features = ["rand_core", "pkcs8"] }
@@ -61,7 +63,12 @@ uuid = "1"
 # Windows: memory, disk and process checks straight from the Windows API (already in Cargo.lock through tokio).
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62.2", features = ["Media_Capture", "Media_MediaProperties", "Devices_Enumeration", "Devices_Geolocation", "Graphics_Imaging", "Storage", "Storage_Streams", "Foundation", "Media_SpeechSynthesis", "Media_Playback", "Media_Core", "Security_Credentials_UI", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_System_WinRT"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Console", "Win32_System_Pipes"] }
+
+# Tests only: the simulated Chromecast's self-signed certificate is made in the test (docs/LAUNCH.md §5), with rcgen,
+# already in Cargo.lock through dimpl; the ring backend, already in the tree, so the test build adds no C library.
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 
 [profile.dev]
 debug = false

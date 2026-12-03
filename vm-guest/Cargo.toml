@@ -1,0 +1,26 @@
+[package]
+name = "pavilion-vmguest"
+version = "0.1.0"
+edition = "2021"
+description = "Runs inside a Cloud Pavilion macOS VM (docs/MACHINES.md §13c): the node's only way in (commands and files over vsock) and the job's only way out (a loopback proxy to the job's broker, over vsock)."
+license = "Apache-2.0"
+publish = false
+
+# The node uses the library half (proto.rs, pack.rs) to talk to it, so both sides read the same frames and the same
+# strict packing rules. serde_json is the one dependency, already in the node's tree.
+[lib]
+name = "pavilion_vmguest"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pavilion-vmguest"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

@@ -200,6 +200,24 @@ hub or printer is needed for steps 1–3.
 4. With a USB or paired Bluetooth OBD-II adapter on a car or bench simulator, adopted as `COM5`: an agent's `obd_info`
    and `obd_read` answer; `obd_clear_codes` while the car reports a speed is refused before the message box appears.
 
+## 16. A live camera (`live_video_start`)
+
+Docs: [DEVICES-PROTOCOL.md §24](../../docs/DEVICES-PROTOCOL.md). Code: `src/devices/video.rs` (the session),
+`camera_frames` and `held_box` in `src/devices/windows.rs`, the camera source in `src/stream.rs`. Written and
+compile-checked from macOS (`node/windows/check.sh`), not run yet. Needs the node joined to a Gate with the live-video
+routes, and `camera` in the ceiling.
+
+1. An agent's `live_video_start {host, minutes: 2, sample_every_s: 10}`: expect the message box asking, then Windows
+   Hello, then a window "Pavilion Node: camera shared" and Windows' own camera-in-use sign. Other device actions still
+   run meanwhile (try a `screen_capture`).
+2. In the console, Devices › Live cameras › Watch: the camera's picture, about 2 a second, sharp at 960 px. A second
+   browser watching at once works too.
+3. The agent's `sample_frames`: stills every ~10 s, at most 1 MiB, JPEG.
+4. OK on the "camera shared" window: the session ends within a few seconds as `ended: "person"`, the camera light goes
+   off, the viewer's player says it ended. Again with Stop in the console (`ended: "gate"`) and by waiting 2 minutes
+   (`ended: "time"`): each time the "camera shared" window closes by itself.
+5. With the camera unplugged or used by another app: expect the action to fail with a message, no window left open.
+
 ## Report back
 
 For each step: passed, or what happened instead (exact messages). Plus: Windows build (`winver`), `wsl --version`,

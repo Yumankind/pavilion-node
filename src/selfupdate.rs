@@ -1,19 +1,35 @@
-//! The node updates itself, only with a release our release key signed (docs/MACHINES.md §4b point 4, §9 #13,
-//! docs/NODE-RELEASE.md). Off by default: the root-owned ceiling's `updates: node-only` (or higher) turns it on; with
-//! `updates: notify`, the default, the node only says a newer one exists.
+//! The node updates itself, only with a release our release key signed (docs/MACHINES.md §4b point 4, §9 #13, §10,
+//! docs/NODE-RELEASE.md "Two keys"). Off by default: the root-owned ceiling's `updates: node-only` (or higher) turns it
+//! on; with `updates: notify`, the default, the node only says a newer one exists.
 //!
-//! What is checked, on this machine, before anything is replaced:
-//! - `release.json` is signed by the minisign release key built into this binary (`release/minisign.pub`);
-//! - it is for `pavilion-node`, it hasn't expired (`expires_at`), and it isn't older than release metadata this machine
-//!   has already seen (`release-seen.json`): so an old signed release can't be replayed to hold a machine back;
+//! Two keys, each able to do one thing:
+//! - **the release key** says *what* to install: `release.json` (version, and each platform's file with its SHA-256 and
+//!   size), signed once per release by a key in `release/release-keys.json` (release_keys.rs): the owner's YubiKey as
+//!   `release.json.sig`, or, until it is retired, the minisign release key as `release.json.minisig`;
+//! - **the freshness key** (`release/freshness.pub`, signed monthly by a workflow) says *that it is still current*:
+//!   `freshness.json` names the exact release.json (version and SHA-256 of its bytes) and lasts at most 90 days. Stolen,
+//!   it can only keep a machine on an older release a while; it can never make one install anything.
+//!
+//! What is checked, on this machine, before anything is replaced, in this order:
+//! - `release.json` is signed by a release key built into this binary;
+//! - it is for `pavilion-node`, with a version, a minimum version, `issued_at` (and, if it has one, an unexpired
+//!   `expires_at` no more than 90 days after it);
+//! - `freshness.json` is signed by the freshness key, for `pavilion-node`, for exactly this release.json, not expired,
+//!   not issued in the future, and not older than freshness this machine has already seen;
+//! - release.json isn't older than release metadata this machine has already seen (`release-seen.json`): so an old
+//!   signed release can't be replayed to hold a machine back;
+//! - the file for this platform is named, with a SHA-256 and a size;
 //! - its version is newer than this one: never a downgrade, never the same version again;
-//! - the file for this platform has the SHA-256 and size the signed metadata names, and the new binary says it is that
-//!   version; on a Mac, Pavilion Node.app's code signature verifies too.
+//! - the downloaded file has that SHA-256 and size, and the new binary says it is that version; on a Mac, Pavilion
+//!   Node.app's code signature verifies too.
 //!
-//! Then it is swapped in (one rename on Linux; an atomic swap of the app on a Mac), the old one kept beside it, and the
-//! node starts itself again with the same arguments, only once no job, hosted role or media job is running. The Gate
-//! only signals "there's one" (`{t: "node.update"}`); the node also looks once a day by itself.
+//! Then the version running now is kept in the state folder (rollback.rs), it is swapped in (one rename on Linux; an
+//! atomic swap of the app on a Mac), and the node starts itself again with the same arguments, only once no job, hosted
+//! role or media job is running. The new version is on trial until it reaches the Gate and completes a heartbeat; if it
+//! keeps stopping or never gets there, the kept one goes back and that release isn't installed again (rollback.rs). The
+//! Gate only signals "there's one" (`{t: "node.update"}`); the node also looks once a day by itself.
 use crate::minisign::{self, PublicKey};
+use crate::release_keys::{self, ReleaseKey};
 use crate::state;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -22,9 +38,13 @@ use std::time::Duration;
 
 pub const DEFAULT_URL: &str = "https://github.com/Yumankind/pavilion-node/releases/latest/download/release.json";
 const MAX_META: usize = 64 * 1024;
+/// freshness.json and a signature are a few hundred bytes.
+const MAX_SMALL: usize = 4096;
 const MAX_FILE: u64 = 400 * 1024 * 1024;
-/// Release metadata may say it lasts at most this long (scripts/release-node.sh signs 30 days).
+/// freshness.json (and release.json, if it has an expiry) may say it lasts at most this long.
 const MAX_LIFE_S: u64 = 90 * 86_400;
+/// How far ahead of this machine's clock an `issued_at` may be.
+const CLOCK_SLACK_S: u64 = 3600;
 /// The code requirement a new Pavilion Node.app must meet: Apple's Developer ID chain, our team (docs/NODE-RELEASE.md).
 pub const MAC_REQUIREMENT: &str = "anchor apple generic and certificate leaf[subject.OU] = \"69255896D3\"";
 /// A signal from the Gate starts a look at most this often; the daily look goes on regardless.
@@ -87,29 +107,79 @@ pub fn platform() -> Option<&'static str> {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Release { pub version: Version, pub min_version: Version, pub issued_at: u64, pub expires_at: u64, pub url: String, pub sha256: String, pub size: u64, pub name: String }
+pub struct Release {
+    pub version: Version, pub min_version: Version, pub issued_at: u64,
+    /// Until when this machine may install it: freshness.json's expiry (or release.json's own, if sooner).
+    pub expires_at: u64, pub expires_text: String,
+    /// freshness.json's issued_at, kept so an older one is refused next time.
+    pub fresh_issued_at: u64,
+    /// The release key that signed release.json.
+    pub signer: String,
+    pub url: String, pub sha256: String, pub size: u64, pub name: String,
+}
 
-/// The newest release metadata this machine has accepted: anything older is a replay.
+/// The newest release metadata and freshness this machine has accepted: anything older is a replay.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Seen { pub version: Version, pub issued_at: u64 }
+pub struct Seen { pub version: Version, pub issued_at: u64, pub fresh_issued_at: u64 }
 
-/// Checks signed release metadata. Ok: what it offers for this platform (newer or not is the caller's question).
-pub fn check_release(meta: &[u8], sig: &str, pk: &PublicKey, seen: Option<Seen>, now_s: u64, platform: &str) -> Result<Release, String> {
+/// What a node trusts: the release keys and the freshness key.
+pub struct Trust { pub release: Vec<ReleaseKey>, pub freshness: PublicKey }
+
+/// What was fetched: release.json, its signatures (either may be missing), freshness.json and its signature.
+pub struct Fetched<'a> { pub meta: &'a [u8], pub sig: Option<&'a [u8]>, pub minisig: Option<&'a str>, pub fresh: &'a [u8], pub fresh_sig: &'a str }
+
+/// freshness.json, checked: signed by the freshness key, for pavilion-node, for exactly `meta` (version and the SHA-256
+/// of its bytes), lasting at most 90 days, current, and not older than the newest this machine has seen.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Freshness { pub issued_at: u64, pub expires_at: u64, pub expires_text: String }
+pub fn check_freshness(fresh: &[u8], sig: &str, fk: &PublicKey, meta: &[u8], version: Version, seen_issued_at: u64, now_s: u64) -> Result<Freshness, String> {
+    use sha2::{Digest, Sha256};
+    if fresh.len() > MAX_SMALL { return Err("freshness.json is too long".into()); }
+    minisign::verify(fk, fresh, sig).map_err(|e| format!("freshness.json refused: {e}"))?;
+    let f: Value = serde_json::from_slice(fresh).map_err(|_| "freshness.json isn't JSON")?;
+    if f["v"] != 1 || f["product"] != "pavilion-node" { return Err("freshness.json isn't for pavilion-node".into()); }
+    if f["release_version"].as_str().and_then(parse_version) != Some(version) { return Err(format!("freshness.json is for another release than {}", version_text(version))); }
+    let sha: String = Sha256::digest(meta).iter().map(|b| format!("{b:02x}")).collect();
+    if f["release_sha256"].as_str() != Some(sha.as_str()) { return Err("freshness.json is for another release.json (its SHA-256 differs)".into()); }
+    let issued_at = f["issued_at"].as_str().and_then(parse_time).ok_or("freshness.json's issued_at is an ISO 8601 time in UTC")?;
+    let expires_text = f["expires_at"].as_str().unwrap_or_default();
+    let expires_at = parse_time(expires_text).ok_or("freshness.json's expires_at is an ISO 8601 time in UTC")?;
+    if expires_at <= issued_at || expires_at - issued_at > MAX_LIFE_S { return Err("freshness.json's lifetime is wrong (at most 90 days)".into()); }
+    if now_s >= expires_at { return Err(format!("freshness.json expired on {expires_text} (it is signed again every month; an old one isn't trusted)")); }
+    if issued_at > now_s + CLOCK_SLACK_S { return Err("freshness.json was issued in the future (check this computer's clock)".into()); }
+    if issued_at < seen_issued_at { return Err("freshness.json is older than one this machine has already seen: refused as a replay".into()); }
+    Ok(Freshness { issued_at, expires_at, expires_text: expires_text.into() })
+}
+
+/// Checks everything fetched, in order: release.json's signature, its fields, freshness.json, replay, this platform's
+/// file. Ok: what it offers for this platform (newer or not is the caller's question).
+pub fn check_update(got: &Fetched, trust: &Trust, seen: Option<Seen>, now_s: u64, platform: &str) -> Result<Release, String> {
+    let meta = got.meta;
     if meta.len() > MAX_META { return Err("the release metadata is too long".into()); }
-    minisign::verify(pk, meta, sig).map_err(|e| format!("release metadata refused: {e}"))?;
+    if got.sig.is_some_and(|s| s.len() > MAX_SMALL) || got.minisig.is_some_and(|s| s.len() > MAX_SMALL) { return Err("the release signature is too long".into()); }
+    let signer = release_keys::verify_release(&trust.release, meta, got.sig, got.minisig).map_err(|e| format!("release metadata refused: {e}"))?;
     let m: Value = serde_json::from_slice(meta).map_err(|_| "the release metadata isn't JSON")?;
     if m["v"] != 1 || m["product"] != "pavilion-node" { return Err("the signed metadata isn't for pavilion-node".into()); }
     let version = m["version"].as_str().and_then(parse_version).ok_or("the release has no version")?;
     let min_version = m["min_version"].as_str().and_then(parse_version).ok_or("the release has no minimum version")?;
     if min_version > version { return Err("the release's minimum version is above the release itself".into()); }
     let issued_at = m["issued_at"].as_str().and_then(parse_time).ok_or("issued_at is an ISO 8601 time in UTC")?;
-    let expires_at = m["expires_at"].as_str().and_then(parse_time).ok_or("expires_at is an ISO 8601 time in UTC")?;
-    if expires_at <= issued_at || expires_at - issued_at > MAX_LIFE_S { return Err("the release metadata's lifetime is wrong".into()); }
-    if now_s >= expires_at { return Err(format!("the release metadata expired on {} (it is signed again every month; an old one isn't trusted)", m["expires_at"].as_str().unwrap_or(""))); }
-    if issued_at > now_s + 3600 { return Err("the release metadata was issued in the future (check this computer's clock)".into()); }
+    if issued_at > now_s + CLOCK_SLACK_S { return Err("the release metadata was issued in the future (check this computer's clock)".into()); }
+    // No longer needed (freshness bounds time), but honoured when an older release.json has one.
+    let own_expiry = match m.get("expires_at") {
+        None => None,
+        Some(e) => {
+            let t = e.as_str().and_then(parse_time).ok_or("expires_at is an ISO 8601 time in UTC")?;
+            if t <= issued_at || t - issued_at > MAX_LIFE_S { return Err("the release metadata's lifetime is wrong".into()); }
+            if now_s >= t { return Err(format!("the release metadata expired on {}", e.as_str().unwrap_or_default())); }
+            Some((t, e.as_str().unwrap_or_default().to_string()))
+        }
+    };
+    let fresh = check_freshness(got.fresh, got.fresh_sig, &trust.freshness, meta, version, seen.map_or(0, |s| s.fresh_issued_at), now_s)?;
     if let Some(s) = seen {
         if issued_at < s.issued_at || version < s.version { return Err(format!("this is older than release metadata this machine has already seen ({}): refused as a replay", version_text(s.version))); }
     }
+    let (expires_at, expires_text) = match own_expiry { Some((t, text)) if t < fresh.expires_at => (t, text), _ => (fresh.expires_at, fresh.expires_text.clone()) };
     let base = m["base_url"].as_str().unwrap_or_default();
     let local = cfg!(debug_assertions) && (base.starts_with("http://127.0.0.1:") || base.starts_with("http://localhost:"));
     if !(base.starts_with("https://") || local) || !base.ends_with('/') || base.len() > 300 { return Err("base_url is an https address ending in /".into()); }
@@ -119,7 +189,7 @@ pub fn check_release(meta: &[u8], sig: &str, pk: &PublicKey, seen: Option<Seen>,
     let sha256 = f["sha256"].as_str().unwrap_or_default().to_string();
     if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) { return Err("the file's sha256 is 64 lowercase hex characters".into()); }
     let size = f["size"].as_u64().filter(|s| *s > 0 && *s <= MAX_FILE).ok_or("the file's size is missing or too big")?;
-    Ok(Release { version, min_version, issued_at, expires_at, url: format!("{base}{name}"), sha256, size, name: name.into() })
+    Ok(Release { version, min_version, issued_at, expires_at, expires_text, fresh_issued_at: fresh.issued_at, signer, url: format!("{base}{name}"), sha256, size, name: name.into() })
 }
 
 /* ================================================================ what this machine has seen and said */
@@ -127,9 +197,11 @@ pub fn check_release(meta: &[u8], sig: &str, pk: &PublicKey, seen: Option<Seen>,
 fn seen_path() -> PathBuf { state::dir().join("release-seen.json") }
 fn load_seen() -> Option<Seen> {
     let v: Value = serde_json::from_slice(&std::fs::read(seen_path()).ok()?).ok()?;
-    Some(Seen { version: parse_version(v["version"].as_str()?)?, issued_at: v["issued_at"].as_u64()? })
+    Some(Seen { version: parse_version(v["version"].as_str()?)?, issued_at: v["issued_at"].as_u64()?, fresh_issued_at: v["fresh_issued_at"].as_u64().unwrap_or(0) })
 }
-fn save_seen(s: Seen) { let _ = state::write_private(&seen_path(), json!({ "version": version_text(s.version), "issued_at": s.issued_at }).to_string().as_bytes()); }
+fn save_seen(s: Seen) {
+    let _ = state::write_private(&seen_path(), json!({ "version": version_text(s.version), "issued_at": s.issued_at, "fresh_issued_at": s.fresh_issued_at }).to_string().as_bytes());
+}
 
 static STATUS: std::sync::Mutex<Option<Value>> = std::sync::Mutex::new(None);
 fn set_status(v: Value) { *STATUS.lock().unwrap_or_else(|p| p.into_inner()) = Some(v); }
@@ -140,6 +212,7 @@ pub fn status() -> Value {
     s["level"] = json!(l.word());
     s["on"] = json!(l >= Level::NodeOnly && platform().is_some());
     if let Some(p) = problem { s["problem"] = json!(p); }
+    crate::rollback::status_fields(&mut s);
     s
 }
 
@@ -148,12 +221,13 @@ static JOBS: AtomicUsize = AtomicUsize::new(0);
 pub fn set_jobs(n: usize) { JOBS.store(n, Ordering::Relaxed); }
 fn idle() -> bool { JOBS.load(Ordering::Relaxed) == 0 && crate::roles::memory_mib() == 0 && !crate::media::busy() }
 
-fn release_key() -> PublicKey {
-    // Development builds only may check against another key (the e2e test's); a release trusts only ours.
-    if cfg!(debug_assertions) {
-        if let Ok(p) = std::env::var("PAVILION_RELEASE_KEY") { if let Ok(k) = std::fs::read_to_string(p).map_err(|e| e.to_string()).and_then(|t| minisign::parse_public_key(&t)) { return k; } }
-    }
-    minisign::parse_public_key(include_str!("../release/minisign.pub")).expect("the release key built in")
+/// The keys built into this binary. Development builds only may check against others (scripts/test-release-signing.sh
+/// sets PAVILION_RELEASE_KEYS and PAVILION_FRESHNESS_KEY); a release build trusts only ours.
+fn trust() -> Result<Trust, String> {
+    let dev = |name: &str| cfg!(debug_assertions).then(|| std::env::var(name).ok()).flatten().map(|p| std::fs::read_to_string(&p).map_err(|e| format!("{name}: {e}")));
+    let release = match dev("PAVILION_RELEASE_KEYS") { Some(t) => release_keys::parse_keys(&t?)?, None => release_keys::parse_keys(include_str!("../release/release-keys.json"))? };
+    let freshness = match dev("PAVILION_FRESHNESS_KEY") { Some(t) => minisign::parse_public_key(&t?)?, None => minisign::parse_public_key(include_str!("../release/freshness.pub"))? };
+    Ok(Trust { release, freshness })
 }
 fn metadata_url() -> String {
     state::config()["release_url"].as_str().filter(|u| u.starts_with("https://") || (cfg!(debug_assertions) && u.starts_with("http://127.0.0.1:"))).unwrap_or(DEFAULT_URL).to_string()
@@ -162,28 +236,74 @@ fn now_s() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_
 fn http() -> Result<reqwest::Client, String> {
     reqwest::Client::builder().redirect(reqwest::redirect::Policy::limited(5)).connect_timeout(Duration::from_secs(15)).timeout(Duration::from_secs(600)).build().map_err(|e| e.to_string())
 }
-async fn get_small(c: &reqwest::Client, url: &str) -> Result<Vec<u8>, String> {
-    let r = c.get(url).send().await.map_err(|e| format!("couldn't reach {url}: {e}"))?;
+/// A small file, read up to `max` bytes; Ok(None) when it isn't there (404), so a missing signature of one kind is fine.
+async fn get_small(c: &reqwest::Client, url: &str, max: usize) -> Result<Option<Vec<u8>>, String> {
+    let mut r = c.get(url).send().await.map_err(|e| format!("couldn't reach {url}: {e}"))?;
+    if r.status() == reqwest::StatusCode::NOT_FOUND { return Ok(None); }
     if !r.status().is_success() { return Err(format!("{url} answered {}", r.status())); }
-    if r.content_length().unwrap_or(0) > MAX_META as u64 { return Err(format!("{url} is too long")); }
-    let b = r.bytes().await.map_err(|e| e.to_string())?;
-    if b.len() > MAX_META { return Err(format!("{url} is too long")); }
-    Ok(b.to_vec())
+    if r.content_length().unwrap_or(0) > max as u64 { return Err(format!("{url} is too long")); }
+    // Read in chunks and stop at the limit, whatever the length header said.
+    let mut b = Vec::new();
+    while let Some(chunk) = r.chunk().await.map_err(|e| e.to_string())? {
+        if b.len() + chunk.len() > max { return Err(format!("{url} is too long")); }
+        b.extend_from_slice(&chunk);
+    }
+    Ok(Some(b))
 }
+async fn get_required(c: &reqwest::Client, url: &str, max: usize) -> Result<Vec<u8>, String> { get_small(c, url, max).await?.ok_or_else(|| format!("{url} isn't there (404)")) }
+fn text(b: Vec<u8>, what: &str) -> Result<String, String> { String::from_utf8(b).map_err(|_| format!("{what} isn't text")) }
 
-/// Fetches and checks the release metadata. Ok(Some) when it offers a newer version than this one.
+/// Fetches and checks the release metadata and its freshness. Ok(Some) when it offers a newer version than this one.
 pub async fn check() -> Result<Option<Release>, String> {
     let platform = platform().ok_or("self-update isn't built for this system yet (re-run the install line)")?;
-    let c = http()?;
-    let url = metadata_url();
-    let meta = get_small(&c, &url).await?;
-    let sig = String::from_utf8(get_small(&c, &format!("{url}.minisig")).await?).map_err(|_| "the signature isn't text")?;
-    let r = check_release(&meta, &sig, &release_key(), load_seen(), now_s(), platform)?;
-    save_seen(Seen { version: r.version, issued_at: r.issued_at });
+    let r = fetch_checked(platform).await?;
+    save_seen(Seen { version: r.version, issued_at: r.issued_at, fresh_issued_at: r.fresh_issued_at });
     let cur = current();
     set_status(json!({ "current": version_text(cur), "latest": version_text(r.version), "min_version": version_text(r.min_version), "below_minimum": cur < r.min_version,
-        "checked_at": now_s(), "error": null }));
-    Ok((r.version > cur).then_some(r))
+        "signed_by": r.signer, "current_until": r.expires_text, "checked_at": now_s(), "error": null }));
+    // A release rolled back on this machine isn't installed again; a newer one is (rollback.rs).
+    Ok((r.version > cur && !crate::rollback::is_bad(&state::dir(), r.version)).then_some(r))
+}
+
+/// The newest release's metadata and freshness, fetched and checked for `platform` (not saved as seen).
+async fn fetch_checked(platform: &str) -> Result<Release, String> {
+    let trust = trust()?;
+    let c = http()?;
+    let url = metadata_url();
+    // freshness.json sits beside release.json (both on the latest release).
+    let fresh_url = format!("{}/freshness.json", url.rsplit_once('/').map_or(url.as_str(), |(d, _)| d));
+    let meta = get_required(&c, &url, MAX_META).await?;
+    let sig = get_small(&c, &format!("{url}.sig"), MAX_SMALL).await?;
+    let minisig = get_small(&c, &format!("{url}.minisig"), MAX_SMALL).await?.map(|b| text(b, "release.json.minisig")).transpose()?;
+    let fresh = get_required(&c, &fresh_url, MAX_SMALL).await?;
+    let fresh_sig = text(get_required(&c, &format!("{fresh_url}.minisig"), MAX_SMALL).await?, "freshness.json.minisig")?;
+    let got = Fetched { meta: &meta, sig: sig.as_deref(), minisig: minisig.as_deref(), fresh: &fresh, fresh_sig: &fresh_sig };
+    check_update(&got, &trust, load_seen(), now_s(), platform)
+}
+
+/// The signed node binary for another computer (`pavilion-node add ssh`): the newest release for `platform`, checked
+/// exactly as an update is (signatures, freshness, the file's SHA-256 and size), unpacked in a private temporary folder
+/// that is removed again. Only `linux-*`: a Mac joins with the app on the Mac itself.
+pub async fn binary_for(platform: &str) -> Result<(Version, Vec<u8>), String> {
+    if !platform.starts_with("linux-") { return Err(format!("no single binary for {platform}")); }
+    let r = fetch_checked(platform).await?;
+    let work = std::env::temp_dir().join(format!("pavilion-add-ssh-{}-{}", std::process::id(), now_s()));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(work.join("x")).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o700)); }
+    let res = (async {
+        let archive = work.join(&r.name);
+        download(&r, &archive).await?;
+        let x = work.join("x");
+        run("tar", &["-xzf".as_ref(), archive.as_os_str(), "-C".as_ref(), x.as_os_str(), "pavilion-node".as_ref()])?;
+        let b = x.join("pavilion-node");
+        let md = std::fs::symlink_metadata(&b).map_err(|_| "the release has no pavilion-node".to_string())?;
+        if !md.is_file() || md.len() > MAX_FILE { return Err("the release's pavilion-node isn't a plain file".to_string()); }
+        std::fs::read(&b).map_err(|e| e.to_string())
+    }).await;
+    let _ = std::fs::remove_dir_all(&work);
+    Ok((r.version, res?))
 }
 
 /* ================================================================ download, check, swap, start again */
@@ -212,7 +332,7 @@ fn run(cmd: &str, args: &[&std::ffi::OsStr]) -> Result<String, String> {
     if !o.status.success() { return Err(format!("{cmd} failed: {}", String::from_utf8_lossy(&o.stderr).trim().chars().take(300).collect::<String>())); }
     Ok(String::from_utf8_lossy(&o.stdout).to_string())
 }
-fn says_version(bin: &Path, v: Version) -> Result<(), String> {
+pub(crate) fn says_version(bin: &Path, v: Version) -> Result<(), String> {
     let out = run(bin.to_str().ok_or("a path that isn't text")?, &["version".as_ref()])?;
     if out.trim() != format!("pavilion-node {}", version_text(v)) { return Err(format!("the new binary says {:?}, not {}", out.trim(), version_text(v))); }
     Ok(())
@@ -254,20 +374,30 @@ fn install_app(r: &Release, exe: &Path, archive: &Path, x: &Path) -> Result<Path
     let old = parent.join(".Pavilion Node.app.old");
     let _ = std::fs::remove_dir_all(&staged);
     run("ditto", &[new_app.as_os_str(), staged.as_os_str()])?;
-    // Signed by our Developer ID (Yumankind OU, team 69255896D3), not merely signed: any valid or ad-hoc signature passes a
-    // plain --verify. The SHA-256 in the signed metadata already pins the archive; this is the second lock.
-    let checked = run("codesign", &["--verify".as_ref(), "--deep".as_ref(), "--strict".as_ref(), format!("-R={}", MAC_REQUIREMENT).as_ref(), staged.as_os_str()])
-        .map_err(|e| format!("Pavilion Node.app isn't signed by Yumankind's Developer ID: {e}"))
-        .and_then(|_| says_version(&staged.join("Contents/MacOS/pavilion-node"), r.version));
+    let checked = mac_signed(&staged).and_then(|_| says_version(&staged.join("Contents/MacOS/pavilion-node"), r.version));
     if let Err(e) = checked { let _ = std::fs::remove_dir_all(&staged); return Err(e); }
-    swap(&staged, &app)?;
+    // The app running now is kept, whole, in the state folder before anything changes (rollback.rs).
+    let name = app.file_name().ok_or("the app has no name")?.to_string_lossy().to_string();
+    if let Err(e) = crate::rollback::begin(&state::dir(), crate::rollback::Kind::App, parent, &[name], current(), r.version, r.min_version) {
+        let _ = std::fs::remove_dir_all(&staged); return Err(e);
+    }
+    if let Err(e) = swap(&staged, &app) { crate::rollback::abandon(&state::dir()); let _ = std::fs::remove_dir_all(&staged); return Err(e); }
+    // `staged` is the old app now; its copy is in the state folder. Also gone: the `.old` an earlier version kept here.
+    let _ = std::fs::remove_dir_all(&staged);
     let _ = std::fs::remove_dir_all(&old);
-    let _ = std::fs::rename(&staged, &old);
     Ok(app.join("Contents/MacOS/pavilion-node"))
 }
 
+/// Signed by our Developer ID (Yumankind OU, team 69255896D3), not merely signed: any valid or ad-hoc signature passes a
+/// plain --verify. The SHA-256 in the signed metadata already pins the archive; this is the second lock. The same check
+/// runs on a kept app before a rollback puts it back (rollback.rs).
+pub(crate) fn mac_signed(app: &Path) -> Result<(), String> {
+    run("codesign", &["--verify".as_ref(), "--deep".as_ref(), "--strict".as_ref(), format!("-R={}", MAC_REQUIREMENT).as_ref(), app.as_os_str()])
+        .map(|_| ()).map_err(|e| format!("Pavilion Node.app isn't signed by Yumankind's Developer ID: {e}"))
+}
+
 #[cfg(target_os = "macos")]
-fn swap(a: &Path, b: &Path) -> Result<(), String> {
+pub(crate) fn swap(a: &Path, b: &Path) -> Result<(), String> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     let (ca, cb) = (CString::new(a.as_os_str().as_bytes()).map_err(|e| e.to_string())?, CString::new(b.as_os_str().as_bytes()).map_err(|e| e.to_string())?);
@@ -275,7 +405,7 @@ fn swap(a: &Path, b: &Path) -> Result<(), String> {
     Ok(())
 }
 #[cfg(not(target_os = "macos"))]
-fn swap(_a: &Path, _b: &Path) -> Result<(), String> { Err("an app swap is for macOS".into()) }
+pub(crate) fn swap(_a: &Path, _b: &Path) -> Result<(), String> { Err("an app swap is for macOS".into()) }
 
 fn install_binary(r: &Release, exe: &Path, archive: &Path, x: &Path) -> Result<PathBuf, String> {
     run("tar", &["-xzf".as_ref(), archive.as_os_str(), "-C".as_ref(), x.as_os_str()])?;
@@ -291,25 +421,41 @@ fn install_binary(r: &Release, exe: &Path, archive: &Path, x: &Path) -> Result<P
         let n = e.file_name().to_string_lossy().to_string();
         if n.starts_with("pavilion-screen-linux-") && dir.join(&n).is_file() { pairs.push((e.path(), dir.join(n))); }
     }
-    for (from, to) in pairs {
+    // Staged first, all of them, so a write that fails changes nothing.
+    let mut staged = Vec::new();
+    for (from, to) in &pairs {
         let name = to.file_name().ok_or("no name")?.to_string_lossy().to_string();
-        let staged = dir.join(format!(".{name}.new"));
-        let old = dir.join(format!(".{name}.old"));
+        let st = dir.join(format!(".{name}.new"));
         // Whatever is at the staged name goes first (a link left there would have the copy written through it).
-        let _ = std::fs::remove_file(&staged);
-        std::fs::copy(&from, &staged).map_err(|e| format!("can't write {} ({e}); re-run the install line", dir.display()))?;
+        let _ = std::fs::remove_file(&st);
+        let ready = std::fs::copy(from, &st).map(|_| ()).map_err(|e| format!("can't write {} ({e}); re-run the install line", dir.display()));
         #[cfg(unix)]
-        { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?; }
-        let _ = std::fs::remove_file(&old);
-        let _ = std::fs::hard_link(&to, &old);
-        std::fs::rename(&staged, &to).map_err(|e| format!("couldn't put the new {name} in place: {e}"))?; // one atomic step
+        let ready = ready.and_then(|_| { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&st, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string()) });
+        staged.push((st, to.clone(), name));
+        if let Err(e) = ready { for (st, _, _) in &staged { let _ = std::fs::remove_file(st); } return Err(e); }
+    }
+    // The binaries running now are kept in the state folder before anything changes (rollback.rs).
+    let names: Vec<String> = staged.iter().map(|(_, _, n)| n.clone()).collect();
+    if let Err(e) = crate::rollback::begin(&state::dir(), crate::rollback::Kind::Binary, dir, &names, current(), r.version, r.min_version) {
+        for (st, _, _) in &staged { let _ = std::fs::remove_file(st); }
+        return Err(e);
+    }
+    for (i, (st, to, name)) in staged.iter().enumerate() {
+        if let Err(e) = std::fs::rename(st, to) { // one atomic step each
+            for (st, _, _) in &staged { let _ = std::fs::remove_file(st); }
+            // Nothing swapped yet: nothing on trial. Part swapped: the trial stays, so a broken start rolls back.
+            if i == 0 { crate::rollback::abandon(&state::dir()); }
+            return Err(format!("couldn't put the new {name} in place: {e}"));
+        }
+        let _ = std::fs::remove_file(dir.join(format!(".{name}.old"))); // what an earlier version kept here
     }
     Ok(exe.to_path_buf())
 }
 
 /// Starts the new binary in this process's place, with the same arguments (and so the same run lock, released by the
-/// exec). If that fails, the process ends and its service manager starts it again.
-fn restart(bin: &Path) -> ! {
+/// exec). If that fails, the process ends and its service manager starts it again. A rollback starts the previous one
+/// the same way (rollback.rs).
+pub(crate) fn restart(bin: &Path) -> ! {
     eprintln!("update: starting {} again", bin.display());
     #[cfg(unix)]
     {
@@ -384,10 +530,17 @@ pub async fn cli(args: &[String]) -> anyhow::Result<()> {
     let (lvl, problem) = level();
     println!("pavilion-node {} · updates: {}{}", env!("CARGO_PKG_VERSION"), lvl.word(), problem.map(|p| format!(" ({p})")).unwrap_or_default());
     let r = match check().await.map_err(|e| anyhow::anyhow!(e))? {
-        None => { println!("Up to date."); return Ok(()); }
+        None => {
+            let s = status();
+            if let Some(h) = s["held_back"].as_object() {
+                println!("{} was rolled back on this machine ({}); it isn't installed again, only a newer release is.", h["version"].as_str().unwrap_or("?"), h["why"].as_str().unwrap_or("?"));
+            }
+            println!("Up to date: the latest is {} (release.json signed by release key {}, freshness current until {}).", s["latest"].as_str().unwrap_or("?"), s["signed_by"].as_str().unwrap_or("?"), s["current_until"].as_str().unwrap_or("?"));
+            return Ok(());
+        }
         Some(r) => r,
     };
-    println!("pavilion-node {} is out (signed by the release key, metadata good until {}).", version_text(r.version), r.expires_at);
+    println!("pavilion-node {} is out (signed by release key {}, current until {}).", version_text(r.version), r.signer, r.expires_text);
     if args.first().map(String::as_str) == Some("--check") { return Ok(()); }
     let bin = install(&r).await.map_err(|e| anyhow::anyhow!(e))?;
     println!("Installed {}. If the node runs as a service, it starts the new version the next time it starts (pavilion-node service install restarts it now).", bin.display());
@@ -398,14 +551,50 @@ pub async fn cli(args: &[String]) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use crate::minisign::tests::{keypair, sign};
+    use crate::release_keys::tests::{ed25519, ed25519_envelope, es256, es256_envelope, minisign_entry};
+    use ed25519_dalek::SigningKey;
 
     const NOW: u64 = 1_795_000_000; // 2026-11-18
-    fn meta(version: &str, min: &str, issued: &str, expires: &str) -> Vec<u8> {
-        json!({ "v": 1, "product": "pavilion-node", "version": version, "min_version": min, "issued_at": issued, "expires_at": expires,
+    const ISSUED: &str = "2026-11-17T00:00:00Z";
+    const FRESH_UNTIL: &str = "2027-02-10T00:00:00Z"; // 85 days on
+    const PLATFORM: &str = "linux-x86_64";
+
+    fn meta_with(version: &str, min: &str, issued: &str, expires: Option<&str>) -> Vec<u8> {
+        let mut m = json!({ "v": 1, "product": "pavilion-node", "version": version, "min_version": min, "issued_at": issued,
             "base_url": "https://github.com/Yumankind/pavilion-node/releases/download/v0.3.0/",
             "files": { "macos": { "name": "pavilion-node-0.3.0-macos.zip", "sha256": "a".repeat(64), "size": 1000 },
-                       "linux-x86_64": { "name": "pavilion-node-0.3.0-linux-x86_64.tar.gz", "sha256": "b".repeat(64), "size": 2000 } } }).to_string().into_bytes()
+                       "linux-x86_64": { "name": "pavilion-node-0.3.0-linux-x86_64.tar.gz", "sha256": "b".repeat(64), "size": 2000 } } });
+        if let Some(e) = expires { m["expires_at"] = e.into(); }
+        m.to_string().into_bytes()
     }
+    fn meta() -> Vec<u8> { meta_with("0.3.0", "0.2.0", ISSUED, None) }
+
+    /// A node's trust in the test: a software YubiKey of each kind, the transition minisign key, and a freshness key.
+    struct World { es: ring::signature::EcdsaKeyPair, es_id: String, ed: SigningKey, ed_id: String, msk: SigningKey, mpk: PublicKey, fsk: SigningKey, fpk: PublicKey, trust: Trust }
+    fn world() -> World {
+        let (es, e1) = es256();
+        let (ed, e2) = ed25519(3);
+        let (msk, mpk, _) = keypair();
+        let fsk = SigningKey::from_bytes(&[11u8; 32]);
+        let fpk = PublicKey { key_id: [0x11; 8], key: fsk.verifying_key().to_bytes() };
+        let release = release_keys::parse_keys(&Value::Array(vec![e1.clone(), e2.clone(), minisign_entry()]).to_string()).unwrap();
+        World { es, es_id: e1["id"].as_str().unwrap().into(), ed, ed_id: e2["id"].as_str().unwrap().into(), msk, mpk, fsk, fpk: fpk.clone(), trust: Trust { release, freshness: fpk } }
+    }
+    fn fresh_json(meta: &[u8], version: &str, issued: &str, expires: &str) -> Vec<u8> {
+        use sha2::{Digest, Sha256};
+        let sha: String = Sha256::digest(meta).iter().map(|b| format!("{b:02x}")).collect();
+        json!({ "v": 1, "product": "pavilion-node", "release_version": version, "release_sha256": sha, "issued_at": issued, "expires_at": expires }).to_string().into_bytes()
+    }
+    /// freshness.json for `meta` and its signature by the freshness key.
+    fn fresh_for(w: &World, meta: &[u8]) -> (Vec<u8>, String) {
+        let f = fresh_json(meta, "0.3.0", ISSUED, FRESH_UNTIL);
+        let s = sign(&w.fsk, w.fpk.key_id, &f, true, "pavilion-node 0.3.0 freshness");
+        (f, s)
+    }
+    fn check(w: &World, meta: &[u8], sig: Option<&[u8]>, minisig: Option<&str>, fresh: &(Vec<u8>, String), seen: Option<Seen>) -> Result<Release, String> {
+        check_update(&Fetched { meta, sig, minisig, fresh: &fresh.0, fresh_sig: &fresh.1 }, &w.trust, seen, NOW, PLATFORM)
+    }
+    fn minisig(w: &World, meta: &[u8]) -> String { sign(&w.msk, w.mpk.key_id, meta, true, "pavilion-node 0.3.0 release metadata") }
 
     #[test]
     fn times_and_versions() {
@@ -422,42 +611,143 @@ mod tests {
     }
 
     #[test]
-    fn good_metadata_is_read_and_bad_metadata_refused() {
-        let (sk, pk, _) = keypair();
-        let m = meta("0.3.0", "0.2.0", "2026-11-17T00:00:00Z", "2026-12-17T00:00:00Z");
-        let s = sign(&sk, pk.key_id, &m, true, "pavilion-node 0.3.0 release metadata");
-        let r = check_release(&m, &s, &pk, None, NOW, "linux-x86_64").unwrap();
-        assert_eq!((r.version, r.min_version, r.size), ((0, 3, 0), (0, 2, 0), 2000));
-        assert_eq!(r.url, "https://github.com/Yumankind/pavilion-node/releases/download/v0.3.0/pavilion-node-0.3.0-linux-x86_64.tar.gz");
-        // Changed after signing (a bigger version, another hash): refused.
-        let mut forged = m.clone(); let i = forged.windows(5).position(|w| w == b"0.3.0").unwrap(); forged[i + 2] = b'9';
-        assert!(check_release(&forged, &s, &pk, None, NOW, "linux-x86_64").unwrap_err().contains("refused"));
-        // Signed by another key.
-        let other = ed25519_dalek::SigningKey::from_bytes(&[42; 32]);
-        assert!(check_release(&m, &sign(&other, pk.key_id, &m, true, "x"), &pk, None, NOW, "linux-x86_64").is_err());
-        // No file for this platform.
-        assert!(check_release(&m, &s, &pk, None, NOW, "linux-aarch64").unwrap_err().contains("no file"));
+    fn the_keys_built_in_are_ours() {
+        let t = trust().unwrap();
+        assert!(t.release.iter().any(|k| k.id == "AD38F9D8AFA16DC5" && k.alg == release_keys::Alg::Minisign), "the minisign release key is still trusted (transition)");
+        assert_eq!(t.freshness.id_hex(), "FAB367A9C29D4DF9");
     }
 
     #[test]
-    fn expiry_and_replay_are_refused() {
-        let (sk, pk, _) = keypair();
-        let m = meta("0.3.0", "0.2.0", "2026-10-01T00:00:00Z", "2026-10-31T00:00:00Z");
-        let s = sign(&sk, pk.key_id, &m, false, "t");
-        assert!(check_release(&m, &s, &pk, None, NOW, "macos").unwrap_err().contains("expired"));
-        // Valid metadata, but older than what this machine has seen: an old signed release replayed.
-        let m = meta("0.3.0", "0.2.0", "2026-11-17T00:00:00Z", "2026-12-17T00:00:00Z");
-        let s = sign(&sk, pk.key_id, &m, false, "t");
-        assert!(check_release(&m, &s, &pk, Some(Seen { version: (0, 3, 1), issued_at: 1_794_000_000 }), NOW, "macos").unwrap_err().contains("replay"));
-        assert!(check_release(&m, &s, &pk, Some(Seen { version: (0, 3, 0), issued_at: NOW }), NOW, "macos").unwrap_err().contains("replay"));
-        assert!(check_release(&m, &s, &pk, Some(Seen { version: (0, 3, 0), issued_at: 1_795_000_000 - 86_400 * 2 }), NOW, "macos").is_ok());
-        // A lifetime over 90 days, a minimum above the version, or a plain-http base: refused.
-        let m = meta("0.3.0", "0.2.0", "2026-11-17T00:00:00Z", "2027-06-17T00:00:00Z");
-        assert!(check_release(&m, &sign(&sk, pk.key_id, &m, true, "t"), &pk, None, NOW, "macos").unwrap_err().contains("lifetime"));
-        let m = meta("0.3.0", "0.4.0", "2026-11-17T00:00:00Z", "2026-12-17T00:00:00Z");
-        assert!(check_release(&m, &sign(&sk, pk.key_id, &m, true, "t"), &pk, None, NOW, "macos").unwrap_err().contains("minimum"));
-        let m = String::from_utf8(meta("0.3.0", "0.2.0", "2026-11-17T00:00:00Z", "2026-12-17T00:00:00Z")).unwrap().replace("https://github.com", "http://github.com").into_bytes();
-        assert!(check_release(&m, &sign(&sk, pk.key_id, &m, true, "t"), &pk, None, NOW, "macos").unwrap_err().contains("https"));
+    fn each_release_signer_works_with_current_freshness() {
+        let w = world();
+        let m = meta();
+        let f = fresh_for(&w, &m);
+        // The YubiKey, P-256.
+        let r = check(&w, &m, Some(&es256_envelope(&w.es, &m)[..]), None, &f, None).unwrap();
+        assert_eq!((r.version, r.min_version, r.size, r.signer.as_str()), ((0, 3, 0), (0, 2, 0), 2000, w.es_id.as_str()));
+        assert_eq!(r.url, "https://github.com/Yumankind/pavilion-node/releases/download/v0.3.0/pavilion-node-0.3.0-linux-x86_64.tar.gz");
+        assert_eq!((r.expires_at, r.expires_text.as_str(), r.fresh_issued_at), (parse_time(FRESH_UNTIL).unwrap(), FRESH_UNTIL, parse_time(ISSUED).unwrap()));
+        // The YubiKey, Ed25519.
+        assert_eq!(check(&w, &m, Some(&ed25519_envelope(&w.ed, &m)[..]), None, &f, None).unwrap().signer, w.ed_id);
+        // The minisign release key, during the transition.
+        assert_eq!(check(&w, &m, None, Some(&minisig(&w, &m)), &f, None).unwrap().signer, w.mpk.id_hex());
+        // Changed after signing (a bigger version): refused, whoever signed.
+        let mut forged = m.clone(); let i = forged.windows(5).position(|x| x == b"0.3.0").unwrap(); forged[i + 2] = b'9';
+        let ff = fresh_for(&w, &forged);
+        assert!(check(&w, &forged, Some(&es256_envelope(&w.es, &m)[..]), None, &ff, None).unwrap_err().contains("release metadata refused"));
+        assert!(check(&w, &forged, None, Some(&minisig(&w, &m)), &ff, None).unwrap_err().contains("release metadata refused"));
+        // No signature at all.
+        assert!(check(&w, &m, None, None, &f, None).unwrap_err().contains("no signature"));
+        // No file for this platform.
+        assert!(check_update(&Fetched { meta: &m, sig: None, minisig: Some(&minisig(&w, &m)), fresh: &f.0, fresh_sig: &f.1 }, &w.trust, None, NOW, "linux-aarch64").unwrap_err().contains("no file"));
+    }
+
+    #[test]
+    fn release_json_needs_no_expiry_but_one_it_has_counts() {
+        let w = world();
+        // A sooner expiry in release.json wins over freshness.json's.
+        let m = meta_with("0.3.0", "0.2.0", ISSUED, Some("2026-12-17T00:00:00Z"));
+        let r = check(&w, &m, None, Some(&minisig(&w, &m)), &fresh_for(&w, &m), None).unwrap();
+        assert_eq!(r.expires_text, "2026-12-17T00:00:00Z");
+        // Expired, or a lifetime over 90 days: refused even with current freshness.
+        let m = meta_with("0.3.0", "0.2.0", "2026-10-01T00:00:00Z", Some("2026-10-31T00:00:00Z"));
+        assert!(check(&w, &m, None, Some(&minisig(&w, &m)), &fresh_for(&w, &m), None).unwrap_err().contains("expired"));
+        let m = meta_with("0.3.0", "0.2.0", ISSUED, Some("2027-06-17T00:00:00Z"));
+        assert!(check(&w, &m, None, Some(&minisig(&w, &m)), &fresh_for(&w, &m), None).unwrap_err().contains("lifetime"));
+        // A minimum above the version, a plain-http base, a release issued in the future.
+        let m = meta_with("0.3.0", "0.4.0", ISSUED, None);
+        assert!(check(&w, &m, None, Some(&minisig(&w, &m)), &fresh_for(&w, &m), None).unwrap_err().contains("minimum"));
+        let m = String::from_utf8(meta()).unwrap().replace("https://github.com", "http://github.com").into_bytes();
+        assert!(check(&w, &m, None, Some(&minisig(&w, &m)), &fresh_for(&w, &m), None).unwrap_err().contains("https"));
+        let m = meta_with("0.3.0", "0.2.0", "2026-12-01T00:00:00Z", None);
+        assert!(check(&w, &m, None, Some(&minisig(&w, &m)), &fresh_for(&w, &m), None).unwrap_err().contains("future"));
+    }
+
+    #[test]
+    fn freshness_is_required_and_every_rule_holds() {
+        let w = world();
+        let m = meta();
+        let sig = es256_envelope(&w.es, &m);
+        let signed = |f: Vec<u8>| { let s = sign(&w.fsk, w.fpk.key_id, &f, true, "t"); (f, s) };
+        let err = |f: (Vec<u8>, String), seen: Option<Seen>| check(&w, &m, Some(&sig[..]), None, &f, seen).unwrap_err();
+        // Expired.
+        assert!(err(signed(fresh_json(&m, "0.3.0", "2026-08-20T00:00:00Z", "2026-11-18T00:00:00Z")), None).contains("expired"));
+        // Issued in the future (more than an hour ahead of this clock).
+        assert!(err(signed(fresh_json(&m, "0.3.0", "2026-11-18T13:00:00Z", "2027-01-18T00:00:00Z")), None).contains("future"));
+        // Over 90 days, or ending before it starts.
+        assert!(err(signed(fresh_json(&m, "0.3.0", ISSUED, "2027-03-01T00:00:00Z")), None).contains("lifetime"));
+        assert!(err(signed(fresh_json(&m, "0.3.0", ISSUED, "2026-11-16T00:00:00Z")), None).contains("lifetime"));
+        // Replay: older than freshness this machine has seen (the same one again is fine).
+        let seen = |t: &str| Some(Seen { version: (0, 3, 0), issued_at: 0, fresh_issued_at: parse_time(t).unwrap() });
+        assert!(err(fresh_for(&w, &m), seen("2026-11-17T00:00:01Z")).contains("replay"));
+        assert!(check(&w, &m, Some(&sig[..]), None, &fresh_for(&w, &m), seen(ISSUED)).is_ok());
+        // For another release.json: other bytes (one space more), or another version.
+        let mut other = m.clone(); other.push(b' ');
+        assert!(err(signed(fresh_json(&other, "0.3.0", ISSUED, FRESH_UNTIL)), None).contains("SHA-256"));
+        assert!(err(signed(fresh_json(&m, "0.3.1", ISSUED, FRESH_UNTIL)), None).contains("another release"));
+        // Signed by another key: a release key (the transition minisign key), or the right key id with another key.
+        let f = fresh_json(&m, "0.3.0", ISSUED, FRESH_UNTIL);
+        assert!(err((f.clone(), sign(&w.msk, w.mpk.key_id, &f, true, "t")), None).contains("freshness.json refused"));
+        assert!(err((f.clone(), sign(&SigningKey::from_bytes(&[12; 32]), w.fpk.key_id, &f, true, "t")), None).contains("freshness.json refused"));
+        // Changed after signing.
+        let (good, s) = fresh_for(&w, &m);
+        let changed = String::from_utf8(good).unwrap().replace(FRESH_UNTIL, "2027-02-14T00:00:00Z").into_bytes();
+        assert!(err((changed, s), None).contains("freshness.json refused"));
+        // Another product, a missing field, not JSON, too long.
+        assert!(err(signed(String::from_utf8(f.clone()).unwrap().replace("\"pavilion-node\"", "\"other\"").into_bytes()), None).contains("isn't for pavilion-node"));
+        let mut v: Value = serde_json::from_slice(&f).unwrap(); v.as_object_mut().unwrap().remove("release_sha256");
+        assert!(err(signed(v.to_string().into_bytes()), None).contains("SHA-256"));
+        assert!(err(signed(b"not json".to_vec()), None).contains("isn't JSON"));
+        assert!(err(signed(vec![b' '; MAX_SMALL + 1]), None).contains("too long"));
+    }
+
+    #[test]
+    fn a_freshness_key_cannot_authorize_a_release() {
+        // Whoever holds the freshness key can sign anything with it; none of it makes a node install.
+        let w = world();
+        let m = meta_with("9.9.9", "0.1.0", ISSUED, None);
+        let f = { let f = fresh_json(&m, "9.9.9", ISSUED, FRESH_UNTIL); let s = sign(&w.fsk, w.fpk.key_id, &f, true, "t"); (f, s) };
+        // release.json signed by the freshness key as a .minisig: under its own key id, and under the release key's id.
+        for key_id in [w.fpk.key_id, w.mpk.key_id] {
+            let forged = sign(&w.fsk, key_id, &m, true, "pavilion-node 9.9.9 release metadata");
+            assert!(check(&w, &m, None, Some(&forged), &f, None).unwrap_err().contains("release metadata refused"));
+        }
+        // As a .sig envelope: there is no envelope kind for a minisign key, and its raw Ed25519 key isn't a release key.
+        use ed25519_dalek::Signer;
+        let raw = w.fsk.verifying_key().to_bytes();
+        let env = json!({ "v": 1, "alg": "Ed25519", "key": release_keys::key_id(&raw), "sig": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, w.fsk.sign(&m).to_bytes()) }).to_string();
+        assert!(check(&w, &m, Some(env.as_bytes()), None, &f, None).unwrap_err().contains("isn't one of this node's release keys"));
+        // freshness.json handed over as release.json: it is signed (by the freshness key), but not by a release key.
+        assert!(check(&w, &f.0, None, Some(&f.1), &f, None).unwrap_err().contains("release metadata refused"));
+        // A real release, held back: an old release.json still validly signed gets fresh freshness, but a machine that has
+        // seen a newer release refuses it as a replay; one that hasn't stays where it is (≤ 90 days per signature).
+        let old = meta_with("0.3.0", "0.2.0", "2026-11-01T00:00:00Z", None);
+        let fo = { let f = fresh_json(&old, "0.3.0", ISSUED, FRESH_UNTIL); let s = sign(&w.fsk, w.fpk.key_id, &f, true, "t"); (f, s) };
+        let seen = Some(Seen { version: (0, 4, 0), issued_at: parse_time("2026-11-10T00:00:00Z").unwrap(), fresh_issued_at: 0 });
+        assert!(check(&w, &old, None, Some(&minisig(&w, &old)), &fo, seen).unwrap_err().contains("replay"));
+    }
+
+    #[test]
+    fn checks_run_in_order() {
+        let w = world();
+        let m = meta();
+        let expired = { let f = fresh_json(&m, "0.3.0", "2026-08-20T00:00:00Z", "2026-11-18T00:00:00Z"); let s = sign(&w.fsk, w.fpk.key_id, &f, true, "t"); (f, s) };
+        let replayed = Some(Seen { version: (0, 4, 0), issued_at: 0, fresh_issued_at: 0 });
+        // 1. release.json's signature, before anything in it is read or freshness is looked at.
+        assert!(check(&w, &m, Some(&b"{}"[..]), None, &expired, replayed).unwrap_err().starts_with("release metadata refused"));
+        // 2. release.json's fields, before freshness.
+        let bad = meta_with("0.3.0", "0.4.0", ISSUED, None);
+        assert!(check(&w, &bad, None, Some(&minisig(&w, &bad)), &expired, replayed).unwrap_err().contains("minimum"));
+        // 3. freshness, before the release replay check.
+        assert!(check(&w, &m, None, Some(&minisig(&w, &m)), &expired, replayed).unwrap_err().contains("freshness.json expired"));
+        // 4. the release replay check, before the platform's file.
+        let f = fresh_for(&w, &m);
+        assert!(check_update(&Fetched { meta: &m, sig: None, minisig: Some(&minisig(&w, &m)), fresh: &f.0, fresh_sig: &f.1 }, &w.trust, replayed, NOW, "linux-aarch64").unwrap_err().contains("replay"));
+        // 5. the platform's file, last.
+        assert!(check_update(&Fetched { meta: &m, sig: None, minisig: Some(&minisig(&w, &m)), fresh: &f.0, fresh_sig: &f.1 }, &w.trust, None, NOW, "linux-aarch64").unwrap_err().contains("no file"));
+        // Release replay on its own: an older version, or older metadata of the same version.
+        assert!(check(&w, &m, None, Some(&minisig(&w, &m)), &f, Some(Seen { version: (0, 3, 0), issued_at: NOW, fresh_issued_at: 0 })).unwrap_err().contains("replay"));
+        assert!(check(&w, &m, None, Some(&minisig(&w, &m)), &f, Some(Seen { version: (0, 3, 0), issued_at: parse_time(ISSUED).unwrap(), fresh_issued_at: 0 })).is_ok());
     }
 
     #[test]
@@ -473,12 +763,22 @@ mod tests {
     fn a_real_minisign_signature_verifies() {
         // Made with the minisign CLI 0.12 (its default, prehashed form) and a throwaway key with no password
         // (`minisign -G -W`, then `minisign -S -m release.json -t …`); its secret half was deleted.
-        let pk = minisign::parse_public_key(include_str!("../testdata/release/test.pub")).unwrap();
+        let test_pk = minisign::parse_public_key(include_str!("../testdata/release/test.pub")).unwrap();
+        let entry = json!({ "id": test_pk.id_hex(), "alg": "minisign", "public_key": include_str!("../testdata/release/test.pub").lines().nth(1).unwrap(), "note": "test" });
+        let w = world();
+        let t = Trust { release: release_keys::parse_keys(&Value::Array(vec![entry]).to_string()).unwrap(), freshness: w.fpk.clone() };
         let meta = include_bytes!("../testdata/release/release.json");
         let sig = include_str!("../testdata/release/release.json.minisig");
-        let r = check_release(meta, sig, &pk, None, 1_795_780_800, "linux-x86_64").unwrap();
+        let f = fresh_json(meta, "0.9.0", "2026-11-27T00:00:00Z", "2027-01-27T00:00:00Z");
+        let fs = sign(&w.fsk, w.fpk.key_id, &f, true, "t");
+        let got = Fetched { meta, sig: None, minisig: Some(sig), fresh: &f, fresh_sig: &fs };
+        let r = check_update(&got, &t, None, 1_795_780_800, "linux-x86_64").unwrap();
         assert_eq!(r.version, (0, 9, 0));
-        assert!(check_release(meta, sig, &release_key(), None, 1_795_780_800, "linux-x86_64").is_err(), "the real release key didn't sign the test file");
+        // Its own expiry (2026-12-27) is sooner than the freshness, so it counts.
+        assert_eq!(r.expires_text, "2026-12-27T00:00:00Z");
+        // The keys built into this node didn't sign it.
+        let real = Trust { release: trust().unwrap().release, freshness: w.fpk.clone() };
+        assert!(check_update(&got, &real, None, 1_795_780_800, "linux-x86_64").is_err(), "the real release key didn't sign the test file");
     }
 
     #[test]

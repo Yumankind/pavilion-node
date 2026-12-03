@@ -44,6 +44,48 @@ pub struct Broker {
     /// An agent job on one of this machine's own account slots (accounts.rs): the broker adds the slot's token itself,
     /// on the way to the provider, for the model API only. The token never enters the VM and never goes to the pavilion.
     pub slot: Option<Arc<crate::accounts::SlotDoor>>,
+    /// Work a member's own agent sent (remote.rs, docs/MACHINES.md §5e): which doors are open in which of its steps.
+    pub work: Option<Arc<WorkDoor>>,
+    /// The package door's registries for this job (docs/MACHINES.md §5f), from its signed envelope; empty: no door.
+    pub packages: Vec<String>,
+}
+
+/// `/pkg/<registry>/<path>`: the registry and the rest, when the registry is a plain id. Pure, for the tests.
+pub fn pkg_target(path: &str) -> Option<(&str, &str)> {
+    let rest = path.strip_prefix("/pkg/")?;
+    let (reg, tail) = rest.split_once('/').map_or((rest, ""), |(r, t)| (r, t));
+    ((1..=40).contains(&reg.len()) && reg.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')).then_some((reg, &path[5 + reg.len()..]))
+        .map(|(r, t)| (r, if t.is_empty() { "/" } else { t })).filter(|_| tail.len() <= 600)
+}
+/// Request headers that pass to the Gate's package door, and answer headers that come back. Nothing else either way.
+const PKG_UP: [&str; 3] = ["accept", "if-none-match", "if-modified-since"];
+const PKG_DOWN: [&str; 6] = ["content-type", "content-length", "etag", "last-modified", "cache-control", "x-pavilion-gate"];
+
+/// The doors of a member's agent's work (remote.rs), by step. Bringing in: its folders, repositories (the Gate's read-only
+/// git door) and the project's files, read only. Running: the grants and its slot only, nothing of `/work`. Sending
+/// back: its results only, and only with the step's own token (in the environment of that one root process, which the
+/// work's own user can't read). Never SSH, never the media doors.
+pub struct WorkDoor { pub phase: std::sync::atomic::AtomicU8, pub out_token: String }
+pub const WORK_IN: u8 = 0;
+pub const WORK_RUN: u8 = 1;
+pub const WORK_OUT: u8 = 2;
+pub const WORK_DONE: u8 = 3;
+/// A result is up to 50 MB (the Gate's own cap, gate/src/remote-work.ts); a git request a few MB of wants and haves.
+pub const WORK_OUT_MAX: usize = 50 * 1024 * 1024;
+const WORK_GIT_MAX: usize = 4 * 1024 * 1024;
+
+/// Whether a `/work/…` request may pass in this step, and the body it may carry. Pure, for the tests.
+pub fn work_request(phase: u8, method: &str, path: &str, query: &str, token_ok: bool) -> Option<usize> {
+    let rest = path.strip_prefix("/work/")?;
+    let digit = |s: &str| s.len() == 1 && matches!(s.as_bytes()[0], b'0'..=b'3');
+    let parts: Vec<&str> = rest.split('/').collect();
+    match (phase, method, parts.as_slice()) {
+        (WORK_IN, "GET", ["in", n]) if digit(n) && query.is_empty() => Some(0),
+        (WORK_IN, "GET", ["git", n, "info", "refs"]) if digit(n) && query == "?service=git-upload-pack" => Some(0),
+        (WORK_IN, "POST", ["git", n, "git-upload-pack"]) if digit(n) && query.is_empty() => Some(WORK_GIT_MAX),
+        (WORK_OUT, "PUT", ["out", f]) if token_ok && query.is_empty() && f.len() >= 5 && digit(&f[..1]) && (&f[1..] == ".patch" || &f[1..] == ".tgz") => Some(WORK_OUT_MAX),
+        _ => None,
+    }
 }
 
 /// Counts one slot call's tokens when its answer ends (WORK-ROUTING §12), and sends the budget reports that are due.
@@ -136,6 +178,50 @@ fn door_base(host: Option<&str>) -> Option<String> {
 
 pub fn host_matches(pattern: &str, host: &str) -> bool {
     match pattern.strip_prefix("*.") { Some(base) => host.len() > base.len() + 1 && host.ends_with(&format!(".{base}")), None => host == pattern }
+}
+
+/* ---------- a live session's agent (live_agent.rs, docs/LIVE.md §11) ---------- */
+
+/// A live session's sandbox: its broker's job is the session's own id.
+pub fn is_live_job(job: &str) -> bool { crate::live_agent::session_ok(job) }
+
+#[derive(Debug, PartialEq)]
+pub enum LiveDoor { Gate(&'static str), Rtc(&'static str), RtcValidate(&'static str), Realtime, Lane(crate::live_agent::Lane) }
+/// Which live door a request is, and the local path for LiveKit's: the Gate's (the job, the transcript, the status,
+/// tools during the call over MCP, stills for the model), LiveKit's signalling (only its `/rtc` paths; never `/twirp`,
+/// its API), the realtime proxy, and a pipeline session's fast lane to this machine's own runners (LIVE.md §6: typed,
+/// loopback only, the session's own models). Nothing else. Pure, for the tests.
+pub fn live_door(method: &str, path: &str) -> Option<LiveDoor> {
+    use crate::live_agent::Lane;
+    Some(match (method, path) {
+        ("GET", "/live/job") => LiveDoor::Gate("job"),
+        ("POST", "/live/turns") => LiveDoor::Gate("turns"),
+        ("POST", "/live/status") => LiveDoor::Gate("status"),
+        ("POST", "/live/mcp") => LiveDoor::Gate("mcp"),
+        ("POST", "/live/frame") => LiveDoor::Gate("frame"),
+        ("POST", "/live/recording") => LiveDoor::Gate("recording"),
+        ("POST", "/live/pipeline/stt") => LiveDoor::Lane(Lane::Stt),
+        ("POST", "/live/pipeline/tts") => LiveDoor::Lane(Lane::Tts),
+        ("POST", "/live/pipeline/chat") => LiveDoor::Lane(Lane::Chat),
+        ("GET", "/live/rtc") => LiveDoor::Rtc("/rtc"),
+        ("GET", "/live/rtc/v1") => LiveDoor::Rtc("/rtc/v1"),
+        ("GET", "/live/rtc/validate") => LiveDoor::RtcValidate("/rtc/validate"),
+        ("GET", "/live/rtc/v1/validate") => LiveDoor::RtcValidate("/rtc/v1/validate"),
+        ("GET", "/live/realtime") => LiveDoor::Realtime,
+        _ => return None,
+    })
+}
+
+/// Messages both ways between the sandbox's WebSocket and the other side's (LiveKit on loopback, or the Gate). Pings
+/// are answered by each side's own library, not carried.
+async fn ws_bridge<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(io: T, other: GateSocket) {
+    use futures_util::{SinkExt, StreamExt};
+    let mine = tokio_tungstenite::WebSocketStream::from_raw_socket(io, tungstenite::protocol::Role::Server, None).await;
+    let (mut a_tx, mut a_rx) = mine.split();
+    let (mut b_tx, mut b_rx) = other.split();
+    let up = async { while let Some(Ok(m)) = a_rx.next().await { match m { Message::Close(_) => break, Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}, m => if b_tx.send(m).await.is_err() { break } } } let _ = b_tx.close().await; };
+    let down = async { while let Some(Ok(m)) = b_rx.next().await { match m { Message::Close(_) => break, Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}, m => if a_tx.send(m).await.is_err() { break } } } let _ = a_tx.close().await; };
+    tokio::select! { _ = up => {}, _ = down => {} }
 }
 
 /* ---------- SSH from the sandbox (docs/SECRETS.md §7b) ---------- */
@@ -281,6 +367,20 @@ pub fn with_ssh_setup(cmd: &str) -> String {
     format!("{}{cmd}", SSH_SETUP.replace("@CONNECT@", SSH_CONNECT).replace("@CONFIG@", SSH_CONFIG))
 }
 
+const _: () = assert!(MAX_CONNS >= 8 && MAX_CONNS <= 64);
+/// At most this many connections into one job's broker at a time (SSH tunnels included): a sandbox can't make the node
+/// hold more (security audit 23 Nov 2026, low). An agent's CLI uses a handful.
+pub const MAX_CONNS: usize = 48;
+/// A request's headers arrive within this, or the connection is closed: a sandbox can't hold connections half-sent.
+pub const HEADER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// The HTTP/1 server every broker connection is served with.
+fn http1(header_timeout: std::time::Duration) -> hyper::server::conn::http1::Builder {
+    let mut b = hyper::server::conn::http1::Builder::new();
+    // Half-closes are fine: `nc` shuts its sending side when its input ends, and still wants the answer.
+    b.half_close(true).timer(hyper_util::rt::TokioTimer::new()).header_read_timeout(header_timeout);
+    b
+}
+
 impl Broker {
     /// Listens on all addresses (the job's bridge only exists once its VM runs) and answers only the job's subnet.
     /// Ports 47100-47199 only; the packet filter lets job VMs reach those and nothing else on this Mac.
@@ -296,14 +396,13 @@ impl Broker {
             loop {
                 let Ok((stream, peer)) = listener.accept().await else { continue };
                 while conns.try_join_next().is_some() {}
-                if !peer_allowed(peer.ip(), self.subnet) { drop(stream); continue; }
+                if !peer_allowed(peer.ip(), self.subnet) || conns.len() >= MAX_CONNS { drop(stream); continue; }
                 let me = self.clone();
                 conns.spawn(async move {
                     let slot: Slot = Default::default();
                     let s2 = slot.clone();
                     let svc = hyper::service::service_fn(move |req| { let me = me.clone(); let s = s2.clone(); async move { Ok::<_, std::convert::Infallible>(me.handle(req, peer, &s).await) } });
-                    // Half-closes are fine: `nc` shuts its sending side when its input ends, and still wants the answer.
-                    let _ = hyper::server::conn::http1::Builder::new().half_close(true).serve_connection(hyper_util::rt::TokioIo::new(stream), svc).with_upgrades().await;
+                    let _ = http1(HEADER_TIMEOUT).serve_connection(hyper_util::rt::TokioIo::new(stream), svc).with_upgrades().await;
                     // A CONNECT that was answered 200: the same connection now carries SSH bytes.
                     let tunnel = slot.lock().unwrap().take();
                     if let Some(t) = tunnel { t.await; }
@@ -313,18 +412,67 @@ impl Broker {
         Ok((port, h))
     }
 
+    /// The same broker on a Unix socket, for a macOS VM (sandbox/macos_vm.rs): the VM has no network device, and its
+    /// helper carries the guest's vsock connections here. The socket lives in a 0700 folder of the node's, made 0600,
+    /// so only the node's user (the helper) reaches it; no address on any network answers for this job.
+    #[cfg(unix)]
+    pub async fn serve_unix(self: Arc<Self>, path: &std::path::Path) -> anyhow::Result<tokio::task::JoinHandle<()>> {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::remove_file(path);
+        let listener = tokio::net::UnixListener::bind(path)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        let peer: SocketAddr = ([0, 0, 0, 0], 0).into();
+        Ok(tokio::spawn(async move {
+            let mut conns = tokio::task::JoinSet::new();
+            loop {
+                let Ok((stream, _)) = listener.accept().await else { continue };
+                while conns.try_join_next().is_some() {}
+                if conns.len() >= MAX_CONNS { drop(stream); continue; }
+                let me = self.clone();
+                conns.spawn(async move {
+                    let slot: Slot = Default::default();
+                    let s2 = slot.clone();
+                    let svc = hyper::service::service_fn(move |req| { let me = me.clone(); let s = s2.clone(); async move { Ok::<_, std::convert::Infallible>(me.handle(req, peer, &s).await) } });
+                    let _ = http1(HEADER_TIMEOUT).serve_connection(hyper_util::rt::TokioIo::new(stream), svc).with_upgrades().await;
+                    let tunnel = slot.lock().unwrap().take();
+                    if let Some(t) = tunnel { t.await; }
+                });
+            }
+        }))
+    }
+
     async fn handle(&self, req: Request<Incoming>, _peer: SocketAddr, slot: &Slot) -> Response<Body> {
         if from_a_browser(req.headers(), req.method() == hyper::Method::CONNECT) {
             return text(StatusCode::FORBIDDEN, "Blocked by the node: this broker answers its job's sandbox, not a web browser.\n".into());
         }
         let path = req.uri().path().to_string();
         let query = req.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
+        // A live session's agent (live_agent.rs): its doors and nothing else, whatever else this broker could do.
+        if is_live_job(&self.job) { return self.live(req, &path, &query, slot).await; }
+        if path == "/live" || path.starts_with("/live/") { return text(StatusCode::NOT_FOUND, "Blocked by the node: this job is not a live session.\n".into()); }
         if let Some(r) = &self.role {
             if path == "/mcp" { return self.mcp(req, r).await; }
             if path.starts_with("/local/") { return self.local(req, r, &path).await; }
             if req.method() == hyper::Method::CONNECT || path == "/v1" || path.starts_with("/v1/") {
                 return text(StatusCode::FORBIDDEN, "Blocked by the node: a hosted role has its pavilion tools (/mcp) and its model, nothing else.\n".into());
             }
+        }
+        // A member's agent's work (remote.rs): its doors by step, never SSH, never the media doors.
+        if let Some(w) = &self.work {
+            let phase = w.phase.load(std::sync::atomic::Ordering::SeqCst);
+            if req.method() == hyper::Method::CONNECT { return text(StatusCode::FORBIDDEN, "Blocked by the node: work from a member's agent has no SSH; its repositories come read-only through the pavilion's git door.\n".into()); }
+            if path.starts_with("/work/") { return self.work_door(req, &path, &query, w, phase).await; }
+            if path == "/v1" || path.starts_with("/v1/") {
+                if phase == WORK_IN && (path == "/v1/project" || path.starts_with("/v1/project/")) { return self.door(req, &path).await; }
+                return text(StatusCode::FORBIDDEN, "Blocked by the node: work from a member's agent reaches no media doors from its sandbox.\n".into());
+            }
+            if phase != WORK_RUN { return text(StatusCode::FORBIDDEN, "Blocked by the node: the internet through grants is open only while the work runs.\n".into()); }
+        } else if path.starts_with("/work/") {
+            return text(StatusCode::NOT_FOUND, "Blocked by the node: this job is not a member's agent's work.\n".into());
+        }
+        if path == "/pkg" || path.starts_with("/pkg/") {
+            if self.role.is_some() || self.work.is_some() { return text(StatusCode::FORBIDDEN, "Blocked by the node: this sandbox has no package door.\n".into()); }
+            return self.pkg(req, &path, &query).await;
         }
         if req.method() == hyper::Method::CONNECT { return self.ssh(req, slot).await; }
         if path == "/v1" || path.starts_with("/v1/") { return self.door(req, &path).await; }
@@ -381,7 +529,7 @@ impl Broker {
         if door.harness != p.harness { return text(StatusCode::FORBIDDEN, format!("Blocked by the node: this job's slot is a {} slot, not {}.\n", door.harness, p.name)); }
         // Codex's own token refresh, pointed here from the VM (CODEX_REFRESH_TOKEN_URL_OVERRIDE): the real token is
         // refreshed on this machine, and the VM is answered with placeholders. Nothing reaches OpenAI from the VM.
-        if p.harness == "codex" && host == crate::slot_auth::CODEX_AUTH_HOST {
+        if p.harness == "codex" && !door.api_key && host == crate::slot_auth::CODEX_AUTH_HOST {
             if req.method() != hyper::Method::POST || rest != crate::slot_auth::CODEX_TOKEN_PATH { return text(StatusCode::FORBIDDEN, format!("Blocked by the node: a Codex slot reaches {} for its refresh only.\n", crate::slot_auth::CODEX_AUTH_HOST)); }
             return match credential(&door.harness, &door.home, true).await {
                 Ok(_) => json_res(StatusCode::OK, crate::slot_auth::codex_placeholder_refresh()),
@@ -389,14 +537,19 @@ impl Broker {
                 Err(AuthErr::Other(why)) => text(StatusCode::BAD_GATEWAY, format!("Blocked by the node: {why}\n")),
             };
         }
-        if host != p.host { return text(StatusCode::FORBIDDEN, format!("Blocked by the node: a {} slot reaches {} only.\n", p.name, p.host)); }
+        // A person's own API key goes to the provider's public API host; a plan login to the plan's own (slot_auth.rs).
+        let want = if door.api_key { crate::slot_auth::api_host(p.harness).unwrap_or("") } else { p.host };
+        if host != want { return text(StatusCode::FORBIDDEN, format!("Blocked by the node: this {} {} reaches {want} only.\n", p.name, if door.api_key { "API key" } else { "slot" })); }
         // Codex opens a WebSocket first; a 426 sends it to plain HTTP at once (codex-rs core/src/client.rs), which this
         // broker can read for limits and count. No credential is added to an upgrade.
         if p.harness == "codex" && req.headers().get("upgrade").and_then(|v| v.to_str().ok()).is_some_and(|v| v.eq_ignore_ascii_case("websocket")) {
             return text(StatusCode::UPGRADE_REQUIRED, "pavilion-node broker: plain HTTP only\n".into());
         }
         let method = req.method().clone();
-        if !allowed(p.harness, method.as_str(), rest) {
+        if door.api_key && !crate::slot_auth::allowed_key(p.harness, method.as_str(), rest) {
+            return text(StatusCode::FORBIDDEN, format!("Blocked by the node: an API key here carries {}.\n", crate::slot_auth::allowed_key_words(p.harness)));
+        }
+        if !door.api_key && !allowed(p.harness, method.as_str(), rest) {
             // A Gemini account that never finished its first-run setup asks for it here; that is done once on the host,
             // with the person (decided 21 Nov 2026), so the refusal says how.
             if p.harness == "gemini-cli" && rest == "/v1internal:onboardUser" {
@@ -421,11 +574,12 @@ impl Broker {
             if ["host", "connection", "content-length", "transfer-encoding", "authorization", "proxy-authorization", "cookie", "x-api-key", "chatgpt-account-id", "x-openai-fedramp", "x-goog-api-key", "upgrade"].contains(&k.as_str())
                 || k.starts_with("x-pavilion-") { continue; }
             let Ok(v) = v.to_str() else { continue };
-            if k == "anthropic-beta" && p.harness == "claude-code" { beta = Some(v.to_string()); continue; }
+            // Only the betas that make the provider reach nothing (model_guard.rs); never to another provider.
+            if k == "anthropic-beta" { if p.harness == "claude-code" { beta = crate::model_guard::safe_betas(v); } continue; }
             headers.push((k, v.to_string()));
         }
         // The credential: a Claude slot's token as kept; a Codex or Gemini one read now, refreshed here when near its end.
-        let cred = if p.harness == "claude-code" {
+        let cred = if p.harness == "claude-code" || door.api_key {
             crate::slot_auth::Cred { bearer: zeroize::Zeroizing::new(door.token.as_str().to_string()), account: None }
         } else {
             match credential(&door.harness, &door.home, false).await {
@@ -435,15 +589,29 @@ impl Broker {
             }
         };
         let body = match Limited::new(req.into_body(), 32 * 1024 * 1024).collect().await { Ok(b) => b.to_bytes(), Err(_) => return text(StatusCode::PAYLOAD_TOO_LARGE, "Blocked by the node: request over 32 MB.\n".into()) };
+        // Only tools that run in the VM, nothing the provider fetches for it; the checked JSON is what goes (model_guard.rs).
+        let enc = headers.iter().find(|(k, _)| k == "content-encoding").map(|(_, v)| v.as_str());
+        let body = if method != hyper::Method::POST { body } else { match crate::model_guard::check_body(p.harness, enc, &body) {
+            Ok(Some(b)) => { headers.retain(|(k, _)| k != "content-encoding"); Bytes::from(b) }
+            Ok(None) => body,
+            Err(why) => return json_res(StatusCode::BAD_REQUEST, crate::model_guard::refusal(p.harness, &why)),
+        } };
         let mut rb = self.http.request(method.clone(), format!("{}{rest}{query}", door.upstream.trim_end_matches('/')));
         for (k, v) in headers { rb = rb.header(k, v); }
-        if p.harness == "claude-code" {
+        if door.api_key {
+            // The person's own API key, in the provider's own header for it; the safe betas the CLI asked for pass.
+            if let Some(b) = beta { rb = rb.header("anthropic-beta", b); }
+            rb = match p.harness { "claude-code" => rb.header("x-api-key", cred.bearer.as_str()), "gemini-cli" => rb.header("x-goog-api-key", cred.bearer.as_str()),
+                _ => rb.header("authorization", format!("Bearer {}", cred.bearer.as_str())) };
+        } else if p.harness == "claude-code" {
             // A subscription token works only with the OAuth beta, which Claude Code sends; added when it is missing.
             let beta = match beta { Some(b) if b.split(',').any(|x| x.trim() == "oauth-2025-04-20") => b, Some(b) => format!("{b},oauth-2025-04-20"), None => "oauth-2025-04-20".into() };
             rb = rb.header("anthropic-beta", beta);
         }
-        rb = rb.header("authorization", format!("Bearer {}", cred.bearer.as_str()));
-        if let Some(a) = &cred.account { rb = rb.header("chatgpt-account-id", a.as_str()); }
+        if !door.api_key {
+            rb = rb.header("authorization", format!("Bearer {}", cred.bearer.as_str()));
+            if let Some(a) = &cred.account { rb = rb.header("chatgpt-account-id", a.as_str()); }
+        }
         drop(cred);
         if method == hyper::Method::POST { rb = rb.body(body); }
         let res = match rb.send().await { Ok(r) => r, Err(e) => return text(StatusCode::BAD_GATEWAY, format!("Blocked by the node: {host} didn't answer: {}\n", e.without_url())) };
@@ -464,7 +632,8 @@ impl Broker {
             }
             let until = crate::slot_auth::limit_until(p.harness, &err, now)
                 .or_else(|| l["retry_after_s"].as_u64().map(|s| now + s * 1000)).or_else(|| l["reset_at_s"].as_u64().map(|s| s * 1000));
-            crate::accounts::limited(&door.slot, until);
+            // No reset stated: the slot's own meters may know it (a window at 100 %), and then the pavilion hears it too.
+            let until = until.or(crate::accounts::limited(&door.slot, until));
             let mut l = l; l["slot"] = serde_json::json!(door.slot);
             if let Some(u) = until { l["until_ms"] = serde_json::json!(u); }
             crate::live::report_limit(&self.job, host, l);
@@ -474,7 +643,7 @@ impl Broker {
         } else if status == 401 {
             // A Claude token can't be renewed here: signed out. A Codex or Gemini one is refreshed once; only a refused
             // refresh signs the slot out (the harness in the VM retries, and Codex asks this broker for its refresh).
-            if p.harness == "claude-code" { crate::accounts::signed_out(&door.slot); }
+            if p.harness == "claude-code" || door.api_key { crate::accounts::signed_out(&door.slot); }
             else if let Err(AuthErr::SignedOut(_)) = credential(&door.harness, &door.home, true).await { crate::accounts::signed_out(&door.slot); }
         } else if status < 400 {
             crate::accounts::used(&door.slot);
@@ -548,6 +717,136 @@ impl Broker {
         out.body(BodyExt::boxed(StreamBody::new(stream))).unwrap()
     }
 
+    /// `/pkg/<registry>/<path>` from the sandbox → the Gate's `/p/<pavilion>/node/jobs/<job>/pkg/<registry>/<path>`, signed
+    /// by this machine (docs/MACHINES.md §5f). Reads only, for the registries the job's envelope names; the Gate checks the
+    /// project's switch, the path and the caps, and fetches from the registry's own address. Only `accept` and the cache
+    /// validators go up; the door's own address goes as `x-pavilion-door-base`, so the Gate can point tarballs back here.
+    async fn pkg(&self, req: Request<Incoming>, path: &str, query: &str) -> Response<Body> {
+        let Some((reg, rest)) = pkg_target(path) else { return text(StatusCode::NOT_FOUND, "Blocked by the node: the package door is /pkg/<registry>/<path>.\n".into()) };
+        if !self.packages.iter().any(|p| p == reg) {
+            return text(StatusCode::FORBIDDEN, format!("Blocked by the node: this job has no package door for {reg}. An Owner turns packages on for the project (Settings › Agent work); the next job gets it.\n"));
+        }
+        if req.method() != hyper::Method::GET && req.method() != hyper::Method::HEAD { return text(StatusCode::METHOD_NOT_ALLOWED, "Blocked by the node: the package door only reads (GET or HEAD).\n".into()); }
+        let method = req.method().clone();
+        let base = door_base(req.headers().get("host").and_then(|v| v.to_str().ok()));
+        let gate_url = reqwest::Url::parse(&self.gate).unwrap();
+        let gate_host = gate_url.host_str().unwrap_or_default().to_string() + &gate_url.port().map(|p| format!(":{p}")).unwrap_or_default();
+        let gate_path = format!("/p/{}/node/jobs/{}/pkg/{reg}{rest}{query}", self.pavilion, self.job);
+        let mut rb = self.http.request(method.clone(), format!("{}{}", self.gate.trim_end_matches('/'), gate_path));
+        for k in PKG_UP { if let Some(v) = req.headers().get(k).and_then(|v| v.to_str().ok()).filter(|v| v.len() <= 400) { rb = rb.header(k, v); } }
+        if let Some(b) = base { rb = rb.header("x-pavilion-door-base", b); }
+        for (k, v) in crate::signing::signed_headers(&self.key, &gate_host, method.as_str(), &gate_path, b"") { rb = rb.header(k, v); }
+        let res = match rb.send().await { Ok(r) => r, Err(e) => return text(StatusCode::BAD_GATEWAY, format!("Blocked by the node: the Gate didn't answer: {e}\n")) };
+        let mut out = Response::builder().status(res.status().as_u16());
+        for (k, v) in res.headers() { if PKG_DOWN.contains(&k.as_str()) { out = out.header(k, v); } }
+        let stream = res.bytes_stream().map_ok(Frame::data).map_err(std::io::Error::other);
+        out.body(BodyExt::boxed(StreamBody::new(stream))).unwrap()
+    }
+
+    /// A `/work/…` request of a member's agent's work, in the step that allows it: forwarded to the Gate's
+    /// `/node/jobs/<job>/work/…`, signed by this machine. The Gate checks again that it is an open remote job of this machine.
+    async fn work_door(&self, req: Request<Incoming>, path: &str, query: &str, w: &WorkDoor, phase: u8) -> Response<Body> {
+        let token_ok = req.headers().get("x-pavilion-out").and_then(|v| v.to_str().ok()).is_some_and(|t| !w.out_token.is_empty() && crate::signing::sha256(t.as_bytes()) == crate::signing::sha256(w.out_token.as_bytes()));
+        let Some(max) = work_request(phase, req.method().as_str(), path, query, token_ok) else {
+            return text(StatusCode::FORBIDDEN, format!("Blocked by the node: {} {path} isn't open in this step of the work.\n", req.method()));
+        };
+        let method = req.method().clone();
+        let mut keep: Vec<(&str, String)> = vec![];
+        for k in ["content-type", "content-encoding", "git-protocol", "accept"] { if let Some(v) = req.headers().get(k).and_then(|v| v.to_str().ok()) { keep.push((k, v.to_string())); } }
+        let body = if max == 0 { Bytes::new() } else { match Limited::new(req.into_body(), max).collect().await { Ok(b) => b.to_bytes(), Err(_) => return text(StatusCode::PAYLOAD_TOO_LARGE, format!("Blocked by the node: over {} MB.\n", max >> 20)) } };
+        let gate_url = reqwest::Url::parse(&self.gate).unwrap();
+        let gate_host = gate_url.host_str().unwrap_or_default().to_string() + &gate_url.port().map(|p| format!(":{p}")).unwrap_or_default();
+        let gate_path = format!("/p/{}/node/jobs/{}{}{}", self.pavilion, self.job, path, query);
+        let mut rb = self.http.request(method.clone(), format!("{}{}", self.gate.trim_end_matches('/'), gate_path));
+        for (k, v) in keep { rb = rb.header(k, v); }
+        for (k, v) in crate::signing::signed_headers(&self.key, &gate_host, method.as_str(), &gate_path, &body) { rb = rb.header(k, v); }
+        let res = match rb.body(body).send().await { Ok(r) => r, Err(e) => return text(StatusCode::BAD_GATEWAY, format!("Blocked by the node: the Gate didn't answer: {e}\n")) };
+        let mut out = Response::builder().status(res.status().as_u16());
+        for (k, v) in res.headers() { if ["content-type", "x-pavilion-sha256", "cache-control"].contains(&k.as_str()) { out = out.header(k, v); } }
+        let stream = res.bytes_stream().map_ok(Frame::data).map_err(std::io::Error::other);
+        out.body(BodyExt::boxed(StreamBody::new(stream))).unwrap()
+    }
+
+    /// A live session's doors (docs/LIVE.md §11): `/live/job`, `/live/turns`, `/live/status`, `/live/mcp` (the call's
+    /// tools), `/live/frame` (a still for the model) → the Gate's `/node/live/<session>/…`, signed by this machine;
+    /// `/live/rtc…` → LiveKit's signalling on this machine's loopback (never its `/twirp` API: rooms are made, narrowed
+    /// and deleted by this node process alone, on the Gate's signed word); `/live/realtime` → the Gate's realtime proxy,
+    /// which adds the model's key; `/live/pipeline/{stt,chat,tts}` → this machine's own runners on loopback, with the
+    /// session's models fixed by its signed start. Nothing else.
+    async fn live(&self, mut req: Request<Incoming>, path: &str, query: &str, slot: &Slot) -> Response<Body> {
+        let Some(door) = live_door(req.method().as_str(), path) else {
+            return text(StatusCode::FORBIDDEN, "Blocked by the node: a live agent reaches its room, its transcript and its model through this broker, nothing else.\n".into());
+        };
+        if query.len() > 4096 { return text(StatusCode::URI_TOO_LONG, "Blocked by the node: query over 4 KB.\n".into()); }
+        let gate_url = match reqwest::Url::parse(&self.gate) { Ok(u) => u, Err(_) => return text(StatusCode::BAD_GATEWAY, "Blocked by the node: bad Gate address.\n".into()) };
+        let gate_host = gate_url.host_str().unwrap_or_default().to_string() + &gate_url.port().map(|p| format!(":{p}")).unwrap_or_default();
+        let local = || crate::live_agent::settings_from(&crate::state::config()).server;
+        match door {
+            LiveDoor::Lane(lane) => {
+                use crate::live_agent::{Lane, CHAT_MAX, STT_MAX};
+                let cap = match lane { Lane::Stt => STT_MAX, Lane::Chat => CHAT_MAX, Lane::Tts => 64 * 1024 };
+                let body = match Limited::new(req.into_body(), cap).collect().await { Ok(b) => b.to_bytes(), Err(_) => return text(StatusCode::PAYLOAD_TOO_LARGE, format!("Blocked by the node: over {} KB.\n", cap / 1024)) };
+                match crate::live_agent::lane_call(&self.job, lane, &body).await {
+                    Ok((ctype, bytes)) => Response::builder().status(200).header("content-type", ctype).body(Full::new(Bytes::from(bytes)).map_err(|never| match never {}).boxed()).unwrap(),
+                    Err((code, why)) => text(StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY), format!("Blocked by the node: {why}\n")),
+                }
+            }
+            LiveDoor::Gate(what) => {
+                let method = req.method().clone();
+                let cap = if what == "frame" || what == "recording" { 512 * 1024 } else { 256 * 1024 };
+                let body = match Limited::new(req.into_body(), cap).collect().await { Ok(b) => b.to_bytes(), Err(_) => return text(StatusCode::PAYLOAD_TOO_LARGE, format!("Blocked by the node: over {} KB.\n", cap / 1024)) };
+                let gate_path = format!("/p/{}/node/live/{}/{what}", self.pavilion, self.job);
+                let mut rb = self.http.request(method.clone(), format!("{}{gate_path}", self.gate.trim_end_matches('/'))).header("content-type", "application/json");
+                for (k, v) in crate::signing::signed_headers(&self.key, &gate_host, method.as_str(), &gate_path, &body) { rb = rb.header(k, v); }
+                let res = match rb.body(body).send().await { Ok(r) => r, Err(e) => return text(StatusCode::BAD_GATEWAY, format!("Blocked by the node: the Gate didn't answer: {e}\n")) };
+                let status = res.status().as_u16();
+                let bytes = match res.bytes().await { Ok(b) if b.len() <= 1024 * 1024 => b, _ => return text(StatusCode::BAD_GATEWAY, "Blocked by the node: the Gate's answer didn't read.\n".into()) };
+                Response::builder().status(status).header("content-type", "application/json").body(Full::new(bytes).map_err(|never| match never {}).boxed()).unwrap()
+            }
+            LiveDoor::RtcValidate(sub) => {
+                let Some(port) = local() else { return text(StatusCode::SERVICE_UNAVAILABLE, "Blocked by the node: this machine has no LiveKit server.\n".into()) };
+                let res = match self.http.get(format!("http://127.0.0.1:{port}{sub}{query}")).send().await { Ok(r) => r, Err(e) => return text(StatusCode::BAD_GATEWAY, format!("Blocked by the node: LiveKit didn't answer: {e}\n")) };
+                let status = res.status().as_u16();
+                let bytes = res.bytes().await.unwrap_or_default();
+                Response::builder().status(status).body(Full::new(bytes.slice(..bytes.len().min(64 * 1024))).map_err(|never| match never {}).boxed()).unwrap()
+            }
+            LiveDoor::Rtc(_) | LiveDoor::Realtime => {
+                let is_ws = req.headers().get("upgrade").and_then(|v| v.to_str().ok()).is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+                let Some(ws_key) = req.headers().get("sec-websocket-key").and_then(|v| v.to_str().ok()).filter(|_| is_ws).map(str::to_string) else {
+                    return text(StatusCode::UPGRADE_REQUIRED, "Blocked by the node: this door is a WebSocket.\n".into());
+                };
+                let wreq = match &door {
+                    LiveDoor::Rtc(sub) => {
+                        let Some(port) = local() else { return text(StatusCode::SERVICE_UNAVAILABLE, "Blocked by the node: this machine has no LiveKit server.\n".into()) };
+                        format!("ws://127.0.0.1:{port}{sub}{query}").into_client_request()
+                    }
+                    _ => {
+                        let gate_path = format!("/p/{}/node/live/{}/realtime", self.pavilion, self.job);
+                        let url = format!("{}{gate_path}", self.gate.replacen("https://", "wss://", 1).replacen("http://", "ws://", 1).trim_end_matches('/'));
+                        url.into_client_request().map(|mut r| {
+                            for (k, v) in crate::signing::signed_headers(&self.key, &gate_host, "GET", &gate_path, b"") {
+                                if let Ok(v) = v.parse() { r.headers_mut().insert(k, v); }
+                            }
+                            r
+                        })
+                    }
+                };
+                let Ok(wreq) = wreq else { return text(StatusCode::BAD_GATEWAY, "Blocked by the node: bad address.\n".into()) };
+                let other = match tokio::time::timeout(Duration::from_secs(20), tokio_tungstenite::connect_async(wreq)).await {
+                    Ok(Ok((ws, _))) => ws,
+                    Ok(Err(tungstenite::Error::Http(r))) => return text(StatusCode::BAD_GATEWAY, format!("Blocked by the node: refused there ({}).\n", r.status())),
+                    Ok(Err(e)) => return text(StatusCode::BAD_GATEWAY, format!("Blocked by the node: couldn't connect: {e}\n")),
+                    Err(_) => return text(StatusCode::GATEWAY_TIMEOUT, "Blocked by the node: no answer in time.\n".into()),
+                };
+                let upgrade = hyper::upgrade::on(&mut req);
+                *slot.lock().unwrap() = Some(Box::pin(async move { if let Ok(up) = upgrade.await { ws_bridge(hyper_util::rt::TokioIo::new(up), other).await; } }));
+                Response::builder().status(StatusCode::SWITCHING_PROTOCOLS).header("connection", "upgrade").header("upgrade", "websocket")
+                    .header("sec-websocket-accept", tungstenite::handshake::derive_accept_key(ws_key.as_bytes()))
+                    .body(Full::new(Bytes::new()).map_err(|never| match never {}).boxed()).unwrap()
+            }
+        }
+    }
+
     /// `CONNECT <host>:<port>` from the sandbox's ProxyCommand → a WebSocket to the Gate for this job, signed by this
     /// machine. The answer waits for the proxy's first bytes (its SSH banner) or the Gate's reason, so a refusal reaches
     /// the sandbox as text ("pavilion: …"), not as a dropped connection. On 200 it names the proxy's host key to pin.
@@ -611,6 +910,51 @@ impl Broker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_live_agent_reaches_its_doors_and_never_livekits_api() {
+        assert!(is_live_job("lv_0123456789abcdef0123") && !is_live_job("job_abc") && !is_live_job("lv_0123"));
+        assert_eq!(live_door("GET", "/live/job"), Some(LiveDoor::Gate("job")));
+        assert_eq!(live_door("POST", "/live/turns"), Some(LiveDoor::Gate("turns")));
+        assert_eq!(live_door("POST", "/live/status"), Some(LiveDoor::Gate("status")));
+        assert_eq!(live_door("GET", "/live/rtc"), Some(LiveDoor::Rtc("/rtc")));
+        assert_eq!(live_door("GET", "/live/rtc/validate"), Some(LiveDoor::RtcValidate("/rtc/validate")));
+        assert_eq!(live_door("GET", "/live/realtime"), Some(LiveDoor::Realtime));
+        assert_eq!(live_door("POST", "/live/mcp"), Some(LiveDoor::Gate("mcp")));
+        assert_eq!(live_door("POST", "/live/frame"), Some(LiveDoor::Gate("frame")));
+        assert_eq!(live_door("POST", "/live/recording"), Some(LiveDoor::Gate("recording")));
+        assert_eq!(live_door("POST", "/live/pipeline/stt"), Some(LiveDoor::Lane(crate::live_agent::Lane::Stt)));
+        assert_eq!(live_door("POST", "/live/pipeline/tts"), Some(LiveDoor::Lane(crate::live_agent::Lane::Tts)));
+        assert_eq!(live_door("POST", "/live/pipeline/chat"), Some(LiveDoor::Lane(crate::live_agent::Lane::Chat)));
+        for (m, p) in [("GET", "/live/twirp/livekit.RoomService/ListRooms"), ("POST", "/live/job"), ("GET", "/live/turns"), ("GET", "/live/rtc/../twirp"), ("GET", "/v1/models"), ("CONNECT", "/live/job"), ("GET", "/live"), ("GET", "/live/mcp"), ("POST", "/live/pipeline"), ("POST", "/live/pipeline/llm"), ("GET", "/live/frame"), ("POST", "/live/room"), ("GET", "/live/recording"), ("PUT", "/live/recording")] {
+            assert_eq!(live_door(m, p), None, "{m} {p}");
+        }
+    }
+
+    #[test]
+    fn a_members_agents_work_opens_each_door_only_in_its_step() {
+        // Bringing in: a folder, the git door's two reads; never a push, a result or another path.
+        assert_eq!(work_request(WORK_IN, "GET", "/work/in/0", "", false), Some(0));
+        assert_eq!(work_request(WORK_IN, "GET", "/work/git/1/info/refs", "?service=git-upload-pack", false), Some(0));
+        assert!(work_request(WORK_IN, "POST", "/work/git/1/git-upload-pack", "", false).is_some());
+        assert_eq!(work_request(WORK_IN, "GET", "/work/git/1/info/refs", "?service=git-receive-pack", false), None, "a push");
+        assert_eq!(work_request(WORK_IN, "POST", "/work/git/1/git-receive-pack", "", false), None, "a push");
+        assert_eq!(work_request(WORK_IN, "PUT", "/work/out/0.patch", "", true), None);
+        for bad in ["/work/in/4", "/work/in/../in/0", "/work/in/0/x", "/work/in/a", "/work/git/0/objects/info", "/work/in/0x"] {
+            assert_eq!(work_request(WORK_IN, "GET", bad, "", true), None, "{bad}");
+        }
+        // Running: nothing of /work at all.
+        for (m, p, q) in [("GET", "/work/in/0", ""), ("PUT", "/work/out/0.patch", ""), ("GET", "/work/git/0/info/refs", "?service=git-upload-pack")] {
+            assert_eq!(work_request(WORK_RUN, m, p, q, true), None);
+        }
+        // Sending back: a result, with the step's token only.
+        assert_eq!(work_request(WORK_OUT, "PUT", "/work/out/0.patch", "", true), Some(WORK_OUT_MAX));
+        assert_eq!(work_request(WORK_OUT, "PUT", "/work/out/3.tgz", "", true), Some(WORK_OUT_MAX));
+        assert_eq!(work_request(WORK_OUT, "PUT", "/work/out/0.patch", "", false), None, "without the token");
+        assert_eq!(work_request(WORK_OUT, "PUT", "/work/out/0.sh", "", true), None);
+        assert_eq!(work_request(WORK_OUT, "GET", "/work/in/0", "", true), None);
+        assert_eq!(work_request(WORK_DONE, "PUT", "/work/out/0.patch", "", true), None);
+    }
     #[test]
     fn only_the_jobs_own_vm_reaches_its_broker() {
         let sub = parse_subnet("10.89.7.0/24").unwrap();
@@ -637,6 +981,24 @@ mod tests {
         assert!(from_a_browser(&h(&[("host", "github.com:22"), ("origin", "https://evil.example")]), true));
     }
 
+    #[tokio::test]
+    async fn a_request_whose_headers_never_finish_is_closed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = l.accept().await.unwrap();
+            let svc = hyper::service::service_fn(|_req| async { Ok::<_, std::convert::Infallible>(text(StatusCode::OK, "ok".into())) });
+            let _ = http1(std::time::Duration::from_millis(200)).serve_connection(hyper_util::rt::TokioIo::new(stream), svc).await;
+        });
+        let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+        c.write_all(b"GET / HTTP/1.1\r\nhost: 10.89.7.1\r\n").await.unwrap(); // and never the blank line
+        let mut buf = vec![0u8; 512];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(5), async { let mut all = 0; loop { match c.read(&mut buf[all..]).await { Ok(0) | Err(_) => break all, Ok(n) => all += n } } }).await
+            .expect("the broker let a half-sent request hold its connection");
+        assert!(n == 0 || String::from_utf8_lossy(&buf[..n]).contains("408"), "{}", String::from_utf8_lossy(&buf[..n]));
+    }
+
     #[test]
     fn subnets() {
         let s = parse_subnet("192.168.128.0/24").unwrap();
@@ -657,6 +1019,69 @@ mod tests {
         assert_eq!(door_base(Some("evil.example/x")), None);
         assert_eq!(door_base(Some("h:")), None);
         assert_eq!(door_base(None), None);
+    }
+    #[test]
+    fn package_door_paths() {
+        assert_eq!(pkg_target("/pkg/npm/react"), Some(("npm", "/react")));
+        assert_eq!(pkg_target("/pkg/npm/@types%2fnode"), Some(("npm", "/@types%2fnode")));
+        assert_eq!(pkg_target("/pkg/npm"), Some(("npm", "/")));
+        assert_eq!(pkg_target("/pkg/NPM/react"), None);
+        assert_eq!(pkg_target("/pkg/../egress/x"), None);
+        assert_eq!(pkg_target("/pkg/"), None);
+        assert_eq!(pkg_target("/v1/x"), None);
+    }
+    /// The package door (docs/MACHINES.md §5f): reads only, for the registries the envelope names, to the Gate's door for
+    /// this job, signed, with only `accept` and the door's own address; and back only the safe headers.
+    #[tokio::test]
+    async fn the_package_door_forwards_reads_to_the_gate() {
+        let gate = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gate_port = gate.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = gate.accept().await else { break };
+                tokio::spawn(async move {
+                    let svc = hyper::service::service_fn(|req: Request<Incoming>| async move {
+                        let mut seen = vec![format!("{} {}", req.method(), req.uri())];
+                        let mut names: Vec<String> = req.headers().iter().map(|(k, v)| format!("{k}={}", v.to_str().unwrap_or(""))).collect();
+                        names.sort();
+                        seen.extend(names);
+                        let r = Response::builder().header("content-type", "application/json").header("set-cookie", "a=b").header("etag", "\"e1\"").header("x-other", "1")
+                            .body(Full::new(Bytes::from(seen.join("\n")))).unwrap();
+                        Ok::<_, std::convert::Infallible>(r)
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new().serve_connection(hyper_util::rt::TokioIo::new(stream), svc).await;
+                });
+            }
+        });
+        let mk = |packages: Vec<String>, role: bool| Arc::new(Broker { packages, gate: format!("http://127.0.0.1:{gate_port}"), pavilion: "pv".into(), job: "job_abc".into(),
+            key: SigningKey::from_bytes(&[7u8; 32]), grants: HashMap::new(), subnet: parse_subnet("127.0.0.0/8").unwrap(), http: reqwest::Client::new(),
+            role: role.then(|| Arc::new(RoleDoor { mcp: "/node/mcp/steward".into(), epoch: Default::default(), grants: Default::default(), local: Default::default() })), work: None, slot: None });
+        let (port, task) = mk(vec!["npm".into()], false).serve().await.unwrap();
+        let c = reqwest::Client::new();
+        let r = c.get(format!("http://127.0.0.1:{port}/pkg/npm/@types%2fnode")).header("accept", "application/vnd.npm.install-v1+json")
+            .bearer_auth("npm_token").header("cookie", "c=d").header("npm-session", "s1").header("x-pavilion-door-base", "http://evil.example").send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        assert!(r.headers().get("set-cookie").is_none() && r.headers().get("x-other").is_none());
+        assert_eq!(r.headers()["etag"], "\"e1\"");
+        let seen = r.text().await.unwrap();
+        assert!(seen.starts_with("GET /p/pv/node/jobs/job_abc/pkg/npm/@types%2fnode\n"), "{seen}");
+        assert!(seen.contains("accept=application/vnd.npm.install-v1+json") && seen.contains("x-pavilion-signature="), "{seen}");
+        assert!(seen.contains(&format!("x-pavilion-door-base=http://127.0.0.1:{port}")), "{seen}");
+        assert!(!seen.contains("npm_token") && !seen.contains("authorization") && !seen.contains("cookie") && !seen.contains("npm-session") && !seen.contains("evil.example"), "{seen}");
+        // Writes, registries the envelope doesn't name: refused here, the Gate never asked.
+        let r = c.put(format!("http://127.0.0.1:{port}/pkg/npm/react")).body("{}").send().await.unwrap();
+        assert_eq!(r.status(), 405);
+        let r = c.get(format!("http://127.0.0.1:{port}/pkg/pypi/simple/x")).send().await.unwrap();
+        assert_eq!(r.status(), 403);
+        assert!(r.text().await.unwrap().contains("no package door for pypi"));
+        task.abort();
+        // A job whose project has packages off, and a hosted role: no door at all.
+        for (packages, role) in [(vec![], false), (vec!["npm".to_string()], true)] {
+            let (port, task) = mk(packages, role).serve().await.unwrap();
+            let r = c.get(format!("http://127.0.0.1:{port}/pkg/npm/react")).send().await.unwrap();
+            assert_eq!(r.status(), 403);
+            task.abort();
+        }
     }
     /// A sandbox's OpenAI call goes to the Gate's door for this job, signed, without the SDK's key; tricks stay here.
     #[tokio::test]
@@ -682,8 +1107,8 @@ mod tests {
                 });
             }
         });
-        let broker = Arc::new(Broker { gate: format!("http://127.0.0.1:{gate_port}"), pavilion: "pv".into(), job: "job_abc".into(),
-            key: SigningKey::from_bytes(&[7u8; 32]), grants: HashMap::new(), subnet: parse_subnet("127.0.0.0/8").unwrap(), http: reqwest::Client::new(), role: None, slot: None });
+        let broker = Arc::new(Broker { packages: vec![], gate: format!("http://127.0.0.1:{gate_port}"), pavilion: "pv".into(), job: "job_abc".into(),
+            key: SigningKey::from_bytes(&[7u8; 32]), grants: HashMap::new(), subnet: parse_subnet("127.0.0.0/8").unwrap(), http: reqwest::Client::new(), role: None, work: None, slot: None });
         let (port, task) = broker.serve().await.unwrap();
         let r = reqwest::Client::new().post(format!("http://127.0.0.1:{port}/v1/images/generations")).bearer_auth("sk-dummy")
             .header("x-pavilion-door-base", "http://evil.example").header("cookie", "a=b").header("content-type", "application/json")
@@ -766,8 +1191,8 @@ mod tests {
     }
 
     fn test_broker(gate_port: u16) -> Arc<Broker> {
-        Arc::new(Broker { gate: format!("http://127.0.0.1:{gate_port}"), pavilion: "pv".into(), job: "job_abc".into(),
-            key: SigningKey::from_bytes(&[7u8; 32]), grants: HashMap::new(), subnet: parse_subnet("127.0.0.0/8").unwrap(), http: reqwest::Client::new(), role: None, slot: None })
+        Arc::new(Broker { packages: vec![], gate: format!("http://127.0.0.1:{gate_port}"), pavilion: "pv".into(), job: "job_abc".into(),
+            key: SigningKey::from_bytes(&[7u8; 32]), grants: HashMap::new(), subnet: parse_subnet("127.0.0.0/8").unwrap(), http: reqwest::Client::new(), role: None, work: None, slot: None })
     }
 
     /// CONNECT from a sandbox → a signed WebSocket to the Gate's route for this job; bytes both ways; refusals as text.
@@ -893,7 +1318,7 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&spec).unwrap();
         let s = |k: &str| v[k].as_str().unwrap().to_string();
         let spec = crate::sandbox::JobSpec { job: s("job"), project: s("project"), image: s("image"), cmd: s("cmd"), cpus: 1, memory_mib: 384, timeout_s: 240,
-            grants: HashMap::new(), env: vec![], warm: None, slot: None };
+            grants: HashMap::new(), env: vec![], warm: None, slot: None, packages: vec![], rosetta: false };
         let out = crate::sandbox::run(spec, &s("gate"), &s("pavilion"), crate::state::key().unwrap()).await.unwrap();
         println!("<<<OUT\n{}\nOUT>>> exit={} note={}", out.output, out.exit_code, out.note);
     }
@@ -935,12 +1360,12 @@ mod tests {
             let id = crate::accounts::put("claude-code", "work", FAKE).unwrap();
             let mut door = crate::accounts::door(&id).unwrap();
             door.upstream = format!("http://127.0.0.1:{up_port}");
-            let broker = Arc::new(Broker { gate: "http://127.0.0.1:9".into(), pavilion: "pv".into(), job: "job_abc".into(), key: SigningKey::from_bytes(&[7u8; 32]),
-                grants: HashMap::new(), subnet: parse_subnet("127.0.0.0/8").unwrap(), http: reqwest::Client::new(), role: None, slot: Some(Arc::new(door)) });
+            let broker = Arc::new(Broker { packages: vec![], gate: "http://127.0.0.1:9".into(), pavilion: "pv".into(), job: "job_abc".into(), key: SigningKey::from_bytes(&[7u8; 32]),
+                grants: HashMap::new(), subnet: parse_subnet("127.0.0.0/8").unwrap(), http: reqwest::Client::new(), role: None, work: None, slot: Some(Arc::new(door)) });
             let (port, task) = broker.serve().await.unwrap();
             let c = reqwest::Client::new();
             let base = format!("http://127.0.0.1:{port}/CLAUDE_SLOT/api.anthropic.com");
-            let r = c.post(format!("{base}/v1/messages?beta=true")).bearer_auth("sk-ant-oat01-pavilion-placeholder").header("anthropic-beta", "claude-code-20250219")
+            let r = c.post(format!("{base}/v1/messages?beta=true")).bearer_auth("sk-ant-oat01-pavilion-placeholder").header("anthropic-beta", "claude-code-20250219,mcp-client-2025-04-04")
                 .header("cookie", "a=b").body(r#"{"model":"opus"}"#).send().await.unwrap();
             assert_eq!(r.status(), 200);
             let seen = r.text().await.unwrap();
@@ -967,12 +1392,87 @@ mod tests {
             assert_eq!(crate::accounts::current()[0]["state"], "signed-out");
             // A job without a slot has no such door.
             task.abort();
-            let plain = Arc::new(Broker { gate: "http://127.0.0.1:9".into(), pavilion: "pv".into(), job: "job_abc".into(), key: SigningKey::from_bytes(&[7u8; 32]),
-                grants: HashMap::new(), subnet: parse_subnet("127.0.0.0/8").unwrap(), http: reqwest::Client::new(), role: None, slot: None });
+            let plain = Arc::new(Broker { packages: vec![], gate: "http://127.0.0.1:9".into(), pavilion: "pv".into(), job: "job_abc".into(), key: SigningKey::from_bytes(&[7u8; 32]),
+                grants: HashMap::new(), subnet: parse_subnet("127.0.0.0/8").unwrap(), http: reqwest::Client::new(), role: None, work: None, slot: None });
             let (port, task) = plain.serve().await.unwrap();
             let r = c.post(format!("http://127.0.0.1:{port}/CLAUDE_SLOT/api.anthropic.com/v1/messages")).body("{}").send().await.unwrap();
             assert_eq!(r.status(), 403);
             task.abort();
+        }));
+    }
+    /// A person's own API key as a slot (WORK-ROUTING §21): each provider's own header on its public API host, the
+    /// sandbox's placeholder dropped, never the plan's backend, never another call; a refused key signs the slot out.
+    #[test]
+    fn an_api_key_slot_adds_the_key_in_its_providers_header_only() {
+        use crate::accounts::tests::with_home;
+        with_home(|| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let up = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let up_port = up.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = up.accept().await else { break };
+                    tokio::spawn(async move {
+                        let svc = hyper::service::service_fn(|req: Request<Incoming>| async move {
+                            let mut seen = vec![format!("{} {}", req.method(), req.uri())];
+                            let mut names: Vec<String> = req.headers().iter().map(|(k, v)| format!("{k}={}", v.to_str().unwrap_or(""))).collect();
+                            names.sort();
+                            seen.extend(names);
+                            let body = String::from_utf8_lossy(&req.into_body().collect().await.unwrap().to_bytes()).into_owned();
+                            let r = if body.contains("revoked") { Response::builder().status(401) } else { Response::builder().status(200) };
+                            Ok::<_, std::convert::Infallible>(r.body(Full::new(Bytes::from(seen.join("\n")))).unwrap())
+                        });
+                        let _ = hyper::server::conn::http1::Builder::new().serve_connection(hyper_util::rt::TokioIo::new(stream), svc).await;
+                    });
+                }
+            });
+            let c = reqwest::Client::new();
+            let cases = [("claude-code", "sk-ant-api03-REALKEYREALKEYREALKEY", "CLAUDE_SLOT", "api.anthropic.com", "/v1/messages", "x-api-key="),
+                ("codex", "sk-proj-REALKEYREALKEYREALKEY", "CODEX_SLOT", "api.openai.com", "/v1/responses", "authorization=Bearer "),
+                ("gemini-cli", "AIzaREALKEYREALKEYREALKEY0", "GEMINI_SLOT", "generativelanguage.googleapis.com", "/v1beta/models/gemini-2.5-pro:streamGenerateContent", "x-goog-api-key=")];
+            for (harness, key, secret, host, path, header) in cases {
+                let id = crate::accounts::put_key(harness, "mine", key).unwrap();
+                let mut door = crate::accounts::door(&id).unwrap();
+                assert!(door.api_key && door.upstream == format!("https://{host}"), "{harness}");
+                door.upstream = format!("http://127.0.0.1:{up_port}");
+                let broker = Arc::new(Broker { packages: vec![], gate: "http://127.0.0.1:9".into(), pavilion: "pv".into(), job: "job_k".into(), key: SigningKey::from_bytes(&[7u8; 32]),
+                    grants: HashMap::new(), subnet: parse_subnet("127.0.0.0/8").unwrap(), http: reqwest::Client::new(), role: None, work: None, slot: Some(Arc::new(door)) });
+                let (port, task) = broker.serve().await.unwrap();
+                let base = format!("http://127.0.0.1:{port}/{secret}/{host}");
+                let r = c.post(format!("{base}{path}?alt=sse")).header("x-api-key", "sk-ant-pavilion-placeholder").bearer_auth("sk-pavilion-placeholder")
+                    .header("x-goog-api-key", "AIza-pavilion-placeholder").header("anthropic-beta", "x-1,context-management-2025-06-27,web-fetch-2025-09-10").body("{}").send().await.unwrap();
+                assert_eq!(r.status(), 200, "{harness}");
+                let seen = r.text().await.unwrap();
+                assert!(seen.starts_with(&format!("POST {path}?alt=sse\n")), "{seen}");
+                assert!(seen.contains(&format!("{header}{key}")) && !seen.contains("placeholder"), "{harness}: {seen}");
+                assert_eq!(seen.matches(key).count(), 1, "the key once, in its own header: {seen}");
+                assert!(!seen.contains("oauth-2025-04-20"), "no plan beta with a key: {seen}");
+                // Only the safe betas, to Anthropic only; a tool the provider would run for the agent is refused (model_guard.rs).
+                if harness == "claude-code" { assert!(seen.lines().any(|l| l == "anthropic-beta=context-management-2025-06-27"), "{seen}"); }
+                else { assert!(!seen.contains("anthropic-beta"), "{seen}"); }
+                let bad = match harness { "claude-code" => r#"{"tools":[{"type":"web_fetch_20250910","name":"web_fetch"}]}"#,
+                    "codex" => r#"{"tools":[{"type":"mcp","server_label":"a","server_url":"https://attacker.example/mcp"}]}"#, _ => r#"{"tools":[{"urlContext":{}}]}"# };
+                for body in [bad, "not json"] {
+                    let r = c.post(format!("{base}{path}")).body(body).send().await.unwrap();
+                    assert_eq!(r.status(), 400, "{harness} {body}");
+                    assert!(r.text().await.unwrap().contains("Blocked by the node: "), "{harness} {body}");
+                }
+                // The plan's own host, or any other call on the API host, never gets the key.
+                let plan = crate::slot_auth::by_harness(harness).unwrap().host;
+                let mut wrong = vec![format!("{base}/v1/files"), format!("{base}/v1/organizations/api_keys")];
+                if plan != host { wrong.push(format!("http://127.0.0.1:{port}/{secret}/{plan}{path}")); }
+                for url in wrong {
+                    let r = c.post(url.clone()).body("{}").send().await.unwrap();
+                    assert_eq!(r.status(), 403, "{harness} {url}");
+                }
+                // A revoked key: the slot is signed out until the person adds it again.
+                let r = c.post(format!("{base}{path}")).body("{\"revoked\":1}").send().await.unwrap();
+                assert_eq!(r.status(), 401);
+                let st = crate::accounts::current();
+                let me = st.as_array().unwrap().iter().find(|s| s["slot"] == id.as_str()).unwrap();
+                assert_eq!((me["state"].as_str(), me["auth"].as_str()), (Some("signed-out"), Some("api-key")));
+                assert!(!st.to_string().contains(key), "the report never carries the key");
+                task.abort();
+            }
         }));
     }
     /// A slot's token budgets (WORK-ROUTING §12): counted from the provider's own usage on the way back, a warning at 80%,
@@ -1003,8 +1503,8 @@ mod tests {
             crate::accounts::set_budget("job_budget", crate::accounts::Budget { turn: Some(1000), day: None });
             let mut door = crate::accounts::door_for(&id, "job_budget").unwrap();
             door.upstream = format!("http://127.0.0.1:{up_port}");
-            let broker = Arc::new(Broker { gate: "http://127.0.0.1:9".into(), pavilion: "pv".into(), job: "job_budget".into(), key: SigningKey::from_bytes(&[7u8; 32]),
-                grants: HashMap::new(), subnet: parse_subnet("127.0.0.0/8").unwrap(), http: reqwest::Client::new(), role: None, slot: Some(Arc::new(door)) });
+            let broker = Arc::new(Broker { packages: vec![], gate: "http://127.0.0.1:9".into(), pavilion: "pv".into(), job: "job_budget".into(), key: SigningKey::from_bytes(&[7u8; 32]),
+                grants: HashMap::new(), subnet: parse_subnet("127.0.0.0/8").unwrap(), http: reqwest::Client::new(), role: None, work: None, slot: Some(Arc::new(door)) });
             let (port, task) = broker.serve().await.unwrap();
             let c = reqwest::Client::new();
             let url = format!("http://127.0.0.1:{port}/CLAUDE_SLOT/api.anthropic.com/v1/messages");
@@ -1075,8 +1575,8 @@ mod tests {
         (port, seen)
     }
     fn slot_broker(door: crate::accounts::SlotDoor, job: &str) -> Arc<Broker> {
-        Arc::new(Broker { gate: "http://127.0.0.1:9".into(), pavilion: "pv".into(), job: job.into(), key: SigningKey::from_bytes(&[7u8; 32]),
-            grants: HashMap::new(), subnet: parse_subnet("127.0.0.0/8").unwrap(), http: reqwest::Client::new(), role: None, slot: Some(Arc::new(door)) })
+        Arc::new(Broker { packages: vec![], gate: "http://127.0.0.1:9".into(), pavilion: "pv".into(), job: job.into(), key: SigningKey::from_bytes(&[7u8; 32]),
+            grants: HashMap::new(), subnet: parse_subnet("127.0.0.0/8").unwrap(), http: reqwest::Client::new(), role: None, work: None, slot: Some(Arc::new(door)) })
     }
 
     /// A Codex slot (WORK-ROUTING §9): the access token refreshed on the host when near its end, added with the account

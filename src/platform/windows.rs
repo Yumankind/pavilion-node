@@ -266,33 +266,68 @@ mod win {
         Ok(())
     }
 
-    /// `pavilion-node service install | uninstall | status`: a scheduled task at logon.
+    fn install() -> Result<String> {
+        let exe = std::env::current_exe()?.to_string_lossy().to_string();
+        let user = String::from_utf8_lossy(&sys("whoami.exe").output()?.stdout).trim().to_string();
+        if user.is_empty() { bail!("couldn't tell who is logged on (whoami)"); }
+        let x = task_xml(&exe, &user).map_err(|e| anyhow!(e))?;
+        // Task Scheduler reads UTF-16 with a byte order mark.
+        let f = crate::state::dir().join("task.xml");
+        std::fs::create_dir_all(crate::state::dir())?;
+        std::fs::write(&f, [vec![0xFF, 0xFE], x.encode_utf16().flat_map(|u| u.to_le_bytes()).collect()].concat())?;
+        let st = sys("schtasks.exe").args(["/Create", "/TN", TASK, "/XML"]).arg(&f).arg("/F").status();
+        let _ = std::fs::remove_file(&f);
+        if !st?.success() { bail!("schtasks /Create failed"); }
+        Ok(user)
+    }
+    fn task_exists() -> bool { sys("schtasks.exe").args(["/Query", "/TN", TASK]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().map_or(false, |s| s.success()) }
+    /// Windows has no run lock yet (state.rs): the node runs when it wrote live.json in the last few seconds.
+    fn wait_running(secs: u64, want: bool) -> bool {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+        loop {
+            let r = crate::monitor::running();
+            if r == want || std::time::Instant::now() >= end { return r; }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    }
+
+    /// `pavilion-node service install | uninstall | status | start | stop | restart`: a scheduled task at logon.
     pub fn service(args: &[String]) -> Result<()> {
-        match args.first().map(String::as_str) {
-            Some("install") => {
-                let exe = std::env::current_exe()?.to_string_lossy().to_string();
-                let user = String::from_utf8_lossy(&sys("whoami.exe").output()?.stdout).trim().to_string();
-                if user.is_empty() { bail!("couldn't tell who is logged on (whoami)"); }
-                let x = task_xml(&exe, &user).map_err(|e| anyhow!(e))?;
-                // Task Scheduler reads UTF-16 with a byte order mark.
-                let f = crate::state::dir().join("task.xml");
-                std::fs::create_dir_all(crate::state::dir())?;
-                std::fs::write(&f, [vec![0xFF, 0xFE], x.encode_utf16().flat_map(|u| u.to_le_bytes()).collect()].concat())?;
-                let st = sys("schtasks.exe").args(["/Create", "/TN", TASK, "/XML"]).arg(&f).arg("/F").status();
-                let _ = std::fs::remove_file(&f);
-                if !st?.success() { bail!("schtasks /Create failed"); }
-                println!("pavilion-node now starts when {user} logs on (Task Scheduler › {TASK}). Start it now: schtasks /Run /TN \"{TASK}\"");
-                Ok(())
+        use crate::platform::service_words::{parse, Cmd};
+        let start = || -> Result<String> {
+            if crate::monitor::running() { return Ok("It's already running.".into()); }
+            if crate::state::load().is_err() { bail!(crate::platform::service_words::NOT_JOINED); }
+            if !task_exists() { install()?; }
+            if !sys("schtasks.exe").args(["/Run", "/TN", TASK]).stdout(std::process::Stdio::null()).status()?.success() { bail!("Task Scheduler didn't start it (schtasks /Run)"); }
+            if wait_running(20, true) { Ok("Started: it runs in the background and starts again whenever you log on.".into()) }
+            else { bail!("it didn't start within 20 seconds; look in Task Scheduler › {TASK} for its last result") }
+        };
+        let stop = || -> Result<String> {
+            let was = crate::monitor::running();
+            if task_exists() { let _ = sys("schtasks.exe").args(["/End", "/TN", TASK]).stdout(std::process::Stdio::null()).status(); }
+            // live.json goes stale 10 s after the node's last write.
+            match (was, wait_running(15, false)) {
+                (_, true) => bail!("pavilion-node run wasn't started by Task Scheduler, so it keeps running: stop it where it runs (Ctrl-C)"),
+                (true, false) => Ok("Stopped. It starts again when you log on, or with pavilion-node service start.".into()),
+                (false, false) => Ok("It wasn't running.".into()),
             }
-            Some("uninstall") => {
+        };
+        match parse(args)? {
+            Cmd::Install => {
+                let user = install()?;
+                println!("pavilion-node now starts when {user} logs on (Task Scheduler › {TASK}). Start it now: pavilion-node service start");
+            }
+            Cmd::Uninstall => {
                 let _ = sys("schtasks.exe").args(["/End", "/TN", TASK]).status();
                 if !sys("schtasks.exe").args(["/Delete", "/TN", TASK, "/F"]).status()?.success() { bail!("schtasks /Delete failed"); }
                 println!("removed; sandboxes it left are stopped the next time the node runs");
-                Ok(())
             }
-            None | Some("status") => { let _ = sys("schtasks.exe").args(["/Query", "/TN", TASK, "/V", "/FO", "LIST"]).creation_flags(0).status()?; Ok(()) }
-            Some(x) => bail!("unknown: service {x}. Use: service install | service uninstall | service status"),
+            Cmd::Status => { let _ = sys("schtasks.exe").args(["/Query", "/TN", TASK, "/V", "/FO", "LIST"]).creation_flags(0).status()?; }
+            Cmd::Start => println!("{}", start()?),
+            Cmd::Stop => println!("{}", stop()?),
+            Cmd::Restart => { stop()?; println!("{}", start()?); }
         }
+        Ok(())
     }
 
     /// Waits for Ctrl-C, Ctrl-Break, the console closing, logoff or shutdown.

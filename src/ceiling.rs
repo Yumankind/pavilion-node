@@ -1,7 +1,8 @@
 //! The local ceiling (docs/MACHINES.md §3): limits set by whoever installed the node, which the cloud can never raise.
 //! The file is owned by root (Administrators on Windows): the node reads it, and refuses to trust it if anyone else
 //! could have written it. Two sections are read here, each on its own, so a mistake in one never changes the other:
-//! `devices:` (docs/DEVICES.md §3b), `jobs:` (docs/MACHINES.md §3) and `screen:` (docs/STREAMS.md step 4).
+//! `devices:` (docs/DEVICES.md §3b), `jobs:` (docs/MACHINES.md §3) and `screen:` (docs/STREAMS.md step 4); `remote:`
+//! (MACHINES.md §5e) and the one-line `h264: local-only` (docs/STREAMS.md step 7) below them.
 //!
 //! ```text
 //! # /Library/Application Support/pavilion-node/ceiling   (macOS; /etc/pavilion-node/ceiling on Linux,
@@ -22,7 +23,9 @@
 //! ```
 //!
 //! Devices: no file, `devices: none`, an unreadable or untrusted file, or any mistake in the section all mean no devices.
-//! Jobs: no file or no `jobs:` section means today's defaults (every kind, any image with a sane name); `jobs: none`
+//! Jobs: no file, no `jobs:` section or no `kinds:` line means the node's default kinds: on a machine in signed mode
+//! (orders.rs, every machine joined since 3 Dec 2026) `DEFAULT_KINDS` (command, agent, cli: the sandboxed ones), on a
+//! machine still in the mode it had before, every kind; images default to the node's own (`NODE_IMAGES`). `jobs: none`
 //! means no jobs; a `jobs:` section the node can't trust or read, or with any mistake, means no jobs at all.
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -176,7 +179,7 @@ pub fn parse(text: &str) -> Result<Devices, String> {
 /// The ceiling capability a tool needs (DEVICES-PROTOCOL.md §5).
 pub fn capability_of(tool: &str) -> Option<&'static str> {
     Some(match tool {
-        "camera_snapshot" | "camera_clip" => "camera",
+        "camera_snapshot" | "camera_clip" | "live_video_start" => "camera",
         "record_audio" => "mic",
         "play_audio" => "speaker",
         "screen_capture" => "screen",
@@ -222,13 +225,23 @@ impl Devices {
 
 /// The job kinds the node knows: commands, agent jobs (agent.rs), CLI connector jobs (cli.rs), media jobs (media/).
 /// `host`: the long-lived sandboxes of a role this machine hosts (the Steward, an orchestrator; roles.rs).
-pub const JOB_KINDS: &[&str] = &["command", "agent", "cli", "media", "host"];
+/// `remote`: work a member's own agent sent (remote.rs, MACHINES.md §5e): always in a fresh VM in the node's own image.
+/// `ios-build` and `ios-release`: a client's iOS app built in a macOS VM, and signed and sent to TestFlight (ios.rs).
+pub const JOB_KINDS: &[&str] = &["command", "agent", "cli", "media", "host", "remote", "ios-build", "ios-release", "live"];
+/// The kinds a machine in signed mode runs when its ceiling names none (security audit 3 Dec 2026, H2): the three that
+/// run in a fresh sandbox with no host folders and only the broker for a network, a command only when a person signed
+/// it. The rest run models or signing on the host (`media`, `ios-release`), keep long-lived sandboxes for the pavilion
+/// (`host`, `live`), or take work from members' own agents (`remote`) or a client's builds (`ios-build`): each is the
+/// owner's choice, written in the root-owned ceiling (`pavilion-node ceiling jobs …` prints the lines).
+pub const DEFAULT_KINDS: &[&str] = &["command", "agent", "cli"];
 
 /// The `jobs:` section. `None` means no limit from the ceiling; an empty set means nothing is allowed.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Jobs {
     pub kinds: Option<BTreeSet<String>>,
     pub images: Option<BTreeSet<String>>,
+    /// `kinds` is `DEFAULT_KINDS` because the ceiling names none (signed mode), not because someone wrote them.
+    pub defaulted: bool,
 }
 
 /// The node's own rule for an image name, whatever the ceiling says: 3 to 200 characters, lowercase letters, digits and
@@ -311,13 +324,14 @@ pub fn parse_jobs(text: &str) -> Result<Option<Jobs>, String> {
 pub fn load_jobs() -> Result<Jobs, String> {
     if crate::state::paused() { return Err("this computer's owner paused pavilion-node (pavilion-node resume, on the machine, starts it again)".into()); }
     let p = path();
+    let signed = crate::orders::mode() == crate::orders::Mode::Signed;
     let text = match std::fs::read_to_string(&p) {
         Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Jobs::node_default()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Jobs::node_default().with_default_kinds(signed)),
         // It may hold a jobs: section the node can't see; run nothing rather than guess.
         Err(e) => return Err(format!("the node can't read this computer's ceiling file {} ({e}), so it runs no jobs until it can", p.display())),
     };
-    jobs_from(&p, &text, trusted(&p))
+    jobs_from(&p, &text, trusted(&p)).map(|j| j.with_default_kinds(signed))
 }
 
 /// `load_jobs` once the file is read: only a file that has a `jobs:` section can stop jobs.
@@ -334,7 +348,7 @@ fn jobs_from(p: &std::path::Path, text: &str, trust: Result<(), String>) -> Resu
 /// The images a node runs without a `jobs: images:` list (security audit 23 Nov 2026 #4): what it uses itself. Command
 /// jobs get Alpine unless the person named another; agent jobs and hosted roles the worker image; CLI jobs the image the
 /// owner set for each tool. Anything else needs the owner to list it in the ceiling file.
-pub const NODE_IMAGES: &[&str] = &["docker.io/library/alpine:3.22", "docker.io/library/node:24-bookworm-slim", "pavilion-dev:2", "pavilion-dev:1"];
+pub const NODE_IMAGES: &[&str] = &["docker.io/library/alpine:3.22", "docker.io/library/node:24-bookworm-slim", "pavilion-dev:3", "pavilion-dev:2", "pavilion-dev:1"];
 
 impl Jobs {
     /// No `jobs:` section: every kind, the node's own images (and those this machine's owner configured) only.
@@ -343,8 +357,14 @@ impl Jobs {
         images.insert(crate::agent::image());
         let cfg = crate::state::config();
         if let Some(h) = cfg["host_image"].as_str().filter(|i| image_shape_ok(i)) { images.insert(h.into()); }
+        images.insert(crate::live_agent::image_from(&cfg)); // a live session's agent (live_agent.rs)
         for t in crate::cli::tools_from(&cfg) { images.insert(t.image); }
-        Jobs { kinds: None, images: Some(images) }
+        Jobs { kinds: None, images: Some(images), defaulted: false }
+    }
+    /// No `kinds:` written: on a machine in signed mode, `DEFAULT_KINDS` (said so in its refusals); else as it was.
+    pub fn with_default_kinds(mut self, signed: bool) -> Jobs {
+        if signed && self.kinds.is_none() { self.kinds = Some(DEFAULT_KINDS.iter().map(|s| s.to_string()).collect()); self.defaulted = true; }
+        self
     }
     /// Whether the ceiling lets this computer run a job of this kind, and why not.
     pub fn allows_kind(&self, kind: &str) -> Result<(), String> {
@@ -352,6 +372,8 @@ impl Jobs {
             None => Ok(()),
             Some(k) if k.is_empty() => Err("this computer's ceiling allows no jobs (jobs: none)".into()),
             Some(k) if k.contains(kind) => Ok(()),
+            Some(k) if self.defaulted => Err(format!("this machine runs {} jobs only unless its ceiling lists more, and it lists no kinds: whoever installed it adds {kind} (`pavilion-node ceiling jobs` prints the lines for {})",
+                k.iter().cloned().collect::<Vec<_>>().join(", "), path().display())),
             Some(k) => Err(format!("this computer's ceiling doesn't allow {kind} jobs (jobs: kinds: {})", k.iter().cloned().collect::<Vec<_>>().join(", "))),
         }
     }
@@ -369,7 +391,7 @@ impl Jobs {
         let kinds = match &self.kinds {
             None => "job kinds: all".to_string(),
             Some(k) if k.is_empty() => return "jobs: none (this computer runs no jobs)".into(),
-            Some(k) => format!("job kinds: {} only", k.iter().cloned().collect::<Vec<_>>().join(", ")),
+            Some(k) => format!("job kinds: {} only{}", k.iter().cloned().collect::<Vec<_>>().join(", "), if self.defaulted { " (signed mode's default: the ceiling lists none)" } else { "" }),
         };
         let images = match &self.images {
             None => "images: any, if the name is sane".to_string(),
@@ -389,12 +411,14 @@ impl Jobs {
 /* ---------- screen: whether this computer's own screen may be watched live, and driven ---------- */
 
 /// The `screen:` section (docs/STREAMS.md step 4, D3). Both off unless the file says so: no file, no section, a file
-/// the node can't trust, or any mistake in the section all mean off.
+/// the node can't trust, or any mistake in the section all mean off. `control: on` asks the person at the computer
+/// before each new control session (Allow / Deny on its screen; security audit 3 Dec 2026, M3); `control:
+/// without-asking` is for a computer nobody sits at, and grants it at once as before.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Screen { pub watch: bool, pub control: bool }
+pub struct Screen { pub watch: bool, pub control: bool, pub without_asking: bool }
 
-/// Reads the `screen:` section. Strict: only `watch` and `control`, each `on` or `off`, once; `control: on` needs
-/// `watch: on`; `screen: off` is the same as no section.
+/// Reads the `screen:` section. Strict: only `watch` (`on` or `off`) and `control` (`on`, `without-asking` or `off`),
+/// each once; control needs `watch: on`; `screen: off` is the same as no section.
 pub fn parse_screen(text: &str) -> Result<Screen, String> {
     let (mut sc, mut inside, mut seen) = (Screen::default(), false, false);
     let mut keys: BTreeSet<String> = BTreeSet::new();
@@ -417,8 +441,16 @@ pub fn parse_screen(text: &str) -> Result<Screen, String> {
         let (k, v) = line.trim().split_once(':').ok_or_else(|| format!("{:?} should be `setting: on` or `off`", line.trim()))?;
         let (k, v) = (k.trim(), v.trim());
         if !keys.insert(k.to_string()) { return Err(format!("{k}: appears twice under screen:")); }
-        let on = match v { "on" => true, "off" => false, _ => return Err(format!("{k}: {v:?} should be on or off")) };
-        match k { "watch" => sc.watch = on, "control" => sc.control = on, _ => return Err(format!("{k:?} isn't a screen setting (watch, control)")) }
+        match (k, v) {
+            ("watch", "on") => sc.watch = true,
+            ("watch", "off") => sc.watch = false,
+            ("control", "on") => sc.control = true,
+            ("control", "without-asking") => { sc.control = true; sc.without_asking = true; }
+            ("control", "off") => sc.control = false,
+            ("watch", _) => return Err(format!("watch: {v:?} should be on or off")),
+            ("control", _) => return Err(format!("control: {v:?} should be on (asks the person here first), without-asking (a computer nobody sits at) or off")),
+            _ => return Err(format!("{k:?} isn't a screen setting (watch, control)")),
+        }
     }
     if sc.control && !sc.watch { return Err("control: on needs watch: on".into()); }
     Ok(sc)
@@ -432,6 +464,134 @@ pub fn load_screen() -> (Screen, Option<String>) {
     if matches!(parsed, Ok(Screen { watch: false, .. })) { return (Screen::default(), None); }
     if let Err(why) = trusted(&p) { return (Screen::default(), Some(why)); }
     match parsed { Ok(s) => (s, None), Err(why) => (Screen::default(), Some(format!("the screen: section of {} has a mistake ({why}), so the screen is off", p.display()))) }
+}
+
+/* ---------- remote: work from members' own agents on a machine nobody operates (MACHINES.md §5e) ---------- */
+
+/// The `remote:` section. Set only here, by whoever installed the node (the Gate and the console can't): whether nobody
+/// operates this computer, and if so, after how long a request to its owner that nobody answered is approved by itself —
+/// for sandboxed work, and separately for media work that runs a model on the host. All off unless written here.
+/// ```text
+/// remote:
+///   unattended: on                  # nobody operates this computer
+///   auto_approve: 15m               # members' agents' sandboxed work, unanswered this long (5m to 24h)
+///   auto_approve_media_on_host: 1h  # their media work, whose model runs on the host (5m to 24h)
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Remote { pub unattended: bool, pub work_after_s: Option<u64>, pub media_after_s: Option<u64>,
+    /// Whether a member's agent's media work may run its model on this computer's host at all (the machine's own consent,
+    /// besides its owner's switch in the console): off unless written here.
+    pub media_on_host: bool }
+pub const AUTO_MIN_S: u64 = 300;
+pub const AUTO_MAX_S: u64 = 86_400;
+impl Remote {
+    /// The auto-approval that counts: only on an unattended machine.
+    pub fn after(&self, media: bool) -> Option<u64> { if !self.unattended { return None; } if media { self.media_after_s } else { self.work_after_s } }
+    pub fn to_json(&self) -> Value { json!({ "unattended": self.unattended, "work_after_s": self.after(false), "media_after_s": self.after(true), "media_on_host": self.media_on_host }) }
+}
+/// `15m`, `2h`: 5 minutes to 24 hours.
+pub fn parse_duration(v: &str) -> Result<u64, String> {
+    let (n, unit) = v.split_at(v.len().saturating_sub(1));
+    let n: u64 = n.parse().map_err(|_| format!("{v:?} should be minutes or hours, like 15m or 2h"))?;
+    let s = match unit { "m" => n * 60, "h" => n * 3600, _ => return Err(format!("{v:?} should be minutes or hours, like 15m or 2h")) };
+    if !(AUTO_MIN_S..=AUTO_MAX_S).contains(&s) { return Err(format!("{v}: auto-approval is 5m to 24h")); }
+    Ok(s)
+}
+/// Reads the `remote:` section. Strict, like `screen:`: only its three settings, each once.
+pub fn parse_remote(text: &str) -> Result<Remote, String> {
+    let (mut r, mut inside, mut seen) = (Remote::default(), false, false);
+    let mut keys: BTreeSet<String> = BTreeSet::new();
+    for raw in text.lines() {
+        let line = raw.split(" #").next().unwrap_or("");
+        let line = if line.trim_start().starts_with('#') { "" } else { line };
+        if line.trim().is_empty() { continue; }
+        if !(line.starts_with(' ') || line.starts_with('\t')) {
+            let (k, v) = line.split_once(':').map(|(k, v)| (k.trim(), v.trim())).unwrap_or((line.trim(), ""));
+            if ["auto_approve", "auto_approve_media_on_host", "media_on_host"].contains(&k) { return Err(format!("{k}: belongs under remote:, indented")); }
+            inside = k == "remote";
+            if inside {
+                if seen { return Err("remote: appears twice".into()); }
+                seen = true;
+                if v == "off" || v == "none" { inside = false; } else if !v.is_empty() { return Err(format!("remote: {v:?}: write `remote: off` or a section below it")); }
+            }
+            continue;
+        }
+        if !inside { continue; }
+        let (k, v) = line.trim().split_once(':').ok_or_else(|| format!("{:?} should be `setting: value`", line.trim()))?;
+        let (k, v) = (k.trim(), v.trim());
+        if !keys.insert(k.to_string()) { return Err(format!("{k}: appears twice under remote:")); }
+        match k {
+            "unattended" => r.unattended = match v { "on" | "true" => true, "off" | "false" => false, _ => return Err(format!("unattended: {v:?} should be on or off")) },
+            "auto_approve" => r.work_after_s = Some(parse_duration(v)?),
+            "auto_approve_media_on_host" => r.media_after_s = Some(parse_duration(v)?),
+            "media_on_host" => r.media_on_host = match v { "on" | "true" => true, "off" | "false" => false, _ => return Err(format!("media_on_host: {v:?} should be on or off")) },
+            _ => return Err(format!("{k:?} isn't a remote setting (unattended, auto_approve, media_on_host, auto_approve_media_on_host)")),
+        }
+    }
+    if (r.work_after_s.is_some() || r.media_after_s.is_some()) && !r.unattended { return Err("auto_approve needs unattended: on (nobody operates this computer)".into()); }
+    if r.media_after_s.is_some() && !r.media_on_host { return Err("auto_approve_media_on_host needs media_on_host: on".into()); }
+    Ok(r)
+}
+/// This computer's `remote:` settings now: all off when there's no file, no section, a file the node can't trust, or a mistake.
+pub fn load_remote() -> (Remote, Option<String>) {
+    let p = path();
+    let Ok(text) = std::fs::read_to_string(&p) else { return (Remote::default(), None) };
+    let parsed = parse_remote(&text);
+    if matches!(parsed, Ok(r) if r == Remote::default()) { return (Remote::default(), None); }
+    if let Err(why) = trusted(&p) { return (Remote::default(), Some(why)); }
+    match parsed { Ok(r) => (r, None), Err(why) => (Remote::default(), Some(format!("the remote: section of {} has a mistake ({why}), so nothing is approved by itself", p.display()))) }
+}
+/// The lines to add to the ceiling for `pavilion-node ceiling remote …`: printed, never written (the file is root's).
+pub fn remote_lines(args: &[String]) -> Result<String, String> {
+    let (mut unattended, mut work, mut media, mut on_host) = (false, None, None, false);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--unattended" => unattended = true,
+            "--media-on-host" => on_host = true,
+            "--auto-approve-after" => work = Some(it.next().ok_or("--auto-approve-after takes a time, like 15m")?.clone()),
+            "--auto-approve-media-on-host-after" => media = Some(it.next().ok_or("--auto-approve-media-on-host-after takes a time, like 1h")?.clone()),
+            x => return Err(format!("{x:?}: use --unattended, --auto-approve-after <5m–24h>, --media-on-host, --auto-approve-media-on-host-after <5m–24h>")),
+        }
+    }
+    for d in [&work, &media].into_iter().flatten() { parse_duration(d)?; }
+    if (work.is_some() || media.is_some()) && !unattended { return Err("auto-approval is for a machine nobody operates: add --unattended".into()); }
+    let mut s = String::from("remote:\n");
+    s.push_str(&format!("  unattended: {}\n", if unattended { "on" } else { "off" }));
+    if let Some(w) = work { s.push_str(&format!("  auto_approve: {w}\n")); }
+    if on_host { s.push_str("  media_on_host: on\n"); }
+    if let Some(m) = media { s.push_str(&format!("  auto_approve_media_on_host: {m}\n")); }
+    let check = parse_remote(&s)?;
+    let _ = check;
+    Ok(s)
+}
+
+/// The lines for `pavilion-node ceiling jobs <kind>…`: printed, never written (the file is root's). With no kinds, the
+/// default (`DEFAULT_KINDS`) written out, so a machine in signed mode and one before it read the same.
+pub fn jobs_lines(args: &[String]) -> Result<String, String> {
+    let kinds: Vec<String> = if args.is_empty() { DEFAULT_KINDS.iter().map(|s| s.to_string()).collect() } else { args.iter().flat_map(|a| list(a)).collect() };
+    let s = format!("jobs:\n  kinds: {}\n", kinds.join(", "));
+    parse_jobs(&s)?;
+    Ok(s)
+}
+
+/* ---------- h264: whether the console may switch on Cisco's openh264 here (docs/STREAMS.md step 7) ---------- */
+
+/// The `h264:` line: `local-only` refuses the console's "on" (the owner switches it on at this computer, with
+/// `pavilion-node h264 on`); `remote`, or no line, lets the machine's owner switch it on from its page in the console,
+/// after accepting Cisco's licence there. "Off" always works from both. Returns (local only, a mistake to report).
+pub fn parse_h264(text: &str) -> (bool, Option<String>) {
+    match crate::orders::ceiling_line(text, "h264").as_deref() {
+        None | Some("remote") => (false, None),
+        Some("local-only") => (true, None),
+        // A mistake can only make it stricter: whoever wrote the line meant something other than the default.
+        Some(v) => (true, Some(format!("the ceiling's h264: {v:?} is neither local-only nor remote, so the console can't switch H.264 on here"))),
+    }
+}
+/// This computer's `h264:` line now. Read even from a file the node wouldn't otherwise trust: it can only refuse more
+/// (as `commands: signed`). No file means the console may switch it.
+pub fn h264_local_only() -> (bool, Option<String>) {
+    std::fs::read_to_string(path()).map(|t| parse_h264(&t)).unwrap_or((false, None))
 }
 
 /// What the network of a job's sandbox is. Not set in the ceiling: it is always this (sandbox.rs).
@@ -452,11 +612,17 @@ pub fn status_line() -> String {
     let file = if path().exists() { path().display().to_string() } else { format!("no file at {}", path().display()) };
     let screen = match load_screen() {
         (_, Some(p)) => format!("screen: off ({p})"),
-        (Screen { watch: true, control: true }, None) => "screen: owners may watch and drive it".into(),
+        (Screen { watch: true, control: true, without_asking: true }, None) => "screen: owners may watch and drive it, WITHOUT asking the person here (control: without-asking)".into(),
+        (Screen { watch: true, control: true, .. }, None) => "screen: owners may watch it, and drive it once the person here allows each new control session".into(),
         (Screen { watch: true, .. }, None) => "screen: owners may watch it".into(),
         _ => "screen: off".into(),
     };
-    format!("ceiling ({file}): {jobs} · {NETWORK} · {devices} · {screen}")
+    let h264 = match h264_local_only() {
+        (_, Some(why)) => format!("h264: only switched on here ({why})"),
+        (true, None) => "h264: only switched on here (local-only)".into(),
+        (false, None) => "h264: its owner may switch it from the console too".into(),
+    };
+    format!("ceiling ({file}): {jobs} · {NETWORK} · {devices} · {screen} · {h264}")
 }
 
 /// Minutes after midnight, this computer's local time.
@@ -481,6 +647,39 @@ pub fn local_tz() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_auto_approval_is_set_only_here_and_only_for_an_unattended_machine() {
+        let r = parse_remote("remote:\n  unattended: on\n  auto_approve: 15m\n  media_on_host: on\n  auto_approve_media_on_host: 2h\n").unwrap();
+        assert_eq!(r, Remote { unattended: true, work_after_s: Some(900), media_after_s: Some(7200), media_on_host: true });
+        assert_eq!((r.after(false), r.after(true)), (Some(900), Some(7200)));
+        assert_eq!(parse_remote("").unwrap(), Remote::default());
+        assert_eq!(parse_remote("remote: off\n").unwrap(), Remote::default());
+        // An operator present: nothing is approved by itself, and auto_approve without unattended is a mistake.
+        assert_eq!(parse_remote("remote:\n  unattended: off\n").unwrap().after(false), None);
+        assert!(parse_remote("remote:\n  auto_approve: 15m\n").unwrap_err().contains("unattended"));
+        for bad in ["remote:\n  unattended: on\n  auto_approve: 1m\n", "remote:\n  unattended: on\n  auto_approve: 25h\n", "remote:\n  unattended: on\n  auto_approve: soon\n",
+            "remote:\n  unattended: maybe\n", "remote:\n  auto: 15m\n", "auto_approve: 15m\n", "remote:\n  unattended: on\n  unattended: on\n"] {
+            assert!(parse_remote(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(Remote { unattended: false, work_after_s: Some(900), media_after_s: None, media_on_host: false }.to_json(), json!({ "unattended": false, "work_after_s": null, "media_after_s": null, "media_on_host": false }));
+        // `pavilion-node ceiling remote …` prints what to add, checked the same way.
+        let a = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(remote_lines(&a(&["--unattended", "--auto-approve-after", "15m"])).unwrap(), "remote:\n  unattended: on\n  auto_approve: 15m\n");
+        assert!(remote_lines(&a(&["--auto-approve-after", "15m"])).unwrap_err().contains("--unattended"));
+        assert!(remote_lines(&a(&["--unattended", "--auto-approve-media-on-host-after", "3m"])).is_err());
+        // Media on the host is the machine's own consent too (review M-C): off unless written, and its auto-approval needs it.
+        assert!(!parse_remote("remote:\n  unattended: on\n").unwrap().media_on_host);
+        assert!(parse_remote("remote:\n  media_on_host: on\n").unwrap().media_on_host);
+        assert!(parse_remote("remote:\n  unattended: on\n  auto_approve_media_on_host: 1h\n").unwrap_err().contains("media_on_host: on"));
+        assert_eq!(remote_lines(&a(&["--media-on-host"])).unwrap(), "remote:\n  unattended: off\n  media_on_host: on\n");
+        // The example's remote: section is commented out (nothing by itself); uncommented, it parses.
+        let text = include_str!("../macos/ceiling.example");
+        assert_eq!(parse_remote(text).unwrap(), Remote::default());
+        let at = text.find("\n#remote:").unwrap() + 1;
+        let on: String = text[at..].lines().map(|l| l.strip_prefix('#').unwrap_or(l)).collect::<Vec<_>>().join("\n");
+        assert_eq!(parse_remote(&on).unwrap(), Remote { unattended: true, work_after_s: Some(900), media_after_s: Some(3600), media_on_host: true });
+    }
     use std::path::Path;
 
     #[test]
@@ -662,20 +861,72 @@ mod tests {
         println!("{line}");
         assert!(line.starts_with("ceiling (no file at /nonexistent/pavilion-ceiling): job kinds: all · images: "), "{line}");
         assert!(!line.contains("images: any"), "{line}");
-        assert!(line.contains(NETWORK) && line.contains("devices: none · ") && line.ends_with("screen: off"));
+        assert!(line.contains(NETWORK) && line.contains("devices: none · ") && line.ends_with("screen: off · h264: its owner may switch it from the console too"));
+    }
+
+    #[test]
+    fn signed_mode_runs_the_short_list_unless_the_ceiling_names_kinds() {
+        // H2, 3 Dec 2026: no kinds written means command, agent and cli on a machine in signed mode; all as before.
+        let d = Jobs::node_default().with_default_kinds(true);
+        for k in DEFAULT_KINDS { assert!(d.allows_kind(k).is_ok(), "{k}"); }
+        for k in ["media", "host", "remote", "ios-build", "ios-release", "live"] {
+            let why = d.allows_kind(k).unwrap_err();
+            assert!(why.contains("lists no kinds") && why.contains(k) && why.contains("pavilion-node ceiling jobs"), "{why}");
+        }
+        assert!(d.describe().contains("signed mode's default"));
+        let before = Jobs::node_default().with_default_kinds(false);
+        for k in JOB_KINDS { assert!(before.allows_kind(k).is_ok()); }
+        // What the owner wrote wins, in both modes: more kinds, fewer, or none.
+        let wrote = parse_jobs("jobs:\n  kinds: command, media, host\n").unwrap().unwrap().with_default_kinds(true);
+        assert!(wrote.allows_kind("media").is_ok() && wrote.allows_kind("host").is_ok() && wrote.allows_kind("agent").is_err() && !wrote.defaulted);
+        let none = parse_jobs("jobs: none\n").unwrap().unwrap().with_default_kinds(true);
+        assert!(none.allows_kind("command").is_err());
+        // An images list with no kinds line: the default kinds still hold in signed mode.
+        let imgs = parse_jobs("jobs:\n  images: pavilion-dev:3\n").unwrap().unwrap().with_default_kinds(true);
+        assert!(imgs.allows_kind("media").is_err() && imgs.allows_kind("agent").is_ok());
+        // `pavilion-node ceiling jobs` prints lines that parse, and refuses a kind that isn't one.
+        assert_eq!(jobs_lines(&[]).unwrap(), "jobs:\n  kinds: command, agent, cli\n");
+        assert_eq!(jobs_lines(&["command,".into(), "agent".into(), "media".into()]).unwrap(), "jobs:\n  kinds: command, agent, media\n");
+        assert!(jobs_lines(&["shell".into()]).is_err());
     }
 
     #[test]
     fn the_screen_is_off_unless_the_file_says_so() {
         assert_eq!(parse_screen(""), Ok(Screen::default()));
         assert_eq!(parse_screen("devices: none\n"), Ok(Screen::default()));
-        assert_eq!(parse_screen("screen:\n  watch: on\n"), Ok(Screen { watch: true, control: false }));
-        assert_eq!(parse_screen("screen:\n  watch: on   # mine\n  control: on\njobs: none\n"), Ok(Screen { watch: true, control: true }));
+        assert_eq!(parse_screen("screen:\n  watch: on\n"), Ok(Screen { watch: true, control: false, without_asking: false }));
+        // `control: on` asks the person at the computer first (M3, 3 Dec 2026); `without-asking` is said in so many words.
+        assert_eq!(parse_screen("screen:\n  watch: on   # mine\n  control: on\njobs: none\n"), Ok(Screen { watch: true, control: true, without_asking: false }));
+        assert_eq!(parse_screen("screen:\n  watch: on\n  control: without-asking\n"), Ok(Screen { watch: true, control: true, without_asking: true }));
+        assert!(parse_screen("screen:\n  watch: on\n  control: yes\n").unwrap_err().contains("without-asking"));
+        assert!(parse_screen("screen:\n  watch: without-asking\n").is_err());
+        assert!(parse_screen("screen:\n  control: without-asking\n").is_err(), "control needs watch: on");
         assert_eq!(parse_screen("screen: off\n"), Ok(Screen::default()));
         for bad in ["screen:\n  control: on\n", "screen:\n  watch: yes\n", "screen:\n  watch: on\n  watch: on\n", "screen:\n  look: on\n", "watch: on\n", "screen: on\n", "screen:\n  watch: on\nscreen:\n  watch: on\n"] {
             assert!(parse_screen(bad).is_err(), "{bad}");
         }
         // The example file has it commented out: off.
         assert_eq!(parse_screen(include_str!("../macos/ceiling.example")), Ok(Screen::default()));
+    }
+
+    /// `h264: local-only` keeps the console's "on" away; no line, or `remote`, lets the owner switch it from there; a
+    /// mistake only refuses more. Other sections never read the line.
+    #[test]
+    fn h264_local_only_or_not() {
+        assert_eq!(parse_h264(""), (false, None));
+        assert_eq!(parse_h264("h264: remote\n"), (false, None));
+        assert_eq!(parse_h264("devices: none\nh264: local-only   # here only\n"), (true, None));
+        let (lo, why) = parse_h264("h264: local\n");
+        assert!(lo && why.unwrap().contains("local-only"));
+        // Indented under another section, or commented out, it isn't the line.
+        assert_eq!(parse_h264("remote:\n  h264: local-only\n#h264: local-only\n"), (false, None));
+        let text = include_str!("../macos/ceiling.example");
+        assert_eq!(parse_h264(text), (false, None));
+        let on = text.replace("#h264: local-only", "h264: local-only");
+        assert_eq!(parse_h264(&on), (true, None));
+        assert_eq!(parse(&on).unwrap(), parse(text).unwrap());
+        assert_eq!(parse_jobs(&on), parse_jobs(text));
+        assert_eq!(parse_screen(&on), parse_screen(text));
+        assert_eq!(parse_remote(&on), parse_remote(text));
     }
 }

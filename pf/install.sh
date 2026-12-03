@@ -6,11 +6,37 @@
 #
 #   sudo node/pf/install.sh            install and load
 #   sudo node/pf/install.sh remove     unload and uninstall
+#   sudo node/pf/install.sh live       also install the live-session helper (docs/LIVE.md §11b), for the user who ran sudo
+#   sudo node/pf/install.sh live-remove
 set -eu
 [ "$(id -u)" = 0 ] || { echo "run with sudo: sudo $0 $*"; exit 1; }
 HERE=$(cd "$(dirname "$0")" && pwd)
 ANCHOR_FILE=/etc/pf.anchors/cloudpavilion
 PLIST=/Library/LaunchDaemons/com.cloudpavilion.pf.plist
+
+HELPER=/Library/PrivilegedHelperTools/pavilion-live-pf
+SUDOERS=/etc/sudoers.d/pavilion-live-pf
+if [ "${1:-}" = live ]; then
+  who=${SUDO_USER:-}
+  case "$who" in ""|root|*[!a-zA-Z0-9._-]*) echo "run it with sudo from the account pavilion-node runs as"; exit 1 ;; esac
+  # A sudoers rule without a password is only as safe as the file it names: the folder must be root's and no one else's
+  # to write (not /usr/local, which Homebrew gives the user).
+  dir=$(dirname "$HELPER")
+  [ "$(stat -f '%Su %Lp' "$dir")" = "root 755" ] || { echo "$dir must be owned by root with mode 755"; exit 1; }
+  install -m 0755 -o root -g wheel "$HERE/live-pf.sh" "$HELPER"
+  tmp=$(mktemp)
+  printf '%s ALL=(root) NOPASSWD: %s\n' "$who" "$HELPER" > "$tmp"
+  visudo -cf "$tmp" >/dev/null || { rm -f "$tmp"; echo "the sudoers line didn't check"; exit 1; }
+  install -m 0440 -o root -g wheel "$tmp" "$SUDOERS"; rm -f "$tmp"
+  echo "Installed $HELPER; $who may run it, and only it, without a password. Reload the base rules too: sudo $0"
+  exit 0
+fi
+if [ "${1:-}" = live-remove ]; then
+  rm -f "$SUDOERS" "$HELPER"
+  for a in $(pfctl -a com.apple/pavilion -sA 2>/dev/null | grep 'pavilion/live/' || true); do pfctl -q -a "$a" -F all 2>/dev/null || true; done
+  echo "Removed the live-session helper. Live sessions can't start on this machine until it's back."
+  exit 0
+fi
 
 if [ "${1:-}" = remove ]; then
   launchctl bootout system "$PLIST" 2>/dev/null || true

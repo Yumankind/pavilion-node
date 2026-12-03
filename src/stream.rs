@@ -79,6 +79,14 @@ pub fn read_open(v: &Value) -> Option<(String, String, Option<String>, u64)> {
     Some((stream.into(), agent.into(), turn, v["until"].as_u64().unwrap_or(0)))
 }
 
+/// A stream of an iOS build's simulator (docs/MACHINES.md §13c): `source: {kind: "macos-vm", job}`. Watch only.
+pub fn read_vm_open(v: &Value) -> Option<(String, String, u64)> {
+    if v["source"]["kind"] != "macos-vm" { return None; }
+    let stream = v["stream"].as_str().filter(|s| s.len() == 24 && s.starts_with("str_") && s[4..].bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))?;
+    let job = v["source"]["job"].as_str().filter(|j| (5..=64).contains(&j.len()) && j.starts_with("job_") && j.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))?;
+    Some((stream.into(), job.into(), v["until"].as_u64().unwrap_or(0)))
+}
+
 /// Whether the Gate lets this stream's viewer take control (it sends `input: true` only for an operator who may watch).
 pub fn input_allowed(v: &Value) -> bool { v["input"] == true }
 
@@ -239,6 +247,14 @@ pub async fn open(v: Value) {
         match r { Ok(why) => eprintln!("stream {stream}: ended ({why})"), Err(e) => eprintln!("stream {stream}: {e}") }
         return;
     }
+    if let Some((stream, job, until)) = read_vm_open(&v) {
+        if OPEN.fetch_add(1, Ordering::SeqCst) >= MAX_STREAMS { OPEN.fetch_sub(1, Ordering::SeqCst); let _ = refuse(&stream, &format!("this machine already sends {MAX_STREAMS} streams")).await; return; }
+        eprintln!("stream {stream}: the simulator of {job}");
+        let r = serve(&stream, until, false, Start::MacVm(job)).await;
+        OPEN.fetch_sub(1, Ordering::SeqCst);
+        match r { Ok(why) => eprintln!("stream {stream}: ended ({why})"), Err(e) => eprintln!("stream {stream}: {e}") }
+        return;
+    }
     let Some((stream, agent, turn, until)) = read_open(&v) else { eprintln!("stream: a stream.open that isn't one"); return };
     if OPEN.fetch_add(1, Ordering::SeqCst) >= MAX_STREAMS {
         OPEN.fetch_sub(1, Ordering::SeqCst);
@@ -300,6 +316,12 @@ fn agree(stream: &str, viewer_pub: &str) -> Result<(Seat, String, String)> {
     Ok((Seat { key, in_key, n: 0, last_in: 0, h264: false }, my_pub, crate::signing::b64(&sig.to_bytes())))
 }
 
+/// Whether a viewer asking for the hand of this computer's own screen waits for the person at the Mac first: after they
+/// took control back (`locked`, every stream), or on `control: on` for anyone they haven't allowed in this stream.
+pub fn must_ask(locked: bool, ask_first: bool, allowed: &std::collections::BTreeSet<u8>, seat: u8) -> bool { locked || (ask_first && !allowed.contains(&seat)) }
+/// Whether a viewer's input may be done: on `control: on`, only once the person at the Mac allowed that viewer.
+pub fn may_drive(ask_first: bool, allowed: &std::collections::BTreeSet<u8>, seat: u8) -> bool { !ask_first || allowed.contains(&seat) }
+
 /// Where a message goes: every seat, or (copied text, with seats on) only the seat with the hand.
 pub fn seats_for(kind: u8, seats_on: bool, all: &[u8], hand: Option<u8>) -> Vec<u8> {
     if kind == 2 && seats_on { return hand.filter(|h| all.contains(h)).into_iter().collect(); }
@@ -337,7 +359,8 @@ async fn run_host(stream: &str, until: u64, input: bool, by: &str, window: Optio
     }
     if !cfg!(target_os = "macos") { refuse(stream, "only a Mac's own screen can be watched for now").await?; bail!("not a Mac"); }
     let Some(helper) = helper_file() else { refuse(stream, "Pavilion Node.app isn't installed on this Mac, and its screen is captured by the app").await?; bail!("no app") };
-    serve(stream, until, input && sc.control, Start::Host { helper, by: by.to_string(), control: input && sc.control, window }).await
+    // `control: on` asks the person at the Mac before each new control session; `without-asking` doesn't (M3, 3 Dec 2026).
+    serve(stream, until, input && sc.control, Start::Host { helper, by: by.to_string(), control: input && sc.control, ask: !sc.without_asking, window }).await
 }
 
 #[cfg(target_os = "macos")]
@@ -346,7 +369,13 @@ fn helper_file() -> Option<std::path::PathBuf> { crate::devices::helper::helper_
 fn helper_file() -> Option<std::path::PathBuf> { None }
 
 /// Where a stream's pictures come from.
-enum Start { Sandbox(String), Host { helper: std::path::PathBuf, by: String, control: bool, window: Option<u32> } }
+enum Start { Sandbox(String), Host { helper: std::path::PathBuf, by: String, control: bool, ask: bool, window: Option<u32> }, MacVm(String), Camera(tokio::sync::watch::Receiver<Option<crate::devices::video::Frame>>) }
+
+/// A live camera's stream (docs/DEVICES-PROTOCOL.md §24b, devices/video.rs): the session's pictures, whole JPEGs, watch
+/// only. The session already has the person's Allow; this only sends what its camera gives to the relay, sealed per seat.
+pub async fn serve_camera(stream: &str, until: u64, frames: tokio::sync::watch::Receiver<Option<crate::devices::video::Frame>>) -> Result<String> {
+    serve(stream, until, false, Start::Camera(frames)).await
+}
 
 /// The stream itself, once its source is known: the relay, each viewer's key, the pictures, the input.
 async fn serve(stream: &str, until: u64, input: bool, start: Start) -> Result<String> {
@@ -373,7 +402,12 @@ async fn serve(stream: &str, until: u64, input: bool, start: Start) -> Result<St
     let is_host = matches!(start, Start::Host { .. });
     let host_by = if let Start::Host { by, .. } = &start { by.clone() } else { String::new() };
     let mut asking: Option<u8> = None; // a seat waiting for the Mac's Allow
-    let started = match start { Start::Sandbox(name) => Source::start(&name, input).await, Start::Host { helper, by, control, window } => Source::host(&helper, &by, control, seats_h264(&seats), window).await };
+    // This computer's own screen with `control: on`: each viewer waits for the person at the Mac to allow them before
+    // their first input in this stream (M3, security audit 3 Dec 2026), whatever the relay says about the hand.
+    let mut ask_first = matches!(start, Start::Host { ask: true, .. });
+    let mut allowed: std::collections::BTreeSet<u8> = std::collections::BTreeSet::new();
+    let started = match start { Start::Sandbox(name) => Source::start(&name, input).await, Start::Host { helper, by, control, window, .. } => Source::host(&helper, &by, control, seats_h264(&seats), window).await,
+        Start::MacVm(job) => Source::mac_vm(&job), Start::Camera(rx) => Ok(Source::Camera { rx, again: true }) };
     let mut src = match started {
         Ok(s) => s,
         Err(e) => {
@@ -438,7 +472,7 @@ async fn serve(stream: &str, until: u64, input: bool, start: Start) -> Result<St
                             if let Some(r) = reply { tx.send(to_seat(n, r)).await.context("sending")?; }
                         }
                         if v["t"] == "rtc.ice" && seats.contains_key(&n) { rtc.remote(n, &v["c"]); }
-                        if v["t"] == "in" && takes_input.load(Ordering::Relaxed) && (!on || hand == Some(n)) {
+                        if v["t"] == "in" && takes_input.load(Ordering::Relaxed) && (!on || hand == Some(n)) && may_drive(ask_first, &allowed, n) {
                             let Some(s) = seats.get_mut(&n) else { continue };
                             let Some((k, plain)) = v["d"].as_str().and_then(|d| open_input(&s.in_key, stream, d, s.last_in)) else { continue };
                             s.last_in = k;
@@ -447,7 +481,7 @@ async fn serve(stream: &str, until: u64, input: bool, start: Start) -> Result<St
                         }
                         // The hand went back (or was taken away): nothing stays pressed in the sandbox.
                         // Locked at the Mac: control waits for its person's Allow (none until they answer).
-                        if v["t"] == "hand" && v["on"] == true && is_host && LOCKED.load(Ordering::SeqCst) && hand.is_none() {
+                        if v["t"] == "hand" && v["on"] == true && is_host && hand.is_none() && must_ask(LOCKED.load(Ordering::SeqCst), ask_first, &allowed, n) {
                             if asking.is_none() { asking = Some(n); src.ask_control(&host_by).await; }
                             tx.send(to_seat(n, json!({ "t": "hand_wait", "why": "waiting for the person at the Mac to allow it" }))).await.context("sending")?;
                             continue;
@@ -479,13 +513,27 @@ async fn serve(stream: &str, until: u64, input: bool, start: Start) -> Result<St
                 _ = tokio::time::sleep_until(last_full + Duration::from_secs(2)), if behind => { behind = false; src.keyframe().await; last_full = tokio::time::Instant::now(); continue; }
                 // This computer's own screen: its root-owned switch is read again every few seconds (security review
                 // 30 Nov, #3). Turned off at the computer, the stream ends; control off, input stops at once.
-                _ = screen_check.tick(), if is_host => {
+                _ = screen_check.tick() => {
+                    // Paused by the owner at this computer (M6): every stream ends, whatever it shows.
+                    if crate::state::paused() { return Ok("this computer's owner paused pavilion-node".into()); }
+                    if !is_host { continue; }
                     let (sc, _) = crate::ceiling::load_screen();
                     if !sc.watch { return Ok("its screen was switched off at the computer".into()); }
                     if !sc.control && takes_input.load(Ordering::Relaxed) {
                         takes_input.store(false, Ordering::Relaxed); src.drop_control();
                         if touched { touched = false; src.input(&["r".to_string()]).await; }
                         eprintln!("stream {stream}: control was switched off at the computer");
+                    }
+                    // `without-asking` taken out at the computer: whoever drives without having been allowed lets go now.
+                    if sc.control && !sc.without_asking && !ask_first {
+                        ask_first = true;
+                        if let Some(h) = hand.filter(|h| !allowed.contains(h)) {
+                            hand = None;
+                            if touched { touched = false; src.input(&["r".to_string()]).await; }
+                            tx.send(to_seat(h, json!({ "t": "hand", "on": false, "why": "the person at the Mac now allows control first" }))).await.context("sending")?;
+                            tx.send(Message::text(json!({ "t": "yield" }).to_string())).await.context("sending")?;
+                            src.say_hand(false).await;
+                        }
                     }
                     continue;
                 }
@@ -501,6 +549,7 @@ async fn serve(stream: &str, until: u64, input: bool, start: Start) -> Result<St
                 match kind {
                     b'Y' => {
                         LOCKED.store(true, Ordering::SeqCst);
+                        allowed.clear();
                         takes_input.store(false, Ordering::Relaxed); touched = false;
                         if let Some(h) = hand { tx.send(to_seat(h, json!({ "t": "hand", "on": false, "why": why }))).await.context("sending")?; }
                         tx.send(Message::text(json!({ "t": "yield" }).to_string())).await.context("sending")?; // the relay takes the hand away too
@@ -510,6 +559,7 @@ async fn serve(stream: &str, until: u64, input: bool, start: Start) -> Result<St
                     b'P' => if let Some(h) = hand { tx.send(to_seat(h, json!({ "t": "paused", "on": why == "1" }))).await.context("sending")?; },
                     b'A' => if let Some(n) = asking.take() {
                         LOCKED.store(false, Ordering::SeqCst);
+                        allowed.insert(n);
                         src.restore_control(); takes_input.store(input && src.takes_input(), Ordering::Relaxed);
                         hand = Some(n);
                         tx.send(to_seat(n, json!({ "t": "hand", "on": true }))).await.context("sending")?;
@@ -586,6 +636,11 @@ enum Source {
     /// This Mac's own screen: the app's helper (macos/helper `screen_stream`) gives changed frames, compared here, or
     /// H.264 (`h264`: on now; `can_h264`: the helper has an encoder, and none of its frames was too big).
     Mac { _child: tokio::process::Child, out: tokio::process::ChildStdout, input: tokio::process::ChildStdin, before: Option<Picture>, control: bool, h264: bool, can_h264: bool, pending: std::collections::VecDeque<Vec<u8>>, window: bool, said: std::collections::VecDeque<(u8, String)>, ctl0: bool },
+    /// An iOS build's simulator in its macOS VM (sandbox/macos_screen.rs): pictures read on a thread of their own from
+    /// the guest program's frames, compared here. Watch only.
+    MacVm { rx: tokio::sync::mpsc::Receiver<Result<Option<Picture>>>, before: Option<Picture> },
+    /// A device's live camera (devices/video.rs): its newest picture, sent whole (kind 4); `again`: send the current one now.
+    Camera { rx: tokio::sync::watch::Receiver<Option<crate::devices::video::Frame>>, again: bool },
 }
 /// The most an H.264 access unit and its header may be: under the relay's 1 MiB once sealed and framed.
 const MAX_VIDEO_MSG: usize = MAX_GUEST_MSG;
@@ -659,6 +714,18 @@ pub fn mac_frame(b: &[u8]) -> Result<Picture> {
     Ok(Picture { w, h, rgb: b[4..].to_vec() })
 }
 impl Source {
+    #[cfg(unix)]
+    fn mac_vm(job: &str) -> Result<Source> {
+        let conn = crate::sandbox::macos_vm::open_exec(job, &["/bin/sh", "-c", crate::sandbox::macos_screen::SIM_LOOP])?;
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        std::thread::spawn(move || {
+            let mut f = crate::sandbox::macos_screen::Frames::new(conn);
+            loop { let r = f.next(); let end = r.is_err(); if tx.blocking_send(r).is_err() || end { break; } }
+        });
+        Ok(Source::MacVm { rx, before: None })
+    }
+    #[cfg(not(unix))]
+    fn mac_vm(_: &str) -> Result<Source> { bail!("macOS VMs need a Mac") }
     /// `input`: the guest may put input into display :99 (Take control); otherwise it is never told the display.
     async fn start(name: &str, input: bool) -> Result<Source> {
         let (_, arch, _) = crate::sandbox::exec_in(name, &[], "uname -m", 10).await;
@@ -711,7 +778,9 @@ impl Source {
         match self {
             Source::Guest { arch, can_h264, .. } => format!("pavilion-screen compares in the sandbox ({arch}){}", if *can_h264 { ", H.264 with Cisco's openh264 (OpenH264 Video Codec provided by Cisco Systems, Inc.)" } else { "" }),
             Source::Host { .. } => "the screen is compared on this machine (no pavilion-screen for the sandbox)".into(),
+            Source::MacVm { .. } => "the iOS simulator in this build's macOS VM, watch only".into(),
             Source::Mac { control, h264, window, .. } => format!("this Mac's own {}{}{}", if *window { "window" } else { "screen" }, if *control { ", with control" } else { "" }, if *h264 { ", as H.264" } else { "" }),
+            Source::Camera { .. } => "this computer's camera, watch only, as whole JPEGs".into(),
         }
     }
     /// Someone took or gave back control: the Mac's sign says "Being controlled" while they hold it.
@@ -730,7 +799,7 @@ impl Source {
     }
     /// The Mac's own switch turned control off: no more input to the helper (it lets go of what it held first).
     fn drop_control(&mut self) { if let Source::Mac { control, .. } = self { *control = false; } }
-    fn takes_input(&self) -> bool { match self { Source::Guest { .. } => true, Source::Mac { control, .. } => *control, Source::Host { .. } => false } }
+    fn takes_input(&self) -> bool { match self { Source::Guest { .. } => true, Source::Mac { control, .. } => *control, Source::Host { .. } | Source::MacVm { .. } | Source::Camera { .. } => false } }
     /// Checked lines (`input_lines`) to the guest or the Mac's helper; the host's fallback takes no input.
     async fn input(&mut self, lines: &[String]) {
         let input = match self { Source::Guest { input, .. } => input, Source::Mac { input, control: true, .. } => input, _ => return };
@@ -740,9 +809,10 @@ impl Source {
     async fn keyframe(&mut self) {
         match self {
             Source::Guest { input, .. } => { let _ = input.write_all(b"k\n").await; let _ = input.flush().await; }
-            Source::Host { before, .. } => *before = None,
+            Source::Host { before, .. } | Source::MacVm { before, .. } => *before = None,
             // The whole screen on the next frame, and the helper sends its last frame again (a still screen sends none).
             Source::Mac { before, input, .. } => { *before = None; let _ = input.write_all(b"k\n").await; let _ = input.flush().await; }
+            Source::Camera { again, .. } => *again = true,
         }
     }
     /// H.264 on or off (step 7): only the Mac's helper has it, and only when it said it has an encoder. Going to tiles,
@@ -840,6 +910,24 @@ impl Source {
                     _ => Ok(None),
                 }
             }
+            Source::Camera { rx, again } => {
+                if !*again { rx.changed().await.map_err(|_| anyhow!("the camera stopped sharing"))?; }
+                *again = false;
+                let f = rx.borrow_and_update().clone();
+                Ok(f.and_then(|f| crate::devices::video::whole_msg(&f)))
+            }
+            Source::MacVm { rx, before } => {
+                let Some(r) = rx.recv().await else { bail!("the simulator's screen stopped coming") };
+                let Some(p) = r? else { return Ok(None) }; // no simulator up at this moment
+                let prev = before.take();
+                let (pic, msg) = tokio::task::spawn_blocking(move || -> (Picture, Option<Vec<u8>>) {
+                    let tiles = changed(&p, prev.as_ref());
+                    let msg = (!tiles.is_empty()).then(|| pack(&p, &tiles, QUALITY));
+                    (p, msg)
+                }).await.map_err(|e| anyhow!("{e}"))?;
+                *before = Some(pic);
+                Ok(msg)
+            }
             Source::Host { out, before, .. } => {
                 let mut head = vec![0u8; 100];
                 out.read_exact(&mut head).await.context("reading the screen")?;
@@ -867,6 +955,20 @@ fn now_ms() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_of_this_computers_screen_waits_for_the_person_at_it() {
+        // M3, security audit 3 Dec 2026: with `control: on`, nobody drives until the person at the Mac allowed them in
+        // this stream; `without-asking` lets them at once unless the person took control back (locked).
+        let mut allowed = std::collections::BTreeSet::new();
+        assert!(must_ask(false, true, &allowed, 1) && !may_drive(true, &allowed, 1));
+        allowed.insert(1);
+        assert!(!must_ask(false, true, &allowed, 1) && may_drive(true, &allowed, 1));
+        assert!(must_ask(false, true, &allowed, 2) && !may_drive(true, &allowed, 2), "each viewer is allowed on their own");
+        assert!(must_ask(true, true, &allowed, 1), "taken back: asked again");
+        assert!(!must_ask(false, false, &Default::default(), 1) && may_drive(false, &Default::default(), 1), "without-asking");
+        assert!(must_ask(true, false, &Default::default(), 1), "without-asking, but taken back: asked");
+    }
 
     #[test]
     fn a_guest_build_for_each_processor() {

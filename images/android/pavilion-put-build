@@ -1,0 +1,28 @@
+#!/bin/sh
+# pavilion-put-build <file>… : hands unsigned release builds (.aab, .apk) to the project's files, as one commit on this
+# job's own branch, at builds/android/<name> (docs/APP-BUILDS.md §2), then makes sure the project has the app: if its
+# package is new, the Gate adds it with an upload key it makes and keeps (§3 "Added by an agent"). A person then makes a
+# build from the files in the project's Builds tab and the Gate signs it; nothing here is ever signed. Through the
+# job's broker, 32 MB a file.
+set -eu
+b=${PAVILION_BROKER:?pavilion-put-build runs inside a pavilion job (no PAVILION_BROKER)}
+[ $# -ge 1 ] || { echo "usage: pavilion-put-build app/build/outputs/bundle/release/app-release.aab [app-release-unsigned.apk]" >&2; exit 2; }
+changes='[]'; first=''
+for f in "$@"; do
+  case "$f" in *.aab|*.apk) ;; *) echo "pavilion-put-build: $f is not an .aab or an .apk" >&2; exit 2;; esac
+  [ -f "$f" ] || { echo "pavilion-put-build: no file $f" >&2; exit 2; }
+  sha=$(curl -fsS -X PUT --data-binary @"$f" -H 'content-type: application/octet-stream' "$b/v1/project/blob" | jq -er .sha256)
+  changes=$(printf '%s' "$changes" | jq -c --arg p "builds/android/$(basename "$f")" --arg s "$sha" '. + [{path: $p, sha256: $s}]')
+  echo "pavilion-put-build: $(basename "$f") sha256 $sha"
+  [ -n "$first" ] || first=$sha
+done
+curl -fsS -X POST -H 'content-type: application/json' -d "$(jq -nc --argjson c "$changes" '{message: "Unsigned release build, for the Gate to sign", changes: $c}')" "$b/v1/project/commit"
+echo
+# The app: added if it is new (its package read from the first file's manifest), returned as it is if the project has
+# it, refused if another project has it. The files are committed either way, so a refusal is reported, not fatal.
+if app=$(curl -sS -X POST -H 'content-type: application/json' -d "$(jq -nc --arg s "$first" '{platform: "android", sha256: $s}')" "$b/v1/project/app"); then
+  printf '%s' "$app" | jq -r 'if .error then "pavilion-put-build: the app was not added: \(.error)"
+    elif .existed then "pavilion-put-build: app \(.app.package) is already the project'"'"'s (upload key \(.app.key.sha256[0:8])…)"
+    else "pavilion-put-build: app \(.app.package) added, upload key made in the Gate (certificate SHA-256 \(.app.key.sha256))" end' 2>/dev/null \
+    || echo "pavilion-put-build: the app was not added: $app"
+else echo "pavilion-put-build: the app was not added (the Gate could not be reached)"; fi

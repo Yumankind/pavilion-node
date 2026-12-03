@@ -37,17 +37,17 @@ pub fn verify(pk: &PublicKey, message: &[u8], sig_file: &str) -> Result<Verified
     let sig = STANDARD.decode(lines[1].trim()).map_err(|_| "the signature line isn't base64")?;
     if sig.len() != 74 { return Err("the signature line has the wrong length".into()); }
     let (alg, key_id, sig) = (&sig[..2], &sig[2..10], &sig[10..74]);
-    if key_id != pk.key_id { return Err(format!("signed with another key than the release key {}", pk.id_hex())); }
+    if key_id != pk.key_id { return Err(format!("signed with another key than {}", pk.id_hex())); }
     let tc = lines[2].strip_prefix("trusted comment: ").ok_or("the trusted comment line is missing")?;
     let global = STANDARD.decode(lines[3].trim()).map_err(|_| "the global signature isn't base64")?;
-    let vk = VerifyingKey::from_bytes(&pk.key).map_err(|_| "the release key isn't a valid Ed25519 key")?;
+    let vk = VerifyingKey::from_bytes(&pk.key).map_err(|_| "the key isn't a valid Ed25519 key")?;
     let s = Signature::from_slice(sig).map_err(|_| "a damaged signature")?;
     let signed: Vec<u8> = match alg {
         b"Ed" => message.to_vec(),
         b"ED" => crate::blake2b::blake2b_512(message).to_vec(),
         _ => return Err("an unknown minisign signature kind".into()),
     };
-    vk.verify_strict(&signed, &s).map_err(|_| "the signature doesn't match the file: it isn't what our release key signed")?;
+    vk.verify_strict(&signed, &s).map_err(|_| "the signature doesn't match the file: it isn't what that key signed")?;
     let g = Signature::from_slice(&global).map_err(|_| "a damaged global signature")?;
     let mut both = sig.to_vec();
     both.extend_from_slice(tc.as_bytes());

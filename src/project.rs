@@ -2,6 +2,7 @@
 //!
 //!   pavilion-node project push <project> <folder> [-m message] [--branch b]
 //!   pavilion-node project pull <project> <folder> [--version n] [--branch b]
+//!   pavilion-node project sync <project> <folder> [--branch b] [--every s] [--once]   (project_sync.rs)
 //!
 //! Push makes the project's tree equal to the folder, as one new version (history keeps the old ones). Files are hashed
 //! here; only those the Gate doesn't have are sent (files over 50 MB in 16 MB parts, which a later push resumes).
@@ -17,8 +18,8 @@ use std::path::{Component, Path, PathBuf};
 const SINGLE_PUT: u64 = 50 * 1024 * 1024;
 const MAX_FILES: usize = 50_000;
 const MAX_BLOB: u64 = 2 * 1024 * 1024 * 1024;
-const FILE: u32 = 0o100644;
-const EXEC: u32 = 0o100755;
+pub(crate) const FILE: u32 = 0o100644;
+pub(crate) const EXEC: u32 = 0o100755;
 /// Skipped by default, as in the console (gate/src/files.ts DEFAULT_IGNORE).
 pub const DEFAULT_IGNORE: &str = ".DS_Store\n._*\nThumbs.db\ndesktop.ini\n.git/\nnode_modules/\n__MACOSX/\n.Spotlight-V100/\n.Trashes/\n.env\n.env.*\n!.env.example\n";
 
@@ -65,9 +66,16 @@ fn glob(p: &[u8], s: &[u8]) -> bool {
     }
 }
 
-/// The last rule that matches decides; a skipped folder skips everything in it.
+/// A name that holds secrets by convention: `.env`, or `.env.<anything>` except `.env.example`. Skipped whatever the
+/// rules say — after them, so a `!.env` in a .pavilionignore (which sync may have brought from elsewhere) never sends a
+/// machine's secrets up. The Gate refuses the same names on every upload (gate/src/files.ts `secretName`).
+pub fn secret_name(name: &str) -> bool { let n = name.to_ascii_lowercase(); n == ".env" || (n.starts_with(".env.") && n != ".env.example") }
+
+/// The last rule that matches decides; a skipped folder skips everything in it. A secret name (`secret_name`) is
+/// skipped before any rule is read.
 pub fn ignored(path: &str, rules: &[Rule], is_dir: bool) -> bool {
     let segs: Vec<&str> = path.split('/').collect();
+    if segs.iter().any(|s| secret_name(s)) { return true; }
     for i in 1..=segs.len() {
         let sub = segs[..i].join("/");
         let dir = i < segs.len() || is_dir;
@@ -85,41 +93,58 @@ pub fn ignored(path: &str, rules: &[Rule], is_dir: bool) -> bool {
 /* ---------- the folder ---------- */
 
 #[derive(Debug, Clone)]
-pub struct Local { pub path: String, pub full: PathBuf, pub size: u64, pub sha256: String, pub mode: u32 }
+pub struct Local { pub path: String, pub full: PathBuf, pub size: u64, pub sha256: String, pub mode: u32, pub mtime_ns: u64 }
+
+/// What a scan already knows about a file (size and modification time when it was hashed), so an unchanged file
+/// isn't read again: the sync's cache (project_sync.rs).
+pub(crate) type Seen = std::collections::BTreeMap<String, (u64, u64, String)>;
 
 /// A name the Gate takes: UTF-8, no control characters or backslashes, short enough.
-fn name_ok(n: &str) -> bool { !n.is_empty() && n != "." && n != ".." && n.len() <= 255 && !n.chars().any(|c| c.is_control() || c == '\\') }
+pub(crate) fn name_ok(n: &str) -> bool { !n.is_empty() && n != "." && n != ".." && n.len() <= 255 && !n.chars().any(|c| c.is_control() || c == '\\') }
 
-fn hash_file(p: &Path) -> Result<(String, u64)> {
+pub(crate) fn hash_file(p: &Path) -> Result<(String, u64)> {
     use std::io::Read;
     let mut f = std::fs::File::open(p)?;
     let (mut h, mut buf, mut n) = (Sha256::new(), vec![0u8; 1 << 20], 0u64);
     loop { let k = f.read(&mut buf)?; if k == 0 { break; } h.update(&buf[..k]); n += k as u64; }
     Ok((hex(&h.finalize()), n))
 }
-fn hex(b: &[u8]) -> String { b.iter().map(|x| format!("{x:02x}")).collect() }
+pub(crate) fn hex(b: &[u8]) -> String { b.iter().map(|x| format!("{x:02x}")).collect() }
 
+/// A file's modification time in nanoseconds since 1970 (0 when the system can't say).
+pub(crate) fn mtime_ns(m: &std::fs::Metadata) -> u64 {
+    m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos() as u64).unwrap_or(0)
+}
 #[cfg(unix)]
-fn mode_of(m: &std::fs::Metadata) -> u32 { use std::os::unix::fs::PermissionsExt; if m.permissions().mode() & 0o111 != 0 { EXEC } else { FILE } }
+pub(crate) fn mode_of(m: &std::fs::Metadata) -> u32 { use std::os::unix::fs::PermissionsExt; if m.permissions().mode() & 0o111 != 0 { EXEC } else { FILE } }
 #[cfg(not(unix))]
-fn mode_of(_m: &std::fs::Metadata) -> u32 { FILE }
+pub(crate) fn mode_of(_m: &std::fs::Metadata) -> u32 { FILE }
 #[cfg(unix)]
-fn set_exec(p: &Path, exec: bool) -> Result<()> {
+pub(crate) fn set_exec(p: &Path, exec: bool) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let mut perm = std::fs::metadata(p)?.permissions();
     perm.set_mode(if exec { 0o755 } else { 0o644 });
     Ok(std::fs::set_permissions(p, perm)?)
 }
 #[cfg(not(unix))]
-fn set_exec(_p: &Path, _exec: bool) -> Result<()> { Ok(()) }
+pub(crate) fn set_exec(_p: &Path, _exec: bool) -> Result<()> { Ok(()) }
 
 /// Every file to push, and what was skipped (and why). Symlinks are never followed.
-pub fn scan(root: &Path) -> Result<(Vec<Local>, Vec<String>)> {
-    let root = std::fs::canonicalize(root).with_context(|| format!("{} doesn't exist", root.display()))?;
-    if !root.is_dir() { bail!("{} isn't a folder", root.display()); }
+pub fn scan(root: &Path) -> Result<(Vec<Local>, Vec<String>)> { scan_with(root, None).map(|(f, s, _)| (f, s)) }
+
+/// The skip rules of a folder: the defaults, then its own .pavilionignore.
+pub(crate) fn rules_of(root: &Path) -> Vec<Rule> {
     let mut text = DEFAULT_IGNORE.to_string();
     if let Ok(own) = std::fs::read_to_string(root.join(".pavilionignore")) { text.push_str(&own); }
-    let rules = parse_ignore(&text);
+    parse_ignore(&text)
+}
+
+/// A scan that reuses the hash of a file whose size and modification time haven't changed since `seen`, and returns
+/// the rules it used.
+pub(crate) fn scan_with(root: &Path, seen: Option<&Seen>) -> Result<(Vec<Local>, Vec<String>, Vec<Rule>)> {
+    let root = std::fs::canonicalize(root).with_context(|| format!("{} doesn't exist", root.display()))?;
+    if !root.is_dir() { bail!("{} isn't a folder", root.display()); }
+    let rules = rules_of(&root);
     let (mut files, mut skipped) = (vec![], vec![]);
     let mut stack = vec![(root.clone(), String::new())];
     while let Some((dir, rel)) = stack.pop() {
@@ -139,14 +164,16 @@ pub fn scan(root: &Path) -> Result<(Vec<Local>, Vec<String>)> {
             } else if ft.is_file() {
                 if ignored(&path, &rules, false) { skipped.push(path); continue; }
                 if md.len() > MAX_BLOB { skipped.push(format!("{path} (over 2 GB)")); continue; }
-                let (sha256, size) = hash_file(&e.path())?;
-                files.push(Local { path, full: e.path(), size, sha256, mode: mode_of(&md) });
+                let mt = mtime_ns(&md);
+                let known = seen.and_then(|s| s.get(&path)).filter(|(sz, t, _)| *sz == md.len() && *t == mt && mt != 0).map(|(_, _, h)| h.clone());
+                let (sha256, size) = match known { Some(h) => (h, md.len()), None => hash_file(&e.path())? };
+                files.push(Local { path, full: e.path(), size, sha256, mode: mode_of(&md), mtime_ns: mt });
                 if files.len() > MAX_FILES { bail!("more than {MAX_FILES} files; add a .pavilionignore or push a smaller folder"); }
             } else { skipped.push(format!("{path} (not a regular file)")); }
         }
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok((files, skipped))
+    Ok((files, skipped, rules))
 }
 
 /* ---------- talking to the Gate, signed ---------- */
@@ -166,14 +193,21 @@ impl Client {
         let host = u.host_str().unwrap_or_default().to_string() + &u.port().map(|p| format!(":{p}")).unwrap_or_default();
         Ok(Client { http: reqwest::Client::new(), gate: s.gate.trim_end_matches('/').to_string(), host, pavilion: s.pavilion, key })
     }
-    fn files(&self, project: &str, rest: &str) -> String { format!("/p/{}/node/projects/{project}/files/{rest}", self.pavilion) }
-    async fn send(&self, method: reqwest::Method, path: &str, body: Vec<u8>, ctype: &str) -> Result<reqwest::Response> {
+    pub(crate) fn files(&self, project: &str, rest: &str) -> String { format!("/p/{}/node/projects/{project}/files/{rest}", self.pavilion) }
+    pub(crate) async fn send(&self, method: reqwest::Method, path: &str, body: Vec<u8>, ctype: &str) -> Result<reqwest::Response> {
         let mut rb = self.http.request(method.clone(), format!("{}{path}", self.gate));
         if !body.is_empty() { rb = rb.header("content-type", ctype); }
         for (k, v) in crate::signing::signed_headers(&self.key, &self.host, method.as_str(), path, &body) { rb = rb.header(k, v); }
         Ok(rb.body(body).send().await?)
     }
-    async fn json(&self, method: reqwest::Method, path: &str, body: Option<&Value>) -> Result<Value> {
+    /// A JSON call that answers its HTTP status too, for callers that act on a 409 (the sync's commit).
+    pub(crate) async fn json_status(&self, method: reqwest::Method, path: &str, body: Option<&Value>) -> Result<(u16, Value)> {
+        let bytes = body.map(|b| serde_json::to_vec(b)).transpose()?.unwrap_or_default();
+        let r = self.send(method, path, bytes, "application/json").await?;
+        let status = r.status().as_u16();
+        Ok((status, r.json().await.unwrap_or(json!({}))))
+    }
+    pub(crate) async fn json(&self, method: reqwest::Method, path: &str, body: Option<&Value>) -> Result<Value> {
         let bytes = body.map(|b| serde_json::to_vec(b)).transpose()?.unwrap_or_default();
         let r = self.send(method, path, bytes, "application/json").await?;
         let status = r.status();
@@ -186,7 +220,7 @@ impl Client {
 pub struct PushReport { pub files: usize, pub uploaded: usize, pub bytes: u64, pub version: Option<u64>, pub unchanged: bool, pub skipped: Vec<String> }
 
 /// Upload one file: whole when it's 50 MB or less, else in parts (resuming parts already sent).
-async fn upload(c: &Client, project: &str, f: &Local) -> Result<()> {
+pub(crate) async fn upload(c: &Client, project: &str, f: &Local) -> Result<()> {
     if f.size <= SINGLE_PUT {
         let bytes = std::fs::read(&f.full)?;
         if hex(&Sha256::digest(&bytes)) != f.sha256 { bail!("{} changed while pushing; push again", f.path); }
@@ -238,7 +272,7 @@ pub async fn push(c: &Client, project: &str, root: &Path, message: &str, branch:
 }
 
 /// A path from the Gate as a place under `root`: relative, plain names only, never through a symlink.
-fn local_path(root: &Path, rel: &str) -> Result<PathBuf> {
+pub(crate) fn local_path(root: &Path, rel: &str) -> Result<PathBuf> {
     let p = Path::new(rel);
     if rel.is_empty() || !p.components().all(|c| matches!(c, Component::Normal(_))) || rel.split('/').any(|s| !name_ok(s)) { bail!("refusing the path {rel:?}"); }
     // Never into a .git folder: a hook pulled there runs on this computer at the next commit, outside every sandbox
@@ -265,30 +299,39 @@ pub async fn pull(c: &Client, project: &str, root: &Path, version: Option<u64>, 
         let (rel, sha, mode) = (f["path"].as_str().unwrap_or(""), f["sha256"].as_str().unwrap_or(""), f["mode"].as_u64().unwrap_or(FILE as u64) as u32);
         let dest = local_path(&root, rel)?;
         if dest.is_file() && hash_file(&dest).map(|(h, _)| h == sha).unwrap_or(false) { set_exec(&dest, mode == EXEC)?; same += 1; continue; }
-        if let Some(parent) = dest.parent() { std::fs::create_dir_all(parent)?; }
-        let vq = ver.map(|v| format!("&version={v}")).unwrap_or_default();
-        let r = c.send(reqwest::Method::GET, &c.files(project, &format!("raw?path={}{vq}", enc(rel))), vec![], "").await?;
-        if !r.status().is_success() { bail!("{rel}: {}", r.status()); }
-        // Written beside, hashed as it comes, then moved into place.
-        use futures_util::StreamExt;
-        use std::io::Write;
-        let tmp = dest.with_file_name(format!(".{}.pavilion-part", dest.file_name().unwrap().to_string_lossy()));
-        let mut out = std::fs::File::create(&tmp)?;
-        let mut h = Sha256::new();
-        let mut stream = r.bytes_stream();
-        while let Some(chunk) = stream.next().await { let chunk = chunk?; h.update(&chunk); out.write_all(&chunk)?; }
-        out.sync_all()?;
-        drop(out);
-        if hex(&h.finalize()) != sha { let _ = std::fs::remove_file(&tmp); bail!("{rel} didn't match its hash; not written"); }
-        std::fs::rename(&tmp, &dest)?;
-        set_exec(&dest, mode == EXEC)?;
+        fetch_to(c, project, rel, ver, &dest, sha, mode).await?;
         written += 1;
     }
     Ok(PullReport { version: ver, written, same })
 }
 
+/// One file of a version into `dest` (a place local_path gave): written beside, hashed as it comes, moved into place
+/// only when the hash matches. Never left half-written.
+pub(crate) async fn fetch_to(c: &Client, project: &str, rel: &str, version: Option<u64>, dest: &Path, sha: &str, mode: u32) -> Result<()> {
+    if let Some(parent) = dest.parent() { std::fs::create_dir_all(parent)?; }
+    let vq = version.map(|v| format!("&version={v}")).unwrap_or_default();
+    let r = c.send(reqwest::Method::GET, &c.files(project, &format!("raw?path={}{vq}", enc(rel))), vec![], "").await?;
+    if !r.status().is_success() { bail!("{rel}: {}", r.status()); }
+    use futures_util::StreamExt;
+    use std::io::Write;
+    let tmp = dest.with_file_name(format!(".{}.pavilion-part", dest.file_name().ok_or_else(|| anyhow!("{rel} has no name"))?.to_string_lossy()));
+    let mut out = std::fs::File::create(&tmp)?;
+    let mut h = Sha256::new();
+    let mut stream = r.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = match chunk { Ok(c) => c, Err(e) => { drop(out); let _ = std::fs::remove_file(&tmp); return Err(e.into()); } };
+        h.update(&chunk); out.write_all(&chunk)?;
+    }
+    out.sync_all()?;
+    drop(out);
+    if hex(&h.finalize()) != sha { let _ = std::fs::remove_file(&tmp); bail!("{rel} didn't match its hash; not written"); }
+    std::fs::rename(&tmp, dest)?;
+    set_exec(dest, mode == EXEC)?;
+    Ok(())
+}
+
 pub async fn cli(args: &[String]) -> Result<()> {
-    let usage = "usage: pavilion-node project push <project> <folder> [-m message] [--branch b]\n       pavilion-node project pull <project> <folder> [--version n] [--branch b]";
+    let usage = "usage: pavilion-node project push <project> <folder> [-m message] [--branch b]\n       pavilion-node project pull <project> <folder> [--version n] [--branch b]\n       pavilion-node project sync <project> <folder> [--branch b] [--every seconds] [--once]";
     let (Some(cmd), Some(project), Some(folder)) = (args.first(), args.get(1), args.get(2)) else { bail!("{usage}") };
     let flag = |f: &str| args.iter().position(|a| a == f).and_then(|i| args.get(i + 1)).cloned();
     if !project.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') || project.is_empty() { bail!("{project} isn't a project id"); }
@@ -307,6 +350,13 @@ pub async fn cli(args: &[String]) -> Result<()> {
             let v = flag("--version").map(|v| v.parse::<u64>()).transpose().map_err(|_| anyhow!("--version is a number"))?;
             let r = pull(&c, project, Path::new(folder), v, flag("--branch").as_deref()).await?;
             match r.version { Some(v) => println!("version {v} of {project}: {} written, {} already the same", r.written, r.same), None => println!("{project} has no files yet") }
+        }
+        "sync" => {
+            let every = flag("--every").map(|v| v.parse::<u64>()).transpose().map_err(|_| anyhow!("--every is a number of seconds"))?.unwrap_or(3).clamp(1, 3600);
+            let st = crate::state::load()?;
+            let opts = crate::project_sync::Opts { project: project.clone(), branch: flag("--branch"), every: std::time::Duration::from_secs(every),
+                once: args.iter().any(|a| a == "--once"), copy_tag: crate::project_sync::tag_of(&st.name, &st.machine), who: st.name.clone() };
+            crate::project_sync::run(&c, Path::new(folder), &opts).await?;
         }
         _ => bail!("{usage}"),
     }
@@ -339,6 +389,11 @@ mod tests {
         }
         for p in ["src/main.rs", "node_modules.txt", ".env.example", "keep.log", "src/build/out.js", "build", "docs/a/final.md"] { assert!(!ignored(p, &r, false), "{p}"); }
         assert!(ignored("build", &r, true));
+        // A user rule can't bring a secret back: `!.env` after the defaults still leaves .env out, in any folder.
+        let r = parse_ignore(&format!("{DEFAULT_IGNORE}!.env\n!.env.local\n!config/.env\n"));
+        for p in [".env", ".env.local", "config/.env", "app/.env.production", ".env/inner.txt", ".ENV", "x/.Env.Local"] { assert!(ignored(p, &r, false), "{p}"); }
+        assert!(!ignored(".env.example", &r, false));
+        assert!(!ignored("env.txt", &r, false) && !ignored(".envrc", &r, false));
     }
     #[test]
     fn paths_from_the_gate_stay_inside() {

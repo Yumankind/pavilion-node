@@ -8,6 +8,10 @@
 //!   pavilion-node accounts add codex <label>     `codex login` here, into the slot's own private CODEX_HOME
 //!   pavilion-node accounts add gemini <label>    the Gemini CLI's Google login here, into the slot's own private folder
 //!   pavilion-node accounts disable|enable|remove [claude|codex|gemini] <label>
+//!   pavilion-node accounts key anthropic|openai|google <label>   your own API key (read from stdin), kept here as a slot
+//!   pavilion-node accounts person [sign-in|sign-out]              you, on this computer, for your order (accounts_app.rs)
+//!   pavilion-node accounts order [set]                            your order across your accounts, read or set (signed by you)
+//!   …and `--json` / `--app` forms of each for the accounts app (accounts_app.rs, docs/ACCOUNTS-APP.md).
 //!
 //! A slot is `{ slot: "slt_…", harness: "claude-code" | "codex" | "gemini-cli", label: "work" }` plus its state: `ready`,
 //! `in-use` (an agent job of the pavilion holds it), `limited` (until a time the provider stated, else a 5-minute
@@ -59,6 +63,11 @@ pub struct Slot {
     /// A Codex or Gemini slot's sign-in is kept in its own folder (slot_auth.rs `home`): true once it is there.
     #[serde(default)]
     pub folder: bool,
+    /// `api-key`: the person's own API key for the provider (Anthropic, OpenAI, Google), kept in `token` like a Claude
+    /// plan token and added by the broker on the way to the provider's API host (slot_auth.rs `API_HOSTS`). Empty: a plan
+    /// login. The order and the pavilion treat both the same (`{harness, label}`); the report says which (`auth`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub auth: String,
     #[serde(default)]
     pub disabled: bool,
     #[serde(default)]
@@ -71,6 +80,12 @@ pub struct Slot {
     pub last_limited_at: Option<u64>,
     #[serde(default)]
     pub added_at: u64,
+    /// Whose work may use it (security audit 3 Dec 2026, M5; WORK-ROUTING §9 rule 6): the key of the person who added it
+    /// here: the person signed in to the accounts app then, else (no one signed in) the owner who confirmed this
+    /// machine. The pavilion names every key of the asker's person (`askers`), so their other devices match. Empty for
+    /// a slot from before: it is the confirming owner's (`people_of`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub people: Vec<String>,
     /// Tokens counted on this slot on `tokens_day` (UTC, `2026-11-16`): its day's budget is read against this.
     #[serde(default)]
     pub tokens_today: u64,
@@ -113,7 +128,13 @@ pub fn harness_of(name: &str) -> Option<&'static str> {
     match name { "claude" | "claude-code" => Some("claude-code"), "codex" => Some("codex"), "gemini" | "gemini-cli" => Some("gemini-cli"), _ => None }
 }
 /// Whether the slot's sign-in is here: a Claude token, or a Codex or Gemini sign-in folder.
-fn has_credential(s: &Slot) -> bool { if s.harness == "claude-code" { !s.token.is_empty() } else { s.folder } }
+fn has_credential(s: &Slot) -> bool { if s.harness == "claude-code" || is_key(s) { !s.token.is_empty() } else { s.folder } }
+/// Whether a slot holds an API key rather than a plan login.
+pub fn is_key(s: &Slot) -> bool { s.auth == "api-key" }
+/// `plan` or `api-key`, as the report says it.
+pub fn auth_word(s: &Slot) -> &'static str { if is_key(s) { "api-key" } else { "plan" } }
+/// Whether the slot with this id holds an API key (a job's VM is then given the API-key placeholder, agent.rs).
+pub fn slot_is_key(slot: &str) -> bool { load().iter().any(|s| s.id == slot && is_key(s)) }
 
 /// What a slot is now, in the pavilion's words.
 pub fn state_of(s: &Slot, in_use: bool, now: u64) -> &'static str {
@@ -124,13 +145,15 @@ pub fn state_of(s: &Slot, in_use: bool, now: u64) -> &'static str {
 pub fn report(slots: &[Slot], in_use: &HashMap<String, String>, now: u64) -> Value {
     let today = day_of(now);
     Value::Array(slots.iter().map(|s| json!({
-        "slot": s.id, "harness": s.harness, "label": s.label, "state": state_of(s, in_use.contains_key(&s.id), now),
+        "slot": s.id, "harness": s.harness, "label": s.label, "auth": auth_word(s), "state": state_of(s, in_use.contains_key(&s.id), now),
         "limited_until": s.limited_until.filter(|u| *u > now), "last_used_at": s.last_used_at, "last_limited_at": s.last_limited_at,
         "used_today": if s.tokens_day == today { s.tokens_today } else { 0 }, "used_day": today,
         "plan": s.plan.as_ref().map(crate::plan_usage::report),
     })).collect())
 }
 
+#[cfg(test)]
+static TEST_ADDERS: Mutex<Option<Vec<String>>> = Mutex::new(Some(vec![]));
 /// Tests keep their slots in a folder of their own, never the real one (and never through the environment).
 #[cfg(test)]
 static TEST_DIR: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
@@ -162,11 +185,39 @@ fn in_use() -> HashMap<String, String> { IN_USE.lock().unwrap_or_else(|e| e.into
 /// For the inventory and the live line.
 pub fn current() -> Value { report(&load(), &in_use(), now_ms()) }
 
-/// An agent job takes its slot: it must be here, of the harness the job runs, signed in, not turned off, not limited
-/// and not held by another job.
-pub fn take(slot: &str, job: &str, harness: &str) -> std::result::Result<(), String> {
+/// Who asked for a job, as its envelope says: `requestedBy.key` and, from a Gate that sends it, `requestedBy.person`
+/// (every key of that person: a phone's too). The pavilion signed the envelope, so this is the pavilion's word.
+pub fn askers(env: &Value) -> Vec<String> {
+    let ok = |k: &&str| !k.is_empty() && k.len() <= 128 && k.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-:.=+/".contains(&b));
+    let rb = &env["requestedBy"];
+    let mut v: Vec<String> = rb["key"].as_str().filter(ok).map(String::from).into_iter().collect();
+    if let Some(a) = rb["person"].as_array() { v.extend(a.iter().take(64).filter_map(Value::as_str).filter(ok).map(String::from)); }
+    v
+}
+/// The keys a slot works for: those kept when it was added; a slot from before, the owner who confirmed this machine
+/// (whom the pavilion already took to be every slot's member: `machines.owner_key`).
+pub fn people_of(s: &Slot, owner: &str) -> Vec<String> {
+    if !s.people.is_empty() { s.people.clone() } else if owner.is_empty() { vec![] } else { vec![owner.to_string()] }
+}
+/// The key of whoever adds a slot here now: the person signed in to the accounts app when one is (that person only:
+/// the slot is theirs, not the confirming owner's too), else the owner who confirmed this machine (state.json).
+fn adders() -> Vec<String> {
+    #[cfg(test)]
+    if let Some(v) = TEST_ADDERS.lock().unwrap_or_else(|e| e.into_inner()).clone() { return v; }
+    adders_from(crate::accounts_app::person_key(), crate::state::load().ok().map(|s| s.owner_key_id))
+}
+fn adders_from(person: Option<String>, owner: Option<String>) -> Vec<String> {
+    person.or(owner).filter(|k| !k.is_empty()).into_iter().collect()
+}
+/// An agent job takes its slot: it must be here, of the harness the job runs, for the person who asked (`askers`, one
+/// of the slot's `people_of`), signed in, not turned off, not limited and not held by another job.
+pub fn take(slot: &str, job: &str, harness: &str, askers: &[String], owner: &str) -> std::result::Result<(), String> {
     let s = load().into_iter().find(|s| s.id == slot).ok_or_else(|| format!("this machine has no account slot {slot}"))?;
     if s.harness != harness { return Err(format!("the \"{}\" slot is a {} slot, and this job runs {harness}", s.label, s.harness)); }
+    let people = people_of(&s, owner);
+    if !people.is_empty() && !people.iter().any(|p| askers.contains(p)) {
+        return Err(format!("the \"{}\" slot works only for the person who added it on this machine, and someone else asked for this job (WORK-ROUTING §9 rule 6)", s.label));
+    }
     let mut held = IN_USE.lock().unwrap_or_else(|e| e.into_inner());
     let map = held.get_or_insert_with(HashMap::new);
     match state_of(&s, map.contains_key(slot), now_ms()) {
@@ -193,6 +244,9 @@ pub struct SlotDoor {
     pub home: std::path::PathBuf,
     /// Where the calls go: the provider's own address, fixed (slot_auth.rs); tests point it at a stand-in.
     pub upstream: String,
+    /// The person's own API key rather than a plan login: the broker sends it to the provider's API host, in that
+    /// provider's own header (slot_auth.rs `allowed_key`), and nothing is refreshed.
+    pub api_key: bool,
     pub budget: Budget,
     /// Tokens this job (one turn) has used on the slot, as counted on the wire.
     pub turn_used: std::sync::atomic::AtomicU64,
@@ -202,7 +256,9 @@ pub struct SlotDoor {
 pub fn door(slot: &str) -> Option<SlotDoor> {
     let s = load().into_iter().find(|s| s.id == slot && has_credential(s))?;
     let p = crate::slot_auth::by_harness(&s.harness)?;
-    Some(SlotDoor { home: home_of(&s.id), slot: s.id, harness: s.harness, token: Zeroizing::new(s.token), upstream: p.upstream.into(), budget: Budget::default(), turn_used: Default::default(), told: Default::default() })
+    let key = is_key(&s);
+    let upstream = if key { format!("https://{}", crate::slot_auth::api_host(&s.harness)?) } else { p.upstream.into() };
+    Some(SlotDoor { home: home_of(&s.id), slot: s.id, harness: s.harness, token: Zeroizing::new(s.token), upstream, api_key: key, budget: Budget::default(), turn_used: Default::default(), told: Default::default() })
 }
 /// The door for a job's broker: the slot's, with that job's budgets.
 pub fn door_for(slot: &str, job: &str) -> Option<SlotDoor> { door(slot).map(|d| SlotDoor { budget: budget_of(job), ..d }) }
@@ -293,10 +349,41 @@ pub fn count(d: &SlotDoor, n: u64) -> Vec<Value> {
     out
 }
 
-/// The provider said the slot is spent: parked until the stated reset, else a short back-off.
-pub fn limited(slot: &str, until_ms: Option<u64>) {
+/// The provider said the slot is spent: parked until the stated reset; with none stated, until the reset its own usage
+/// meters gave (a window at 100 %, plan_usage.rs), else a short back-off. Returns the reset taken from the meters, if
+/// that is what set it, so the pavilion hears a real time and work comes back at it by itself (WORK-ROUTING §21d).
+pub fn limited(slot: &str, until_ms: Option<u64>) -> Option<u64> {
     let now = now_ms();
-    let _ = change(|v| { if let Some(s) = v.iter_mut().find(|s| s.id == slot) { s.limited_until = Some(until_ms.filter(|u| *u > now).unwrap_or(now + UNKNOWN_RESET_MS)); s.last_limited_at = Some(now); } Ok(()) });
+    let mut from_meters = None;
+    let _ = change(|v| {
+        if let Some(s) = v.iter_mut().find(|s| s.id == slot) {
+            let stated = until_ms.filter(|u| *u > now);
+            if stated.is_none() { from_meters = s.plan.as_ref().and_then(|p| full_window_reset(p, now)); }
+            s.limited_until = Some(stated.or(from_meters).unwrap_or(now + UNKNOWN_RESET_MS));
+            s.last_limited_at = Some(now);
+        }
+        Ok(())
+    });
+    from_meters
+}
+/// When a plan is back, by its own meters: the latest reset among windows read as full (99.5 % or more) that is still
+/// ahead, at most 8 days away. None when no window is full (the limit isn't one these meters show).
+pub fn full_window_reset(p: &crate::plan_usage::Reading, now: u64) -> Option<u64> {
+    p.windows.iter().filter(|w| w.used_pct >= 99.5).filter_map(|w| w.resets_at).filter(|r| *r > now && *r < now + 8 * 86_400_000).max()
+}
+
+/* ---------------------------------------------------------------- pavilion credits on this machine */
+
+const CREDITS_FILE: &str = "credits.json";
+/// Whether this machine lets the person's own work fall to pavilion credits when their order says so (WORK-ROUTING
+/// §21e, the owner's rule of 2 Dec 2026): off unless the person turned it on here. The pavilion's own Steward and
+/// orchestrators hosted here are not this setting's: they use the pavilion's model accounts as before.
+pub fn credits_on() -> bool {
+    std::fs::read(dir().join(CREDITS_FILE)).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).is_some_and(|v| v["order"] == true)
+}
+pub fn set_credits(on: bool) -> Result<()> {
+    std::fs::create_dir_all(dir())?;
+    crate::state::write_private(&dir().join(CREDITS_FILE), &serde_json::to_vec(&json!({ "order": on, "at": now_ms() }))?)
 }
 /// A call went through: used now, and no longer limited.
 pub fn used(slot: &str) {
@@ -320,11 +407,12 @@ pub fn put(harness: &str, label: &str, token: &str) -> Result<String> {
     let mut id = String::new();
     change(|v| {
         if let Some(s) = v.iter_mut().find(|s| s.harness == harness && s.label == label) {
+            if is_key(s) { bail!("\"{label}\" is an API key here; remove it first or use another label"); }
             s.token = token.to_string(); s.signed_out = false; s.limited_until = None; id = s.id.clone();
         } else {
             if v.len() >= MAX_SLOTS { bail!("at most {MAX_SLOTS} slots on one machine"); }
             id = new_id();
-            v.push(Slot { id: id.clone(), harness: harness.into(), label: label.into(), token: token.into(), added_at: now_ms(), ..Default::default() });
+            v.push(Slot { id: id.clone(), harness: harness.into(), label: label.into(), token: token.into(), added_at: now_ms(), people: adders(), ..Default::default() });
         }
         Ok(())
     })?;
@@ -339,11 +427,12 @@ pub fn put_folder(harness: &str, label: &str, fresh: &std::path::Path) -> Result
     let mut id = String::new();
     change(|v| {
         if let Some(s) = v.iter_mut().find(|s| s.harness == harness && s.label == label) {
+            if is_key(s) { bail!("\"{label}\" is an API key here; remove it first or use another label"); }
             id = s.id.clone();
         } else {
             if v.len() >= MAX_SLOTS { bail!("at most {MAX_SLOTS} slots on one machine"); }
             id = new_id();
-            v.push(Slot { id: id.clone(), harness: harness.into(), label: label.into(), added_at: now_ms(), ..Default::default() });
+            v.push(Slot { id: id.clone(), harness: harness.into(), label: label.into(), added_at: now_ms(), people: adders(), ..Default::default() });
         }
         let home = home_of(&id);
         if home.exists() { crate::slot_auth::scrub(&home); }
@@ -356,8 +445,104 @@ pub fn put_folder(harness: &str, label: &str, fresh: &std::path::Path) -> Result
     Ok(id)
 }
 
+/// Keeps the person's own API key for a provider as the slot `label` (WORK-ROUTING §9, "Your own API keys"). The key is
+/// checked for its provider's shape only, never sent anywhere here: the first job on it says whether it works.
+pub fn put_key(harness: &str, label: &str, key: &str) -> Result<String> {
+    if !label_ok(label) { bail!("a label is a short lower-case name like work or personal"); }
+    let key = key.trim();
+    if let Err(why) = crate::slot_auth::key_shape(harness, key) { bail!("{why}"); }
+    let mut id = String::new();
+    change(|v| {
+        if let Some(s) = v.iter_mut().find(|s| s.harness == harness && s.label == label) {
+            if !is_key(s) { bail!("\"{label}\" is a plan sign-in here; give the key another label, like {label}-key"); }
+            s.token = key.to_string(); s.signed_out = false; s.limited_until = None; id = s.id.clone();
+        } else {
+            if v.len() >= MAX_SLOTS { bail!("at most {MAX_SLOTS} slots on one machine"); }
+            id = new_id();
+            v.push(Slot { id: id.clone(), harness: harness.into(), label: label.into(), token: key.to_string(), auth: "api-key".into(), added_at: now_ms(), people: adders(), ..Default::default() });
+        }
+        Ok(())
+    })?;
+    Ok(id)
+}
+
+/// Removes a slot (and its sign-in folder, scrubbed) by harness and label. Returns whether one was there.
+pub fn remove(harness: &str, label: &str) -> Result<bool> {
+    let mut gone = vec![];
+    change(|v| { v.retain(|s| if s.harness == harness && s.label == label { gone.push(s.id.clone()); false } else { true }); Ok(()) })?;
+    for id in &gone { let h = home_of(id); if h.exists() { crate::slot_auth::scrub(&h); } }
+    Ok(!gone.is_empty())
+}
+/// Turns a slot off or on by harness and label. Returns whether one was there.
+pub fn set_disabled(harness: &str, label: &str, off: bool) -> Result<bool> {
+    let mut hit = false;
+    change(|v| { for s in v.iter_mut().filter(|s| s.harness == harness && s.label == label) { s.disabled = off; hit = true; } Ok(()) })?;
+    Ok(hit)
+}
+
+/* ---------------------------------------------------------------- the person's order, kept here */
+
+/// One place in a person's order as the pavilion keeps it (`GET/PUT /work/order`): an account, or pavilion credits.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(untagged)]
+pub enum Place { Account { harness: String, label: String }, Credits { credits: bool } }
+const ORDER_FILE: &str = "order.json";
+/// The order as last read from or saved to the pavilion by this machine's accounts app (accounts_app.rs). A copy for the
+/// node's own use (a person's own Steward on their own machine, `pick_own`); the pavilion's is the one that counts.
+#[allow(dead_code)] // read by the person's own Steward on their own machine (roles.rs, branch machine-access)
+pub fn local_order() -> Vec<Place> {
+    std::fs::read(dir().join(ORDER_FILE)).ok().and_then(|b| serde_json::from_slice::<Vec<Place>>(&b).ok()).unwrap_or_default()
+}
+pub fn keep_order(order: &[Place]) -> Result<()> {
+    std::fs::create_dir_all(dir())?;
+    crate::state::write_private(&dir().join(ORDER_FILE), &serde_json::to_vec_pretty(order)?)
+}
+/// The slot a person's own work on this machine takes next, of the harness it runs: the first of this machine's slots
+/// that is ready, in the person's order (`order`, else the copy kept here), then any other ready one of that harness
+/// (the pavilion's rule 3: least recently limited, then least recently used). None: every one is limited, signed out,
+/// turned off or held. For the person's own Steward on their own machine (WORK-ROUTING §9 rule 6, 2 Dec 2026): the
+/// caller checks that it is that person's Steward on that person's machine; this only picks.
+#[allow(dead_code)] // the person's own Steward on their own machine (roles.rs, branch machine-access)
+pub fn pick_own(harness: &str, order: Option<&[Place]>) -> Option<String> {
+    let kept; let order = match order { Some(o) => o, None => { kept = local_order(); &kept } };
+    let (slots, held, now) = (load(), in_use(), now_ms());
+    let ready = |s: &&Slot| s.harness == harness && state_of(s, held.contains_key(&s.id), now) == "ready";
+    for p in order {
+        if let Place::Account { harness: h, label } = p {
+            if let Some(s) = slots.iter().filter(ready).find(|s| &s.harness == h && &s.label == label) { return Some(s.id.clone()); }
+        }
+    }
+    let mut rest: Vec<&Slot> = slots.iter().filter(ready).collect();
+    rest.sort_by_key(|s| (s.last_limited_at.unwrap_or(0), s.last_used_at.unwrap_or(0), s.label.clone()));
+    rest.first().map(|s| s.id.clone())
+}
+
 /// The plain line wherever accounts are added (21 Nov 2026, the owner's words).
 pub const TERMS_LINE: &str = "Use your own accounts, within each plan's terms.";
+
+/// A private folder a provider's sign-in is made in, removed (scrubbed) when dropped unless kept by `put_folder`.
+pub(crate) struct Fresh(pub std::path::PathBuf);
+impl Drop for Fresh { fn drop(&mut self) { if self.0.exists() { crate::slot_auth::scrub(&self.0); } } }
+/// Makes the fresh folder for a Codex or Gemini sign-in and says how to run the provider's own CLI into it: the program,
+/// its arguments and its environment (the node's own words, never anything typed).
+pub(crate) fn fresh_sign_in(harness: &str) -> Result<(Fresh, &'static str, Vec<&'static str>, Vec<(String, String)>)> {
+    let fresh = Fresh(dir().join("slots").join(format!(".new-{}", crate::signing::random_b64(9).replace(['-', '_'], "x"))));
+    crate::slot_auth::make_private_dir(&fresh.0)?;
+    let home = fresh.0.to_string_lossy().to_string();
+    Ok(match harness {
+        "codex" => {
+            // Codex keeps its sign-in in a file here, never the system keyring, so the node can refresh it.
+            std::fs::write(fresh.0.join("config.toml"), "cli_auth_credentials_store = \"file\"\n")?;
+            (fresh, "codex", vec!["login"], vec![("CODEX_HOME".into(), home)])
+        }
+        "gemini-cli" => {
+            let (id, secret) = crate::slot_auth::find_gemini_client()?;
+            crate::state::write_private(&crate::slot_auth::gemini_client(&fresh.0), serde_json::to_vec(&json!({ "client_id": id, "client_secret": secret }))?.as_slice())?;
+            (fresh, "gemini", vec![], vec![("GEMINI_CLI_HOME".into(), home), ("GOOGLE_GENAI_USE_GCA".into(), "true".into())])
+        }
+        _ => bail!("{harness} signs in with a token, not a folder"),
+    })
+}
 
 /// Runs the provider's own sign-in on this machine into a fresh private folder, and keeps it as a slot.
 async fn sign_in_folder(harness: &str, label: &str) -> Result<String> {
@@ -393,6 +578,8 @@ async fn sign_in_folder(harness: &str, label: &str) -> Result<String> {
 }
 
 pub async fn cli(args: &[String]) -> Result<()> {
+    // The accounts app's own commands (JSON in and out, accounts_app.rs); the words below are for a person at a terminal.
+    if crate::accounts_app::is_app_call(args) { return crate::accounts_app::cli(args).await; }
     let label_arg = |i: usize| args.get(i).map(|s| s.trim().to_lowercase()).filter(|l| label_ok(l)).ok_or_else(|| anyhow!("name the slot: a short lower-case label like work"));
     match args.first().map(String::as_str) {
         None | Some("list") => {
@@ -443,7 +630,7 @@ pub async fn cli(args: &[String]) -> Result<()> {
             }
             Ok(())
         }
-        Some(_) => bail!("usage: pavilion-node accounts [list] | add claude|codex|gemini <label> | disable|enable|remove [claude|codex|gemini] <label>"),
+        Some(_) => bail!("usage: pavilion-node accounts [list] | add claude|codex|gemini <label> | key anthropic|openai|google <label> (the key on stdin) | disable|enable|remove [claude|codex|gemini] <label> | person [sign-in|sign-out] | order [set]"),
     }
 }
 
@@ -499,13 +686,58 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_slot_added_with_someone_signed_in_is_theirs_alone() {
+        // Signed in to the accounts app: that person only, never the confirming owner as well (review of 3 Dec 2026).
+        assert_eq!(adders_from(Some("ana-app".into()), Some("owner-key".into())), vec!["ana-app".to_string()]);
+        assert_eq!(adders_from(None, Some("owner-key".into())), vec!["owner-key".to_string()]);
+        assert_eq!(adders_from(None, Some(String::new())), Vec::<String>::new());
+        assert_eq!(adders_from(None, None), Vec::<String>::new());
+        with_home(|| {
+            *TEST_ADDERS.lock().unwrap() = Some(adders_from(Some("ana-app".into()), Some("owner-key".into())));
+            let id = put("claude-code", "ana", FAKE).unwrap();
+            *TEST_ADDERS.lock().unwrap() = Some(vec![]);
+            let owner = askers(&json!({ "requestedBy": { "key": "owner-key", "name": "O", "person": ["owner-key", "owner-phone"] } }));
+            assert!(take(&id, "job_o", "claude-code", &owner, "owner-key").unwrap_err().contains("only for the person who added it"));
+            // Ana asking from her browser: the Gate names her accounts-app key among her keys.
+            let ana = askers(&json!({ "requestedBy": { "key": "ana-browser", "name": "Ana", "person": ["ana-browser", "ana-app"] } }));
+            take(&id, "job_a", "claude-code", &ana, "owner-key").unwrap();
+            release(&id, "job_a");
+        });
+    }
+
+    #[test]
+    fn a_slot_works_only_for_the_person_who_added_it() {
+        with_home(|| {
+            *TEST_ADDERS.lock().unwrap() = Some(vec!["owner-key".into()]);
+            let id = put("claude-code", "work", FAKE).unwrap();
+            *TEST_ADDERS.lock().unwrap() = Some(vec![]);
+            assert_eq!(load()[0].people, vec!["owner-key".to_string()]);
+            // Another member's work, routed here by mistake or on purpose: refused, the slot stays free.
+            let other = askers(&json!({ "requestedBy": { "key": "member-b", "name": "B" } }));
+            assert!(take(&id, "job_x", "claude-code", &other, "owner-key").unwrap_err().contains("only for the person who added it"));
+            assert!(take(&id, "job_x", "claude-code", &[], "owner-key").is_err(), "nobody named: refused");
+            // The owner asking from their phone: the Gate names every key of that person.
+            let phone = askers(&json!({ "requestedBy": { "key": "owner-phone", "name": "O", "person": ["owner-phone", "owner-key"] } }));
+            take(&id, "job_y", "claude-code", &phone, "owner-key").unwrap();
+            release(&id, "job_y");
+            // A slot from before this version (no people kept) is the confirming owner's.
+            change(|v| { v[0].people.clear(); Ok(()) }).unwrap();
+            assert!(take(&id, "job_z", "claude-code", &other, "owner-key").is_err());
+            take(&id, "job_z", "claude-code", &askers(&json!({ "requestedBy": { "key": "owner-key", "name": "O" } })), "owner-key").unwrap();
+            release(&id, "job_z");
+            // Keys that aren't key-shaped are never compared.
+            assert!(askers(&json!({ "requestedBy": { "key": "a b", "person": ["x\ny", 7, "ok-key"] } })) == vec!["ok-key".to_string()]);
+        });
+    }
+
+    #[test]
     fn one_job_per_slot_and_states_follow_what_the_provider_said() {
         with_home(|| {
             let id = put("claude-code", "work", FAKE).unwrap();
-            assert!(take(&id, "job_a", "codex").unwrap_err().contains("claude-code slot"), "a job runs on a slot of its own harness only");
-            take(&id, "job_a", "claude-code").unwrap();
+            assert!(take(&id, "job_a", "codex", &[], "").unwrap_err().contains("claude-code slot"), "a job runs on a slot of its own harness only");
+            take(&id, "job_a", "claude-code", &[], "").unwrap();
             assert_eq!(current()[0]["state"], "in-use");
-            assert!(take(&id, "job_b", "claude-code").unwrap_err().contains("in use"), "a second agent never starts on a slot in use");
+            assert!(take(&id, "job_b", "claude-code", &[], "").unwrap_err().contains("in use"), "a second agent never starts on a slot in use");
             release(&id, "job_b"); // not its holder: nothing changes
             assert_eq!(current()[0]["state"], "in-use");
             release(&id, "job_a");
@@ -515,7 +747,7 @@ pub(crate) mod tests {
             let r = current();
             assert_eq!((r[0]["state"].as_str(), r[0]["limited_until"].as_u64()), (Some("limited"), Some(until)));
             assert!(r[0]["last_limited_at"].as_u64().is_some());
-            assert!(take(&id, "job_c", "claude-code").unwrap_err().contains("limited"));
+            assert!(take(&id, "job_c", "claude-code", &[], "").unwrap_err().contains("limited"));
             limited(&id, None);
             let u = current()[0]["limited_until"].as_u64().unwrap();
             assert!(u > now_ms() && u <= now_ms() + UNKNOWN_RESET_MS, "no stated reset: a short back-off");
@@ -525,7 +757,7 @@ pub(crate) mod tests {
             assert!(current()[0]["last_used_at"].as_u64().is_some());
             signed_out(&id);
             assert_eq!(current()[0]["state"], "signed-out");
-            assert!(take(&id, "job_d", "claude-code").unwrap_err().contains("signed-out"));
+            assert!(take(&id, "job_d", "claude-code", &[], "").unwrap_err().contains("signed-out"));
             put("claude-code", "work", FAKE).unwrap();
             assert_eq!(current()[0]["state"], "ready", "signing in again clears it");
             change(|v| { v[0].disabled = true; Ok(()) }).unwrap();
@@ -621,6 +853,64 @@ pub(crate) mod tests {
             assert_eq!(current().as_array().unwrap().len(), 2);
             assert_eq!((current()[1]["harness"].as_str(), current()[1]["state"].as_str()), (Some("gemini-cli"), Some("ready")));
             assert_eq!(harness_of("gemini"), Some("gemini-cli")); assert_eq!(harness_of("codex"), Some("codex")); assert_eq!(harness_of("gpt"), None);
+        });
+    }
+
+    /// The person's own work here (their own Steward on their own machine) takes the first ready slot in their order, then
+    /// any other ready one; API keys are slots like plans; a limited, turned-off or held slot is passed over.
+    #[test]
+    fn the_persons_own_work_follows_their_order() {
+        with_home(|| {
+            let work = put("claude-code", "work", FAKE).unwrap();
+            let personal = put("claude-code", "personal", FAKE).unwrap();
+            let key = put_key("claude-code", "my-key", "sk-ant-api03-abcdefghijklmnopqrstuvwxyz").unwrap();
+            let order = vec![Place::Account { harness: "claude-code".into(), label: "my-key".into() }, Place::Account { harness: "codex".into(), label: "work".into() },
+                Place::Account { harness: "claude-code".into(), label: "personal".into() }, Place::Credits { credits: true }];
+            assert_eq!(pick_own("claude-code", Some(&order)), Some(key.clone()));
+            limited(&key, None);
+            assert_eq!(pick_own("claude-code", Some(&order)), Some(personal.clone()));
+            take(&personal, "job_1", "claude-code", &[], "").unwrap();
+            assert_eq!(pick_own("claude-code", Some(&order)), Some(work.clone()), "not in the order, but ready: after it");
+            set_disabled("claude-code", "work", true).unwrap();
+            assert_eq!(pick_own("claude-code", Some(&order)), None);
+            assert_eq!(pick_own("codex", Some(&order)), None, "no Codex slot here");
+            // The copy kept here, as the app saved it; credits are a place the node can't take itself.
+            keep_order(&order).unwrap();
+            assert_eq!(local_order(), order);
+            release(&personal, "job_1");
+            assert_eq!(pick_own("claude-code", None), Some(personal));
+            // A plan login and a key never share a label on one provider.
+            assert!(put_key("claude-code", "work", "sk-ant-api03-abcdefghijklmnopqrstuvwxyz").is_err());
+            assert!(put("claude-code", "my-key", FAKE).is_err());
+            assert!(remove("claude-code", "my-key").unwrap());
+            assert!(!slot_is_key(&key));
+        });
+    }
+
+    /// A limit with no stated reset: the slot's own meters say when it is back (a full window), so it isn't parked for
+    /// a guessed back-off; with no full window, the short back-off as before. Credits here are off until turned on.
+    #[test]
+    fn a_limit_without_a_reset_takes_it_from_the_meters() {
+        with_home(|| {
+            let id = put("claude-code", "work", FAKE).unwrap();
+            let now = now_ms();
+            let w = |pct: f64, r: u64| crate::plan_usage::Window { window: "PT5H".into(), model: String::new(), used_pct: pct, resets_at: Some(r) };
+            plan_read(&id, crate::plan_usage::Reading { read_at: now, status: "rejected".into(), windows: vec![w(100.0, now + 7_200_000), w(64.0, now + 90_000_000)] });
+            assert_eq!(limited(&id, None), Some(now + 7_200_000));
+            assert_eq!(load()[0].limited_until, Some(now + 7_200_000));
+            // A stated reset wins, and isn't reported as the meters'.
+            assert_eq!(limited(&id, Some(now + 60_000)), None);
+            assert_eq!(load()[0].limited_until, Some(now + 60_000));
+            // No full window: the back-off.
+            let other = put("claude-code", "other", FAKE).unwrap();
+            plan_read(&other, crate::plan_usage::Reading { read_at: now, status: String::new(), windows: vec![w(40.0, now + 7_200_000)] });
+            assert_eq!(limited(&other, None), None);
+            let u = load().into_iter().find(|s| s.id == other).unwrap().limited_until.unwrap();
+            assert!(u >= now + UNKNOWN_RESET_MS && u < now + UNKNOWN_RESET_MS + 5_000);
+            assert!(full_window_reset(&crate::plan_usage::Reading { read_at: now, status: String::new(), windows: vec![w(100.0, now + 30 * 86_400_000)] }, now).is_none(), "a month away is no answer");
+            assert!(!credits_on());
+            set_credits(true).unwrap();
+            assert!(credits_on());
         });
     }
 

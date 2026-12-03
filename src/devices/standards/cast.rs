@@ -301,9 +301,11 @@ pub mod tests {
     /// A Cast receiver over TLS (a self-signed certificate, as real devices' aren't web certificates): launches the
     /// Default Media Receiver, loads media, plays and pauses, sets the volume. Records what it was asked.
     pub async fn receiver(log: Arc<std::sync::Mutex<Vec<Value>>>) -> String {
-        use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
-        let cert = CertificateDer::from_pem_slice(include_bytes!("testdata/cast-cert.pem")).unwrap();
-        let key = PrivateKeyDer::from_pem_slice(include_bytes!("testdata/cast-key.pem")).unwrap();
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        // Made here, each run (docs/LAUNCH.md §5): no private key sits in the public repository for a scanner to flag.
+        let made = rcgen::generate_simple_self_signed(vec!["Chromecast test".to_string()]).unwrap();
+        let cert = CertificateDer::from(made.cert.der().to_vec());
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(made.signing_key.serialize_der()));
         let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions().unwrap()
             .with_no_client_auth().with_single_cert(vec![cert], key).unwrap();
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));

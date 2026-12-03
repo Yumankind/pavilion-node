@@ -39,7 +39,7 @@ else
   NODE_BIN="$TARGET_DIR/$PROFILE/pavilion-node"
 fi
 
-echo "2/4 the device helper and the monitor (Swift)"
+echo "2/4 the device helper, the monitor and the accounts window (Swift)"
 CACHE="$OUT/swift-module-cache"; mkdir -p "$CACHE"
 if [ "${UNIVERSAL:-0}" = 1 ]; then
   for arch in arm64 x86_64; do
@@ -62,6 +62,23 @@ for arch in $MON_ARCHS; do
 done
 lipo -create -output "$OUT/pavilion-monitor" $(for a in $MON_ARCHS; do echo "$OUT/pavilion-monitor-$a"; done)
 for a in $MON_ARCHS; do rm -f "$OUT/pavilion-monitor-$a"; done
+# Pavilion Accounts (macos/accounts/AccountsApp.swift, docs/ACCOUNTS-APP.md): your own plans and API keys and their
+# order, a window over `pavilion-node accounts … --json`. Its own small app too; it holds no credential.
+for arch in $MON_ARCHS; do
+  CLANG_MODULE_CACHE_PATH="$CACHE" swiftc -O -parse-as-library -swift-version 5 -target "$arch-apple-macos14" -module-cache-path "$CACHE" \
+    "$NODE_DIR/macos/accounts/AccountsApp.swift" -o "$OUT/pavilion-accounts-$arch"
+done
+lipo -create -output "$OUT/pavilion-accounts" $(for a in $MON_ARCHS; do echo "$OUT/pavilion-accounts-$a"; done)
+for a in $MON_ARCHS; do rm -f "$OUT/pavilion-accounts-$a"; done
+
+# The macOS VM runner (macos/vmhost, docs/MACHINES.md §13c): Apple silicon only (macOS guests need it), its own
+# entitlement (com.apple.security.virtualization) and nothing else; and the guest program it runs inside each VM.
+if [ "$(uname -m)" = arm64 ]; then
+  CLANG_MODULE_CACHE_PATH="$CACHE" swiftc -O -swift-version 5 -target arm64-apple-macos14 -module-cache-path "$CACHE" \
+    "$NODE_DIR/macos/vmhost/main.swift" -o "$OUT/pavilion-vmhost"
+  if [ -n "${VMGUEST_BIN:-}" ]; then cp "$VMGUEST_BIN" "$OUT/pavilion-vmguest"
+  else (cd "$NODE_DIR/vm-guest" && cargo build --release -j "${JOBS:-4}" --target-dir "$OUT/vmguest-target") && cp "$OUT/vmguest-target/release/pavilion-vmguest" "$OUT/pavilion-vmguest"; fi
+fi
 
 echo "3/4 the bundle"
 rm -rf "$APP"
@@ -74,12 +91,20 @@ fi
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 cp "$NODE_BIN" "$APP/Contents/MacOS/pavilion-node"
 cp "$OUT/pavilion-devices" "$APP/Contents/MacOS/pavilion-devices"
+[ -f "$OUT/pavilion-vmhost" ] && cp "$OUT/pavilion-vmhost" "$APP/Contents/MacOS/pavilion-vmhost"
+[ -f "$OUT/pavilion-vmguest" ] && cp "$OUT/pavilion-vmguest" "$APP/Contents/MacOS/pavilion-vmguest"
 MON="$APP/Contents/Helpers/Pavilion Monitor.app"
 mkdir -p "$MON/Contents/MacOS"
 cp "$NODE_DIR/macos/monitor/Info.plist" "$MON/Contents/Info.plist"
 if [ -n "${VERSION:-}" ]; then plutil -replace CFBundleShortVersionString -string "$VERSION" "$MON/Contents/Info.plist"; plutil -replace CFBundleVersion -string "$VERSION" "$MON/Contents/Info.plist"; fi
 printf 'APPL????' > "$MON/Contents/PkgInfo"
 cp "$OUT/pavilion-monitor" "$MON/Contents/MacOS/pavilion-monitor"
+ACC="$APP/Contents/Helpers/Pavilion Accounts.app"
+mkdir -p "$ACC/Contents/MacOS"
+cp "$NODE_DIR/macos/accounts/Info.plist" "$ACC/Contents/Info.plist"
+if [ -n "${VERSION:-}" ]; then plutil -replace CFBundleShortVersionString -string "$VERSION" "$ACC/Contents/Info.plist"; plutil -replace CFBundleVersion -string "$VERSION" "$ACC/Contents/Info.plist"; fi
+printf 'APPL????' > "$ACC/Contents/PkgInfo"
+cp "$OUT/pavilion-accounts" "$ACC/Contents/MacOS/pavilion-accounts"
 # The firewall rule that keeps job VMs away from this Mac's services, so `pavilion-node exposure` can name it.
 mkdir -p "$APP/Contents/Resources/pf" && cp "$NODE_DIR/pf/install.sh" "$NODE_DIR/pf/pavilion.conf" "$APP/Contents/Resources/pf/"
 # The screen guest the node copies into its Linux sandboxes (screen-guest/, docs/STREAMS.md step 2): from GUEST_DIR (the
@@ -97,7 +122,13 @@ TS=--timestamp=none; [ "$SIGN" = - ] || TS=--timestamp
 # the monitor app must already be signed (found releasing 0.3.0: "code object is not signed at all … Pavilion
 # Monitor.app"). The monitor needs no entitlements: it reads the node's output and draws it.
 codesign --force --options runtime $TS --sign "$SIGN" "$MON"
+codesign --force --options runtime $TS --sign "$SIGN" "$ACC"
 codesign --force --options runtime $TS --entitlements "$ENT" --sign "$SIGN" --identifier com.cloudpavilion.node.devices "$APP/Contents/MacOS/pavilion-devices"
+# The VM runner gets the virtualization entitlement and nothing else; the guest program runs in VMs and needs none.
+if [ -f "$APP/Contents/MacOS/pavilion-vmhost" ]; then
+  codesign --force --options runtime $TS --entitlements "$NODE_DIR/macos/vmhost/vmhost.entitlements" --sign "$SIGN" --identifier com.cloudpavilion.node.vmhost "$APP/Contents/MacOS/pavilion-vmhost"
+  codesign --force --options runtime $TS --sign "$SIGN" --identifier com.cloudpavilion.node.vmguest "$APP/Contents/MacOS/pavilion-vmguest"
+fi
 codesign --force --options runtime $TS --entitlements "$ENT" --sign "$SIGN" --identifier com.cloudpavilion.node "$APP/Contents/MacOS/pavilion-node"
 codesign --force --options runtime $TS --entitlements "$ENT" --sign "$SIGN" "$APP"
 codesign --verify --strict --verbose=1 "$APP"
@@ -125,6 +156,7 @@ if [ "$AGENT" = 1 ]; then
   <key>ProgramArguments</key>
   <array><string>$DEST/Contents/MacOS/pavilion-node</string><string>run</string></array>
   <key>AssociatedBundleIdentifiers</key><string>com.cloudpavilion.node</string>
+  <key>EnvironmentVariables</key><dict><key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string></dict>
   <key>LimitLoadToSessionType</key><string>Aqua</string>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
