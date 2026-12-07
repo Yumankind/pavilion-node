@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>The disk image's own icon: a small drive with the mark on its lid</title>
+  <defs>
+    <linearGradient id="lid" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2a3442"/><stop offset="1" stop-color="#121821"/></linearGradient>
+    <linearGradient id="front" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f5f3ee"/><stop offset="1" stop-color="#cfcac0"/></linearGradient>
+  </defs>
+  <rect x="112" y="250" width="800" height="640" rx="104" fill="#000" opacity=".16"/>
+  <rect x="112" y="236" width="800" height="640" rx="104" fill="url(#front)"/>
+  <rect x="112" y="136" width="800" height="620" rx="104" fill="url(#lid)"/>
+  <rect x="116" y="140" width="792" height="612" rx="100" fill="none" stroke="#fff" stroke-opacity=".13" stroke-width="8"/>
+  <circle cx="800" cy="818" r="17" fill="#ff5a36"/>
+  <g transform="translate(192 72.5) scale(10)">
+    <g fill="#f5f3ee">
+      <path d="M10 31.5a9.5 9.5 0 0 1 9.2-9.5A13 13 0 0 1 44 19.6a9.2 9.2 0 0 1 10 9.1V31.5a2.5 2.5 0 0 1-2.5 2.5h-39A2.5 2.5 0 0 1 10 31.5Z"/>
+      <rect x="15" y="37.5" width="7" height="15" rx="2"/><rect x="42" y="37.5" width="7" height="15" rx="2"/><rect x="10" y="55" width="44" height="4" rx="2"/>
+    </g>
+    <rect x="28.5" y="37.5" width="7" height="15" rx="2" fill="#ff5a36"/>
+  </g>
+</svg>

@@ -7,7 +7,11 @@ use std::time::{Duration, Instant};
 /// Runs `cmd args…` and returns its standard output, trimmed; None when it is missing, fails, runs past `secs` (it is
 /// killed) or prints nothing. At most `max` bytes are kept.
 pub fn run(cmd: &str, args: &[&str], secs: u64, max: usize) -> Option<String> {
-    let mut child = Command::new(cmd).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).env("LC_ALL", "C").spawn().ok()?;
+    let mut c = Command::new(cmd);
+    c.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).env("LC_ALL", "C");
+    // Its own process group: a tool that starts another (gemini starts node again) is stopped whole at the limit.
+    #[cfg(unix)] { use std::os::unix::process::CommandExt; c.process_group(0); }
+    let mut child = c.spawn().ok()?;
     let mut out = child.stdout.take()?;
     let reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
@@ -22,11 +26,14 @@ pub fn run(cmd: &str, args: &[&str], secs: u64, max: usize) -> Option<String> {
         match child.try_wait() {
             Ok(Some(st)) => break st.success(),
             Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(20)),
-            _ => { let _ = child.kill(); let _ = child.wait(); break false; }
+            _ => {
+                #[cfg(unix)] unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL); }
+                let _ = child.kill(); let _ = child.wait(); break false;
+            }
         }
     };
+    if !ok { return None; } // the reader isn't waited for: something the tool left behind may still hold its output open
     let buf = reader.join().unwrap_or_default();
-    if !ok { return None; }
     let s = String::from_utf8_lossy(&buf).trim().to_string();
     if s.is_empty() { None } else { Some(s) }
 }
@@ -124,6 +131,11 @@ mod tests {
         assert!(run("sleep", &["5"], 1, 100).is_none(), "killed at its time limit");
         assert_eq!(run("printf", &["0123456789"], 5, 4).as_deref(), Some("0123"));
         assert!(run("/nonexistent/x", &[], 1, 10).is_none());
+        #[cfg(unix)] { // a tool that started another, which keeps its output open, is still stopped at the limit
+            let at = Instant::now();
+            assert!(run("sh", &["-c", "sleep 8 & wait"], 1, 100).is_none());
+            assert!(at.elapsed() < Duration::from_secs(5), "took {:?}", at.elapsed());
+        }
         assert_eq!(clean("a\u{7}b\n  c", 10), "a b c");
     }
     #[test]

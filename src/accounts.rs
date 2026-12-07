@@ -154,6 +154,9 @@ pub fn report(slots: &[Slot], in_use: &HashMap<String, String>, now: u64) -> Val
 
 #[cfg(test)]
 static TEST_ADDERS: Mutex<Option<Vec<String>>> = Mutex::new(Some(vec![]));
+/// Who is signed in to the accounts app, in tests (never this computer's own person.json).
+#[cfg(test)]
+static TEST_PERSON: Mutex<Option<String>> = Mutex::new(None);
 /// Tests keep their slots in a folder of their own, never the real one (and never through the environment).
 #[cfg(test)]
 static TEST_DIR: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
@@ -176,6 +179,10 @@ fn save(slots: &[Slot]) -> Result<()> {
 }
 fn change(f: impl FnOnce(&mut Vec<Slot>) -> Result<()>) -> Result<()> {
     let _w = WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = std::fs::create_dir_all(dir());
+    let _other = crate::state::file_lock(&dir().join("accounts.lock")); // the running node and a command typed beside it
+    // Damaged (a disk that filled up): said, never written over, or every sign-in in it would be gone.
+    if let Ok(b) = std::fs::read(path()) { if serde_json::from_slice::<Vec<Slot>>(&b).is_err() { bail!("{} can't be read as it is; move it away and sign in again", path().display()); } }
     let mut slots = load();
     f(&mut slots)?;
     save(&slots)
@@ -209,6 +216,8 @@ fn adders() -> Vec<String> {
 fn adders_from(person: Option<String>, owner: Option<String>) -> Vec<String> {
     person.or(owner).filter(|k| !k.is_empty()).into_iter().collect()
 }
+/// Whether the slot is one of these people's (`people_of`: a slot from before is `owner`'s).
+pub fn belongs(s: &Slot, whose: &[String], owner: &str) -> bool { people_of(s, owner).iter().any(|p| whose.contains(p)) }
 /// An agent job takes its slot: it must be here, of the harness the job runs, for the person who asked (`askers`, one
 /// of the slot's `people_of`), signed in, not turned off, not limited and not held by another job.
 pub fn take(slot: &str, job: &str, harness: &str, askers: &[String], owner: &str) -> std::result::Result<(), String> {
@@ -489,7 +498,6 @@ pub enum Place { Account { harness: String, label: String }, Credits { credits: 
 const ORDER_FILE: &str = "order.json";
 /// The order as last read from or saved to the pavilion by this machine's accounts app (accounts_app.rs). A copy for the
 /// node's own use (a person's own Steward on their own machine, `pick_own`); the pavilion's is the one that counts.
-#[allow(dead_code)] // read by the person's own Steward on their own machine (roles.rs, branch machine-access)
 pub fn local_order() -> Vec<Place> {
     std::fs::read(dir().join(ORDER_FILE)).ok().and_then(|b| serde_json::from_slice::<Vec<Place>>(&b).ok()).unwrap_or_default()
 }
@@ -497,16 +505,16 @@ pub fn keep_order(order: &[Place]) -> Result<()> {
     std::fs::create_dir_all(dir())?;
     crate::state::write_private(&dir().join(ORDER_FILE), &serde_json::to_vec_pretty(order)?)
 }
-/// The slot a person's own work on this machine takes next, of the harness it runs: the first of this machine's slots
-/// that is ready, in the person's order (`order`, else the copy kept here), then any other ready one of that harness
-/// (the pavilion's rule 3: least recently limited, then least recently used). None: every one is limited, signed out,
-/// turned off or held. For the person's own Steward on their own machine (WORK-ROUTING §9 rule 6, 2 Dec 2026): the
-/// caller checks that it is that person's Steward on that person's machine; this only picks.
-#[allow(dead_code)] // the person's own Steward on their own machine (roles.rs, branch machine-access)
-pub fn pick_own(harness: &str, order: Option<&[Place]>) -> Option<String> {
-    let kept; let order = match order { Some(o) => o, None => { kept = local_order(); &kept } };
+/// The slot the machine owner's own work here takes next, of the harness it runs: only a slot of theirs (`whose`, the
+/// owner's keys as this machine holds them; a slot from before is `owner`'s), never another member's, and only a ready
+/// one (never turned off, limited, signed out or held): the first in their order (`order`, else the copy kept here when
+/// it is theirs), then any other (the pavilion's rule 3: least recently limited, then least recently used). None: no
+/// slot of theirs is ready (review of 4 Dec 2026, L4). For the owner's own Steward on their own machine (WORK-ROUTING §9
+/// rule 6, 2 Dec 2026): the caller checks that it is; this only picks.
+pub fn pick_own(harness: &str, order: Option<&[Place]>, whose: &[String], owner: &str) -> Option<String> {
+    let kept; let order = match order { Some(o) => o, None => { kept = owners_order(whose); &kept } };
     let (slots, held, now) = (load(), in_use(), now_ms());
-    let ready = |s: &&Slot| s.harness == harness && state_of(s, held.contains_key(&s.id), now) == "ready";
+    let ready = |s: &&Slot| s.harness == harness && belongs(s, whose, owner) && state_of(s, held.contains_key(&s.id), now) == "ready";
     for p in order {
         if let Place::Account { harness: h, label } = p {
             if let Some(s) = slots.iter().filter(ready).find(|s| &s.harness == h && &s.label == label) { return Some(s.id.clone()); }
@@ -516,6 +524,28 @@ pub fn pick_own(harness: &str, order: Option<&[Place]>) -> Option<String> {
     rest.sort_by_key(|s| (s.last_limited_at.unwrap_or(0), s.last_used_at.unwrap_or(0), s.label.clone()));
     rest.first().map(|s| s.id.clone())
 }
+
+/// The order kept here, when it is the owner's: the person signed in to the accounts app here is one of `whose`.
+/// Someone else's order never ranks the owner's slots.
+fn owners_order(whose: &[String]) -> Vec<Place> {
+    #[cfg(test)]
+    let person = TEST_PERSON.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    #[cfg(not(test))]
+    let person = crate::accounts_app::person_key();
+    if person.is_some_and(|k| whose.contains(&k)) { local_order() } else { vec![] }
+}
+
+/// Whether the machine owner has a slot of `harness` here (`whose`, as for `pick_own`) that could carry work at all
+/// (signed in, not turned off), ready now or not; and, when none is ready, the soonest a limited one frees (ms since
+/// 1970). For the owner's own Steward on their own machine (roles.rs): with such a slot the turn runs on it or waits in
+/// words, never on pavilion credits. Another member's slot here doesn't count.
+pub fn own_usable(harness: &str, whose: &[String], owner: &str) -> (bool, Option<u64>) {
+    let now = now_ms();
+    let mine: Vec<Slot> = load().into_iter().filter(|s| s.harness == harness && belongs(s, whose, owner) && !s.disabled && !s.signed_out && has_credential(s)).collect();
+    (!mine.is_empty(), mine.iter().filter_map(|s| s.limited_until.filter(|u| *u > now)).min())
+}
+/// A slot's label, for the turn's report (`account: {harness, label}`): never its token.
+pub fn label_of(slot: &str) -> Option<String> { load().into_iter().find(|s| s.id == slot).map(|s| s.label) }
 
 /// The plain line wherever accounts are added (21 Nov 2026, the owner's words).
 pub const TERMS_LINE: &str = "Use your own accounts, within each plan's terms.";
@@ -661,6 +691,10 @@ pub(crate) mod tests {
         *TEST_DIR.lock().unwrap() = None;
         let _ = std::fs::remove_dir_all(&dir);
         r
+    }
+    /// The slot is these people's, as if they had added it here.
+    pub fn give(slot: &str, people: &[&str]) {
+        change(|v| { for s in v.iter_mut().filter(|s| s.id == slot) { s.people = people.iter().map(|p| p.to_string()).collect(); } Ok(()) }).unwrap();
     }
     /// Made up here, never real.
     pub const FAKE: &str = "sk-ant-oat01-fake-slot-token-for-tests-only-0000000000000000";
@@ -866,24 +900,61 @@ pub(crate) mod tests {
             let key = put_key("claude-code", "my-key", "sk-ant-api03-abcdefghijklmnopqrstuvwxyz").unwrap();
             let order = vec![Place::Account { harness: "claude-code".into(), label: "my-key".into() }, Place::Account { harness: "codex".into(), label: "work".into() },
                 Place::Account { harness: "claude-code".into(), label: "personal".into() }, Place::Credits { credits: true }];
-            assert_eq!(pick_own("claude-code", Some(&order)), Some(key.clone()));
+            let me = vec!["owner-key".to_string()];
+            assert_eq!(pick_own("claude-code", Some(&order), &me, "owner-key"), Some(key.clone()));
             limited(&key, None);
-            assert_eq!(pick_own("claude-code", Some(&order)), Some(personal.clone()));
+            assert_eq!(pick_own("claude-code", Some(&order), &me, "owner-key"), Some(personal.clone()));
             take(&personal, "job_1", "claude-code", &[], "").unwrap();
-            assert_eq!(pick_own("claude-code", Some(&order)), Some(work.clone()), "not in the order, but ready: after it");
+            assert_eq!(pick_own("claude-code", Some(&order), &me, "owner-key"), Some(work.clone()), "not in the order, but ready: after it");
             set_disabled("claude-code", "work", true).unwrap();
-            assert_eq!(pick_own("claude-code", Some(&order)), None);
-            assert_eq!(pick_own("codex", Some(&order)), None, "no Codex slot here");
+            assert_eq!(pick_own("claude-code", Some(&order), &me, "owner-key"), None);
+            assert_eq!(pick_own("codex", Some(&order), &me, "owner-key"), None, "no Codex slot here");
             // The copy kept here, as the app saved it; credits are a place the node can't take itself.
             keep_order(&order).unwrap();
             assert_eq!(local_order(), order);
             release(&personal, "job_1");
-            assert_eq!(pick_own("claude-code", None), Some(personal));
+            assert_eq!(pick_own("claude-code", None, &me, "owner-key"), Some(personal));
             // A plan login and a key never share a label on one provider.
             assert!(put_key("claude-code", "work", "sk-ant-api03-abcdefghijklmnopqrstuvwxyz").is_err());
             assert!(put("claude-code", "my-key", FAKE).is_err());
             assert!(remove("claude-code", "my-key").unwrap());
             assert!(!slot_is_key(&key));
+        });
+    }
+
+    /// The owner's own work picks only the owner's slots (review of 4 Dec 2026, L4): never another member's slot here,
+    /// even a ready one first in the order, never a turned-off or limited one; a slot from before is the pinned owner's;
+    /// the order kept here counts only when the person signed in to the accounts app is the owner.
+    #[test]
+    fn the_owners_own_work_picks_only_the_owners_ready_slots() {
+        with_home(|| {
+            let ana = put("claude-code", "ana", FAKE).unwrap();
+            let old = put("claude-code", "old", FAKE).unwrap();
+            let mine = put("claude-code", "mine", FAKE).unwrap();
+            give(&ana, &["ana-key"]);
+            give(&mine, &["owner-phone"]);
+            let me = vec!["owner-key".to_string(), "owner-phone".to_string()];
+            let order = vec![Place::Account { harness: "claude-code".into(), label: "ana".into() }, Place::Account { harness: "claude-code".into(), label: "mine".into() }];
+            assert_eq!(pick_own("claude-code", Some(&order), &me, "owner-key"), Some(mine.clone()), "Ana's slot is first in the order, and not the owner's");
+            assert_eq!(own_usable("claude-code", &me, "owner-key"), (true, None));
+            set_disabled("claude-code", "mine", true).unwrap();
+            assert_eq!(pick_own("claude-code", Some(&order), &me, "owner-key"), Some(old.clone()), "the slot from before is the pinned owner's");
+            limited(&old, Some(now_ms() + 3_600_000));
+            assert_eq!(pick_own("claude-code", Some(&order), &me, "owner-key"), None, "never Ana's, though it is the only ready one");
+            assert!(own_usable("claude-code", &me, "owner-key").1.is_some());
+            // Only Ana's slot here: the owner has none.
+            assert!(remove("claude-code", "old").unwrap() && remove("claude-code", "mine").unwrap());
+            assert_eq!(own_usable("claude-code", &me, "owner-key"), (false, None));
+            assert_eq!(own_usable("claude-code", &["ana-key".to_string()], "owner-key"), (true, None));
+            // The kept order: the owner's when they are signed in to the accounts app here, nobody's otherwise.
+            let first = put("claude-code", "first", FAKE).unwrap();
+            let second = put("claude-code", "second", FAKE).unwrap();
+            keep_order(&[Place::Account { harness: "claude-code".into(), label: "second".into() }]).unwrap();
+            *TEST_PERSON.lock().unwrap() = Some("ana-key".into());
+            assert_eq!(pick_own("claude-code", None, &me, "owner-key"), Some(first.clone()), "Ana's order doesn't rank the owner's slots");
+            *TEST_PERSON.lock().unwrap() = Some("owner-phone".into());
+            assert_eq!(pick_own("claude-code", None, &me, "owner-key"), Some(second));
+            *TEST_PERSON.lock().unwrap() = None;
         });
     }
 

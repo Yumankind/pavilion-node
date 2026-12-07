@@ -79,7 +79,10 @@ machine (eight letters and digits, like K7QM-2XPA) or the link from Machines ›
 const LINK_CUT: &str = "that machine link is cut short or has extra characters in it. Copy it again from Machines › Add a \
 machine: it ends in a 43-character code after the pavilion's name";
 
-fn unwrap_paste(raw: &str) -> &str { raw.trim().trim_matches(|c| matches!(c, '"' | '\'' | '<' | '>')).trim() }
+/// What hears a join's steps as JSON: the Mac's window (setup.rs). In a terminal the words on stderr are all there is.
+pub type On<'a> = &'a (dyn Fn(Value) + Sync);
+
+pub(crate) fn unwrap_paste(raw: &str) -> &str { raw.trim().trim_matches(|c| matches!(c, '"' | '\'' | '<' | '>')).trim() }
 
 /// Reads a code or a machine link, with or without the quotes or angle brackets a paste can bring.
 pub fn join_target(raw: &str) -> Result<JoinWith, &'static str> {
@@ -115,21 +118,20 @@ pub async fn join(args: &[String]) -> Result<()> {
         }
     };
     match join_target(&raw).map_err(|e| anyhow!(e))? {
-        JoinWith::Code(code) => join_with_code(args, unwrap_paste(&raw), &code).await,
+        JoinWith::Code(code) => join_with_code(&gate_for(args, unwrap_paste(&raw)), &code, &|_| {}).await,
         JoinWith::Link { gate, pavilion, token } => {
             // The link names its own Gate; a different --gate would join somewhere the person didn't mean.
             if let Some(g) = args.iter().position(|a| a == "--gate").and_then(|i| args.get(i + 1)) {
                 if g.trim_end_matches('/') != gate { bail!("the link is for {gate}, but --gate says {}. Leave out --gate: a machine link names its own Gate", g.trim_end_matches('/')); }
             }
-            crate::join_with(&gate, &pavilion, &token, "machine").await
+            crate::join_with(&gate, &pavilion, &token, "machine", &|_| {}).await
         }
     }
 }
 
 /// A pairing code, exchanged at the Gate for a one-time machine link, then the existing join.
-async fn join_with_code(args: &[String], raw: &str, code: &str) -> Result<()> {
-    let gate = gate_for(args, raw);
-    gate_ok(&gate).map_err(|w| anyhow!(w))?;
+async fn join_with_code(gate: &str, code: &str, on: On<'_>) -> Result<()> {
+    gate_ok(gate).map_err(|w| anyhow!(w))?;
     let http = crate::tls::client();
     let r = http.post(format!("{gate}/pair")).json(&json!({ "code": code })).send().await.map_err(|e| anyhow!("couldn't reach {gate}: {e}"))?;
     let status = r.status().as_u16();
@@ -139,7 +141,16 @@ async fn join_with_code(args: &[String], raw: &str, code: &str) -> Result<()> {
     if pavilion.is_empty() || token.len() != 43 { bail!("the Gate's answer had no machine link; nothing was joined"); }
     eprintln!("The code is good: joining {pavilion} as \"{}\".", v["name"].as_str().unwrap_or("machine"));
     // The Gate we asked, never one the answer names: the link is for this Gate.
-    crate::join_with(&gate, &pavilion, &token, v["name"].as_str().unwrap_or("machine")).await
+    crate::join_with(gate, &pavilion, &token, v["name"].as_str().unwrap_or("machine"), on).await
+}
+
+/// The window's join (setup.rs): a target already read, at the Gate it named.
+#[cfg(target_os = "macos")]
+pub(crate) async fn join_target_now(t: JoinWith, gate: &str, on: On<'_>) -> Result<()> {
+    match t {
+        JoinWith::Code(code) => join_with_code(gate, &code, on).await,
+        JoinWith::Link { gate, pavilion, token } => crate::join_with(&gate, &pavilion, &token, "machine", on).await,
+    }
 }
 
 /* ---------------------------------------------------------------- the token on screen */

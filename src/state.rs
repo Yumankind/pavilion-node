@@ -45,16 +45,64 @@ pub fn dir() -> PathBuf {
     if cfg!(target_os = "macos") { PathBuf::from(home).join("Library/Application Support/pavilion-node") } else { PathBuf::from(home).join(".local/share/pavilion-node") }
 }
 
+/// The node's folder, made if it isn't there, for this user alone: a Linux home may be open to the computer's other users.
+pub fn make_dir() -> Result<PathBuf> { let d = dir(); private_dir(&d)?; Ok(d) }
+pub(crate) fn private_dir(d: &std::path::Path) -> Result<()> {
+    let mut b = std::fs::DirBuilder::new(); b.recursive(true);
+    #[cfg(unix)]
+    { use std::os::unix::fs::DirBuilderExt; b.mode(0o700); }
+    b.create(d)?;
+    #[cfg(unix)]
+    { // One made by an earlier version, with whatever the user's umask gave.
+        use std::os::unix::fs::PermissionsExt;
+        if std::fs::metadata(d)?.permissions().mode() & 0o077 != 0 { let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)); }
+    }
+    Ok(())
+}
+
+/// Held while a file is read, changed and written again, so the running node and a command typed beside it (or the
+/// accounts app) don't undo each other's change. Let go when dropped. None when it can't be had: the change goes on.
+pub(crate) fn file_lock(path: &std::path::Path) -> Option<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.create(true).truncate(false).read(true).write(true);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    #[cfg(unix)]
+    {
+        use std::os::unix::{fs::OpenOptionsExt, io::AsRawFd};
+        let f = o.mode(0o600).custom_flags(libc::O_NOFOLLOW).open(path).ok()?;
+        while unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            if std::time::Instant::now() > until { return None; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Some(f)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        o.share_mode(0);
+        loop {
+            if let Ok(f) = o.open(path) { return Some(f); }
+            if std::time::Instant::now() > until { return None; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+}
+
+/// Beside `path`, a name nobody else writes to: two writers on one temporary file would mix their bytes.
+fn tmp_beside(path: &std::path::Path) -> PathBuf {
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    path.with_file_name(format!(".{name}.{}-{:08x}.tmp", std::process::id(), rand::random::<u32>()))
+}
+
 #[cfg(unix)]
 pub(crate) fn write_private(path: &PathBuf, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    let tmp = path.with_extension("tmp");
-    let mut f = std::fs::OpenOptions::new().create(true).truncate(true).write(true).mode(0o600).open(&tmp)?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    let tmp = tmp_beside(path);
+    let mut f = std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&tmp)?;
+    let r = f.write_all(bytes).and_then(|_| f.sync_all()).and_then(|_| std::fs::rename(&tmp, path));
+    if r.is_err() { let _ = std::fs::remove_file(&tmp); }
+    Ok(r?)
 }
 
 /// Windows: the folder is made owner-only first, so the file is born owner-only too; then the file itself.
@@ -64,14 +112,18 @@ pub(crate) fn write_private(path: &PathBuf, bytes: &[u8]) -> Result<()> {
     let dir = path.parent().ok_or_else(|| anyhow!("{} has no folder", path.display()))?;
     std::fs::create_dir_all(dir)?;
     crate::platform::windows::private(dir, true)?;
-    let tmp = path.with_extension("tmp");
-    let mut f = std::fs::OpenOptions::new().create(true).truncate(true).write(true).open(&tmp)?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    drop(f);
-    crate::platform::windows::private(&tmp, false)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    let tmp = tmp_beside(path);
+    let r = (|| {
+        let mut f = std::fs::OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        crate::platform::windows::private(&tmp, false)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if r.is_err() { let _ = std::fs::remove_file(&tmp); }
+    r
 }
 
 /* ---------------------------------------------------------------- the key */
@@ -113,11 +165,28 @@ static CACHE: std::sync::Mutex<Option<[u8; 32]>> = std::sync::Mutex::new(None);
 static REPLACED: std::sync::Mutex<Option<[u8; 32]>> = std::sync::Mutex::new(None);
 
 pub fn new_key() -> Result<SigningKey> {
-    std::fs::create_dir_all(dir())?;
+    make_dir()?;
     let k = new_key_in(store().as_deref(), &key_file(), removed().is_some())?;
     if let Some(p) = pending_store() { let _ = p.delete(); }
     *CACHE.lock().unwrap_or_else(|p| p.into_inner()) = Some(k.to_bytes());
     Ok(k)
+}
+/// Before a join from the Mac's window (setup.rs): a key with no pavilion (`state.json` is missing: a join that was
+/// closed or never confirmed) is deleted, so the next join can make one. After a removal the old state goes aside first,
+/// so a second join left half way isn't taken for a joined machine. A joined machine's key is never touched.
+#[cfg(target_os = "macos")]
+pub fn forget_unfinished_join() -> Result<bool> {
+    let st = dir().join("state.json");
+    if removed().is_some() { if st.exists() { std::fs::rename(&st, dir().join("state.removed.json"))?; } return Ok(false); }
+    if st.exists() { return Ok(false); }
+    forget_key_in(store().as_deref(), &key_file())
+}
+#[cfg(target_os = "macos")]
+fn forget_key_in(store: Option<&dyn KeyStore>, file: &std::path::Path) -> Result<bool> {
+    let held = store.map_or(Ok(false), |s| s.delete()).map_err(|e| anyhow!(e))?;
+    let filed = file.exists();
+    if filed { scrub_file(file)?; }
+    Ok(held || filed)
 }
 /// A new key, kept in `store` when there is one (else the file). A machine that has a key keeps it, unless its pavilion
 /// removed it (`replace`): then the old key is deleted first, so `join` works again with one step.
@@ -264,7 +333,7 @@ pub fn config() -> serde_json::Value {
 /// Sets one setting, keeping the others. Written owner-only like the key: it names where VM disks live and which disk
 /// image the node attaches.
 pub fn set_config(key: &str, value: serde_json::Value) -> Result<()> {
-    std::fs::create_dir_all(dir())?;
+    let _one = file_lock(&make_dir()?.join("config.lock"));
     let mut c = config();
     c[key] = value;
     write_private(&dir().join("config.json"), &serde_json::to_vec_pretty(&c)?)
@@ -273,22 +342,42 @@ pub fn set_config(key: &str, value: serde_json::Value) -> Result<()> {
 /// One `pavilion-node run` per computer: two would hold the same machine's link and take turns being kicked off it
 /// (the service started at login, and someone typing `pavilion-node run` too). The lock is an flock on `run.lock`,
 /// held for the life of the process and let go by the kernel when it ends, however it ends. Ok(false) when another
-/// run already holds it.
-#[cfg(unix)]
+/// run already holds it. Windows: the file kept open for writing, which no other process may then do.
 pub fn run_lock() -> Result<bool> {
     use std::io::{Seek, Write};
+    let path = make_dir()?.join("run.lock");
+    // Tried for a second: whoever asks `run_holder` (the Monitor, every few seconds) holds it for an instant, and a node
+    // that started just then would take itself for the second one and stop for good.
+    for left in (0..10).rev() {
+        if let Some(mut f) = try_lock(&path)? {
+            f.set_len(0)?;
+            f.rewind()?;
+            write!(f, "{}", std::process::id())?;
+            f.flush()?;
+            Box::leak(Box::new(f));
+            return Ok(true);
+        }
+        if left > 0 { std::thread::sleep(std::time::Duration::from_millis(100)); }
+    }
+    Ok(false)
+}
+#[cfg(unix)]
+fn try_lock(path: &std::path::Path) -> Result<Option<std::fs::File>> {
     use std::os::unix::{fs::OpenOptionsExt, io::AsRawFd};
-    std::fs::create_dir_all(dir())?;
-    let mut f = std::fs::OpenOptions::new().create(true).read(true).write(true).mode(0o600).open(dir().join("run.lock"))?;
-    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 { return Ok(false); }
-    f.set_len(0)?;
-    f.rewind()?;
-    write!(f, "{}", std::process::id())?;
-    Box::leak(Box::new(f));
-    Ok(true)
+    let f = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).mode(0o600).open(path)?;
+    Ok((unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then_some(f))
 }
 #[cfg(windows)]
-pub fn run_lock() -> Result<bool> { Ok(true) }
+fn try_lock(path: &std::path::Path) -> Result<Option<std::fs::File>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    match std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).share_mode(FILE_SHARE_READ).open(path) {
+        Ok(f) => Ok(Some(f)),
+        Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
 
 /// The pid of the `pavilion-node run` holding this computer's lock, if one does.
 #[cfg(unix)]
@@ -299,12 +388,43 @@ pub fn run_holder() -> Option<u32> {
     std::fs::read_to_string(dir().join("run.lock")).ok()?.trim().parse().ok()
 }
 #[cfg(windows)]
-pub fn run_holder() -> Option<u32> { None }
+pub fn run_holder() -> Option<u32> {
+    let path = dir().join("run.lock");
+    if !path.is_file() || std::fs::OpenOptions::new().write(true).open(&path).is_ok() { return None; }
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_nodes_folder_and_files_are_this_users_alone_and_writers_do_not_mix() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("pav-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        private_dir(&d).unwrap();
+        assert_eq!(mode(&d), 0o700);
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap(); // as an earlier version left it
+        private_dir(&d).unwrap();
+        assert_eq!(mode(&d), 0o700);
+        // Eight writers at once, each adding its own line under the lock: none is lost, and no temporary file stays.
+        let f = d.join("list.json");
+        let t: Vec<_> = (0..8).map(|i| { let (f, l) = (f.clone(), d.join("list.lock")); std::thread::spawn(move || for k in 0..5 {
+            let _one = loop { if let Some(f) = file_lock(&l) { break f } }; // a slow disk may keep one waiting past the limit
+            let mut v: Vec<u32> = std::fs::read(&f).ok().map(|b| serde_json::from_slice(&b).unwrap()).unwrap_or_default();
+            v.push(i * 100 + k);
+            write_private(&f, &serde_json::to_vec(&v).unwrap()).unwrap();
+        }) }).collect();
+        for t in t { t.join().unwrap(); }
+        assert_eq!(serde_json::from_slice::<Vec<u32>>(&std::fs::read(&f).unwrap()).unwrap().len(), 40);
+        assert_eq!(mode(&f), 0o600);
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     /// A stand-in Keychain: `fail_add` makes it refuse to take a key, `locked` makes every call fail.
     #[derive(Default)]
@@ -407,6 +527,24 @@ mod tests {
         assert_eq!(current_key(&other).to_bytes(), other.to_bytes(), "only the replaced key is mapped");
         *CACHE.lock().unwrap() = None;
         *REPLACED.lock().unwrap() = None;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_join_left_half_way_leaves_no_key_in_the_way_of_the_next() {
+        let d = folder("half");
+        let (f, k) = (d.join("node.key"), Fake::default());
+        new_key_in(Some(&k), &f, false).unwrap();
+        assert!(new_key_in(Some(&k), &f, false).is_err());
+        assert!(forget_key_in(Some(&k), &f).unwrap());
+        new_key_in(Some(&k), &f, false).unwrap();
+        // A build that keeps it in a file.
+        new_key_in(None, &f, false).unwrap();
+        assert!(forget_key_in(None, &f).unwrap() && !f.exists());
+        assert!(!forget_key_in(None, &f).unwrap());
+        // A keychain that can't be asked: said, not passed over.
+        assert!(forget_key_in(Some(&Fake { locked: true, ..Fake::default() }), &f).is_err());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

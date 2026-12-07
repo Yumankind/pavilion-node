@@ -61,7 +61,9 @@ pub const KINDS: &[(&str, &[&str])] = &[
 /// (`macos-vm`), so the Gate can't move signed work into another sandbox, nor out of one; `image`: the Xcode image an
 /// agent job's macOS VM is cloned from (a command's image is a fixed field already). The same in
 /// gate/src/machine-orders.ts ORDER_OPTIONAL and console/machine-orders.js OPTIONAL.
-pub const OPTIONAL: &[(&str, &[&str])] = &[("command", &["sandbox"]), ("agent", &["sandbox", "image"])];
+/// `private`: a job's private destinations (docs/PRIVATE-NETWORKS.md), sorted and joined by commas
+/// (private_net::signed_value), so the Gate can't add a door into the company network to work a member signed.
+pub const OPTIONAL: &[(&str, &[&str])] = &[("command", &["sandbox", "private"]), ("agent", &["sandbox", "image", "private"])];
 /// The only sandbox a message may name: anything else runs in the node's default sandbox for its kind.
 pub const SANDBOXES: &[&str] = &["macos-vm"];
 /// The kinds a key list may require. Not `stop`: stopping can only end work, so a stop is never refused for lack of one.
@@ -76,7 +78,7 @@ pub const ROLES: &[&str] = &["viewer", "operator", "approver", "owner"];
 pub const ANY_MACHINE: &[&str] = &["sim", "update", "stop"];
 /// The least role a member needs for each kind (the Gate asks the same of the request).
 pub fn min_role(kind: &str) -> &'static str {
-    match kind { "command" | "update" => "owner", "agent" => "approver", "steward" => "operator", _ => "operator" }
+    match kind { "command" | "update" | "watch-mac" => "owner", "watch" => "viewer", "agent" => "approver", "steward" => "operator", _ => "operator" }
 }
 pub(crate) fn rank(role: &str) -> usize { ROLES.iter().position(|r| *r == role).unwrap_or(0) }
 
@@ -151,7 +153,7 @@ pub fn fields_of(kind: &str, v: &Value) -> Vec<(&'static str, String)> {
     let read = |x: &Value| match x { Value::String(s) => s.clone(), Value::Array(a) => argv_value(&a.iter().map(|e| e.as_str().unwrap_or_default().to_string()).collect::<Vec<_>>()), Value::Null => String::new(), o => o.to_string() };
     let mut out: Vec<(&'static str, String)> = names.iter().map(|n| (*n, read(&v[*n]))).collect();
     for n in OPTIONAL.iter().find(|(k, _)| *k == kind).map(|(_, f)| *f).unwrap_or(&[]) {
-        let s = read(&v[*n]);
+        let s = if *n == "private" { crate::private_net::signed_value(v) } else { read(&v[*n]) };
         if !s.is_empty() { out.push((*n, s)); }
     }
     out
@@ -363,11 +365,11 @@ impl Policy {
 /// `commands: signed` at the left edge of the ceiling file. It can only make the node stricter, so it is honoured even
 /// from a file the node wouldn't trust for anything that lets more through.
 fn ceiling_wants_signed() -> bool {
-    std::fs::read_to_string(crate::ceiling::path()).map(|t| ceiling_line(&t, "commands").as_deref() == Some("signed")).unwrap_or(false)
+    crate::ceiling::read(&crate::ceiling::path()).map(|t| ceiling_line(&t, "commands").as_deref() == Some("signed")).unwrap_or(false)
 }
 /// A top-level `key: value` line of the ceiling (comments after ` #` dropped).
 pub fn ceiling_line(text: &str, key: &str) -> Option<String> {
-    text.lines().filter(|l| !l.starts_with(' ') && !l.starts_with('\t') && !l.trim_start().starts_with('#'))
+    text.trim_start_matches('\u{feff}').lines().filter(|l| !l.starts_with(' ') && !l.starts_with('\t') && !l.trim_start().starts_with('#'))
         .filter_map(|l| l.split(" #").next()?.split_once(':')).find(|(k, _)| k.trim() == key).map(|(_, v)| v.trim().to_string())
 }
 
@@ -383,7 +385,7 @@ impl Verdict {
 /// `seen(nonce, until_ms)`: true the first time a nonce is used, so an order works once on this machine.
 pub fn check(policy: &Policy, st: &State, kind: &str, fields: &[(&str, String)], order: &Value, now_ms: u64, seen: &mut dyn FnMut(&str, u64) -> bool) -> Result<Verdict, String> {
     let required = policy.required(kind);
-    let what = match kind { "command" => "command jobs", "agent" => "agent jobs", "cli" => "command-line connector jobs", "sim" => "simulator actions", "update" => "updates", "stop" => "stops", "steward" => "Steward turns", _ => "this" };
+    let what = match kind { "command" => "command jobs", "agent" => "agent jobs", "cli" => "command-line connector jobs", "sim" => "simulator actions", "update" => "updates", "stop" => "stops", "steward" => "Steward turns", "watch" | "watch-mac" => "viewers", _ => "this" };
     let need = |why: &str| -> Result<Verdict, String> {
         if !required { return Ok(Verdict::Unsigned); }
         let fix = policy.damaged.as_ref().map(|d| format!(" ({d}: until it is fixed this machine believes no key; pavilion-node status says how)")).unwrap_or_default();
@@ -437,7 +439,9 @@ pub fn check_job(st: &State, env: &Value) -> Result<Option<String>, String> {
 pub fn agent_fields(env: &Value) -> Vec<(&'static str, String)> {
     let vm = env["sandbox"].as_str().filter(|s| !s.is_empty());
     fields_of("agent", &json!({ "repo": env["repo"], "branch": env["branch"], "base": env["base"], "prompt": env["prompt"], "harness": env["harness"].as_str().unwrap_or("claude-code"),
-        "sandbox": vm, "image": if vm.is_some() { env["image"].clone() } else { Value::Null } }))
+        "sandbox": vm, "image": if vm.is_some() { env["image"].clone() } else { Value::Null },
+        // Its private destinations (docs/PRIVATE-NETWORKS.md): a signature covers them too, so none can be added after it.
+        "private": env["private"] }))
 }
 /// check_job_with, and the machine's allow list (access.rs, docs/MACHINE-ACCESS.md §7) for agent jobs: on a personal
 /// list it decides who may run them (signed by someone it allows, or with `gate_word` the Gate's word), and a local
@@ -461,7 +465,7 @@ pub fn check_job_with(policy: &Policy, st: &State, env: &Value, now: u64, seen: 
             // A signed command whose grants hold anything but the Gate's own characters is refused, whatever the rule:
             // what a member was shown can't have been all of it (H1, review of 30 Nov 2026).
             if !env["order"].is_null() { grant_fields_ok(&env["grants"]).map_err(|why| format!("this signed command was refused: {why}"))?; }
-            fields_of("command", &json!({ "image": env["image"], "cmd": env["cmd"], "project": env["project"], "grants": grants_value(&env["grants"]), "sandbox": env["sandbox"] }))
+            fields_of("command", &json!({ "image": env["image"], "cmd": env["cmd"], "project": env["project"], "grants": grants_value(&env["grants"]), "sandbox": env["sandbox"], "private": env["private"] }))
         }
         // Work a member's own agent sent: an agent wrote it, not a person on a device, so nobody can sign it. Where
         // command jobs need a signature it is refused, in words; where nothing does, it runs as before.
@@ -522,7 +526,7 @@ pub fn status_line() -> String {
         p.list.as_ref().map(|l| format!("version {} with {} keys", l.version, l.keys.len())).unwrap_or_else(|| "none yet (only the owner who confirmed it)".into()))
         // The phone asks its owner to compare version 1's signer with this before it trusts a chain it hasn't checked
         // (H2, review of 30 Nov 2026): the Gate can't change what this machine prints.
-        + &owner_line(&st)
+        + &owner_line(&st) + "\n" + crate::viewer::status_line()
 }
 /// The mode in plain words, for `pavilion-node status`.
 pub fn mode_line(m: Mode) -> String {
@@ -894,6 +898,33 @@ pub mod tests {
         let c = json!({ "kind": "command", "image": "docker.io/library/alpine:3.22", "cmd": "ls", "project": "default", "grants": [],
             "order": order(&o, "mch_one", "command", &cmd("ls"), NOW, "nonce-nonce-nonce-2") });
         assert!(check_job_with(&strict, &s, &c, NOW, &mut seen).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_signed_command_covers_its_private_destinations() {
+        // docs/PRIVATE-NETWORKS.md: the job's exact host:port pairs, sorted and joined with commas (the shared vector,
+        // gate/test/private-networks.test.ts and console-machine-orders.test.ts); none keeps the digest of before.
+        let mut p = cmd("echo hi");
+        p.push(("private", "10.2.0.15:5432,git.corp.example:443".into()));
+        assert_eq!(digest("command", &p), "UpEwdd3X-u_Cn9ao9JTis9mKkDI5jJMuWKcEmJxkrK8");
+        let env = |private: Value| json!({ "image": "docker.io/library/alpine:3.22", "cmd": "echo hi", "project": "default", "grants": [], "private": private });
+        assert_eq!(fields_of("command", &env(json!(["git.corp.example:443", "10.2.0.15:5432"]))), p, "in any order, the same field");
+        assert_eq!(fields_of("command", &env(json!([]))), cmd("echo hi"));
+        assert_eq!(fields_of("command", &env(Value::Null)), cmd("echo hi"));
+        // An agent job's too.
+        let a = json!({ "repo": "git@github.com:a/b.git", "branch": "task/x", "base": "main", "prompt": "p", "private": ["git.corp.example:443"] });
+        assert_eq!(agent_fields(&a).last().unwrap(), &("private", "git.corp.example:443".to_string()));
+        // Signed for two and sent with a third: refused. Signed for none and sent with one: refused.
+        let o = member(1);
+        let s = st(&o);
+        let (p1, s1) = list(1, &[(&o, "owner")], &["command"], &o);
+        let strict = Policy::from_kept(Kept::List(accept_list(&p1, &s1, None, &s).unwrap()), false, &s);
+        let mut seen = |_: &str, _: u64| true;
+        let job = |private: Value, signed_for: &[(&str, String)], nonce: &str| json!({ "kind": "command", "image": "docker.io/library/alpine:3.22", "cmd": "echo hi", "project": "default",
+            "grants": [], "private": private, "order": order(&o, "mch_one", "command", signed_for, NOW, nonce) });
+        assert!(check_job_with(&strict, &s, &job(json!(["git.corp.example:443", "10.2.0.15:5432"]), &p, "nonce-nonce-nonce-1"), NOW, &mut seen).unwrap().is_some());
+        assert!(check_job_with(&strict, &s, &job(json!(["git.corp.example:443", "10.2.0.15:5432", "10.2.0.16:22"]), &p, "nonce-nonce-nonce-2"), NOW, &mut seen).unwrap_err().contains("changed after it was signed"));
+        assert!(check_job_with(&strict, &s, &job(json!(["10.2.0.15:5432"]), &cmd("echo hi"), "nonce-nonce-nonce-3"), NOW, &mut seen).unwrap_err().contains("changed after it was signed"));
     }
 
     #[test]

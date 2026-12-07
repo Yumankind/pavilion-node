@@ -32,6 +32,8 @@
 //!   pavilion-node devices status|history|scan …   device actions on this computer (devices/, docs/DEVICES.md)
 //!   pavilion-node bridge add <broker> … | code | status | run | remove   a LAN broker's plugs and sensors as connected
 //!                             devices, with this machine as their gateway (bridge.rs, docs/IOT.md step 6)
+//!   pavilion-node setup       macOS: the window that installs, joins and loads the firewall rule (setup.rs). Opening
+//!                             Pavilion Node.app from Finder opens it too, or the monitor once this computer has joined
 //!   pavilion-node h264 on|off|status|license   Cisco's openh264 for H.264 sandbox streams, downloaded from Cisco
 //!                             only when the owner switches it on (openh264.rs, docs/STREAMS.md step 7)
 mod access;
@@ -52,6 +54,7 @@ mod hardware;
 mod asc;
 #[cfg(unix)]
 mod ios;
+mod keep;
 mod inventory;
 mod lan;
 mod probe;
@@ -85,16 +88,43 @@ mod stream;
 mod signing;
 mod rekey;
 #[cfg(target_os = "macos")]
+mod setup;
+#[cfg(target_os = "macos")]
+mod terminal;
+mod viewer;
+#[cfg(target_os = "macos")]
 mod keychain;
 mod sims;
 mod slot_auth;
 mod state;
 mod tls;
+mod proxy;
+mod private_net;
 
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 use signing::{b64, commit_to, join_code, key_id, random_b64, sha256, signed_headers, verify_member};
 use std::time::Duration;
+
+/// `pavilion-node owner-key <key id> <public key> [Ed25519|P-256]`: the owner lost the browser that confirmed this machine,
+/// so it trusts another of their own browser keys instead (docs/MACHINE-ACCESS.md §4b). Run at the machine: being here is
+/// what lets you. Only before any allow list (after one, the list's owners sign its next version). The Gate follows it
+/// only when the new key is the same person's, still a member (src/machine-access-store.ts followOwnerKey). The machine's
+/// settings page in the console shows this command, filled in for the browser it is open in.
+fn owner_key(args: &[String]) -> Result<()> {
+    let (Some(id), Some(public)) = (args.first(), args.get(1)) else { bail!("usage: pavilion-node owner-key <key id> <public key> [Ed25519|P-256]") };
+    let alg = args.get(2).map(String::as_str).unwrap_or("Ed25519");
+    if orders::key_id_of(alg, public).as_deref() != Some(id.as_str()) { bail!("that public key isn't the key {id} ({alg}): nothing changed"); }
+    let mut st = state::load()?;
+    if !matches!(access::load(&st), access::Held::None) { bail!("this machine holds an allow list: one of its owners signs the next version in the console. Nothing changed"); }
+    if st.owner_key_id == *id { println!("It already trusts {id}."); return Ok(()); }
+    let before = std::mem::replace(&mut st.owner_key_id, id.clone());
+    st.owner_alg = alg.into();
+    st.owner_public_key = public.clone();
+    state::save(&st)?;
+    println!("It now trusts {id} instead of {before}. Restart the node (pavilion-node service restart) so it reports the change; the pavilion follows it only if {id} is the same person's key.");
+    Ok(())
+}
 
 #[tokio::main]
 async fn main() {
@@ -102,8 +132,13 @@ async fn main() {
     tls::install();
     let cmd = std::env::args().nth(1).unwrap_or_default();
     let r = match cmd.as_str() {
+        #[cfg(target_os = "macos")]
+        "" if setup::opened_as_app() => setup::opened(),
+        #[cfg(target_os = "macos")]
+        "setup" => setup::cli(&std::env::args().skip(2).collect::<Vec<_>>()).await,
         "version" | "--version" | "-V" => { println!("pavilion-node {}", env!("CARGO_PKG_VERSION")); Ok(()) }
         "pause" => pause(true).await,
+        "owner-key" => owner_key(&std::env::args().skip(2).collect::<Vec<_>>()),
         "resume" => pause(false).await,
         "join" => onboard::join(&std::env::args().skip(2).collect::<Vec<_>>()).await,
         "add" => add_ssh::cli(&std::env::args().skip(2).collect::<Vec<_>>()).await,
@@ -128,10 +163,18 @@ async fn main() {
             Ok(s) => { println!("Add this to {} (root's file; this command never writes it):\n\n{s}", ceiling::path().display()); Ok(()) }
             Err(e) => Err(anyhow!(e)),
         },
+        "ceiling" if std::env::args().nth(2).as_deref() == Some("network") => match ceiling::network_lines(&std::env::args().skip(3).collect::<Vec<_>>()) {
+            Ok(s) => { println!("Put this in {} in place of any network: section there (root's file; this command never writes it, e.g. sudo nano it), then pavilion-node status shows what it reaches:\n\n{s}", ceiling::path().display()); Ok(()) }
+            Err(e) => Err(anyhow!(e)),
+        },
         "ceiling" if std::env::args().nth(2).as_deref() == Some("jobs") => match ceiling::jobs_lines(&std::env::args().skip(3).collect::<Vec<_>>()) {
             Ok(s) => { println!("Put this in {} in place of any jobs: section there (root's file; this command never writes it, e.g. sudo nano it), then pavilion-node status shows it:\n\n{s}\nKinds: {}", ceiling::path().display(), ceiling::JOB_KINDS.join(", ")); Ok(()) }
             Err(e) => Err(anyhow!(e)),
         },
+        "ceiling" if std::env::args().nth(2).as_deref() == Some("unsupervised") => {
+            println!("Before this computer joins, add this line to {} (root's file; this command never writes it):\n\nsupervised: no\n\nIt then shares everything it can do with everyone in the pavilion, and only installing and joining it again changes that.", ceiling::path().display());
+            Ok(())
+        }
         "status" if std::env::args().skip(2).any(|a| a == "--json") => monitor::status_json(std::env::args().skip(2).any(|a| a == "--follow")).await,
         "top" => monitor::top().await,
         "monitor" => open_monitor(),
@@ -148,7 +191,7 @@ async fn main() {
         "service" => platform::service::cli(&std::env::args().skip(2).collect::<Vec<_>>()),
         #[cfg(not(windows))]
         "wsl" => Err(anyhow!("`{cmd}` is for Windows")),
-        _ => { eprintln!("usage: pavilion-node version | pause | resume | join [<CODE> [--gate <url>] | <link>] | add ssh [user@]host [--port N] | login claude|codex | accounts [add claude <label>|disable|enable|remove <label>] | run | inventory [software|lan] | guard | status [--json [--follow]] | top | monitor | storage [folder] | macos-image [create|prepare|finish|remove <name>] | exposure | models [storage|add|verify] | project push|pull|sync <project> <folder> | devices status|history|scan … | bridge add <broker>|code|status|run|remove | cli-tools [list|add|remove] | h264 [on|off|status|license] | sims [on|off|status|urls public|local] | ceiling jobs [kinds]|remote … | update [--check] | service [install|uninstall|status|start|stop|restart]{}",
+        _ => { eprintln!("usage: pavilion-node version | pause | resume | join [<CODE> [--gate <url>] | <link>] | owner-key <key id> <public key> | add ssh [user@]host [--port N] | login claude|codex | accounts [add claude <label>|disable|enable|remove <label>] | run | inventory [software|lan] | guard | status [--json [--follow]] | top | monitor | storage [folder] | macos-image [create|prepare|finish|remove <name>] | exposure | models [storage|add|verify] | project push|pull|sync <project> <folder> | devices status|history|scan … | bridge add <broker>|code|status|run|remove | cli-tools [list|add|remove] | h264 [on|off|status|license] | sims [on|off|status|urls public|local] | ceiling jobs [kinds]|unsupervised|remote …|network host:port… | update [--check] | service [install|uninstall|status|start|stop|restart]{}",
             if cfg!(windows) { " | wsl [install <rootfs.tar>|status|remove]" } else { "" }); std::process::exit(2) }
     };
     if let Err(e) = r { eprintln!("error: {e:#}"); std::process::exit(1); }
@@ -252,8 +295,8 @@ async fn post(http: &reqwest::Client, gate: &str, host: &str, key: &ed25519_dale
 }
 
 /// The join protocol itself (MACHINES.md §3): a new key, the commit, the reveal, the 6 digits, the owner's signed
-/// confirmation checked and pinned. Reached from a machine link, or from a pairing code exchanged for one (onboard.rs join).
-async fn join_with(gate: &str, pavilion: &str, token: &str, name: &str) -> Result<()> {
+/// confirmation checked and pinned. `on` hears each step (the Mac's window, setup.rs); a terminal's is empty. Reached from a machine link, or from a pairing code exchanged for one (onboard.rs join).
+async fn join_with(gate: &str, pavilion: &str, token: &str, name: &str, on: onboard::On<'_>) -> Result<()> {
     let (gate, pavilion) = (gate.to_string(), pavilion.to_string());
     onboard::gate_ok(&gate).map_err(|w| anyhow!(w))?;
     let host = reqwest::Url::parse(&gate)?.host_str().unwrap_or_default().to_string() + &reqwest::Url::parse(&gate)?.port().map(|p| format!(":{p}")).unwrap_or_default();
@@ -266,23 +309,34 @@ async fn join_with(gate: &str, pavilion: &str, token: &str, name: &str) -> Resul
     let my_id = key_id(&key.verifying_key());
     let node_nonce = random_b64(32);
 
+    // Chosen at the install, in root's file, and kept by the pavilion for as long as this machine is joined.
+    let supervised = ceiling::supervised();
+    if !supervised { eprintln!("\n  This computer is unsupervised (supervised: no in {}): it shares everything it can do with everyone in {pavilion}. Only installing and joining it again changes that.\n", ceiling::path().display()); }
+
     // 1. Our key and a commitment to our random value.
     let j = post(&http, &gate, &host, &key, &format!("/p/{pavilion}/node/join"),
-        &json!({ "token": token, "alg": "Ed25519", "publicKey": pubkey, "name": "machine", "commit": commit_to(&node_nonce) })).await?;
+        &json!({ "token": token, "alg": "Ed25519", "publicKey": pubkey, "name": "machine", "commit": commit_to(&node_nonce), "supervised": supervised })).await?;
     let (machine, pav_nonce, pavilion_key, owner) = (j["machine"].as_str().unwrap_or_default().to_string(), j["pavNonce"].as_str().unwrap_or_default().to_string(),
         j["pavilionKey"].as_str().unwrap_or_default().to_string(), j["owner"].as_str().unwrap_or_default().to_string());
     // 2. Reveal it. Both sides now know the code; the pavilion never shows it.
     post(&http, &gate, &host, &key, &format!("/p/{pavilion}/node/join/reveal"), &json!({ "nodeNonce": node_nonce })).await?;
     let code = join_code(&node_nonce, &pav_nonce, &pubkey, &pavilion_key, &owner);
     eprintln!("\n  Type this code in the console, on the machine waiting to join:\n\n      {} {}\n", &code[..3], &code[3..]);
+    on(json!({ "step": "digits", "digits": code, "pavilion": pavilion, "name": name, "supervised": supervised }));
 
     // 3. Wait for the owner, then check their signed confirmation ourselves.
     let path = format!("/p/{pavilion}/node/join/status");
+    let mut offline = false;
     for _ in 0..300 {
         tokio::time::sleep(Duration::from_secs(3)).await;
         let mut rb = http.get(format!("{gate}{path}"));
         for (k, v) in signed_headers(&key, &host, "GET", &path, b"") { rb = rb.header(k, v); }
-        let v: Value = rb.send().await?.json().await.unwrap_or(json!({}));
+        // A network that drops for a moment doesn't end the wait: the owner may be typing the code right now, and the
+        // pavilion would then hold a machine that never joined (audit of 7 Dec 2026).
+        let v: Value = match rb.timeout(Duration::from_secs(30)).send().await {
+            Ok(r) => { offline = false; r.json().await.unwrap_or(json!({})) }
+            Err(e) => { if !std::mem::replace(&mut offline, true) { eprintln!("  The pavilion doesn't answer ({}); still waiting.", e.without_url()); } continue }
+        };
         match v["status"].as_str() {
             Some("active") => {
                 let c = &v["confirm"];
@@ -307,12 +361,15 @@ async fn join_with(gate: &str, pavilion: &str, token: &str, name: &str) -> Resul
                 if v["approval"].as_str() == Some("waiting") {
                     eprintln!("It waits for a pavilion owner to approve it: until then it runs nothing, and it connects by itself once approved.");
                 }
-                // Start it now and at every login, so a restart or a power cut doesn't leave the machine offline.
+                // Start it now and at every login (said to the window once it is done), so a restart or a power cut doesn't leave the machine offline.
                 #[cfg(unix)]
-                match platform::service::install_after_join() {
-                    Ok(said) => eprintln!("{said} `pavilion-node service uninstall` stops that."),
-                    Err(e) => eprintln!("Couldn't set it to start by itself ({e:#}). Run `pavilion-node run` to stay connected."),
-                }
+                let started = match platform::service::install_after_join() {
+                    Ok(said) => { eprintln!("{said} `pavilion-node service uninstall` stops that."); true }
+                    Err(e) => { eprintln!("Couldn't set it to start by itself ({e:#}). Run `pavilion-node run` to stay connected."); false }
+                };
+                #[cfg(windows)]
+                let started = false;
+                on(json!({ "step": "joined", "pavilion": pavilion, "name": name, "by": c["name"], "started": started, "approval": v["approval"].as_str() == Some("waiting") }));
                 #[cfg(windows)]
                 eprintln!("Run `pavilion-node run` to stay connected, or `pavilion-node service install` to start it at every logon.");
                 return Ok(());
@@ -324,7 +381,8 @@ async fn join_with(gate: &str, pavilion: &str, token: &str, name: &str) -> Resul
     bail!("nobody confirmed the code within 15 minutes")
 }
 
-/// Where the running Apple container service keeps its data (`paths.appRoot`), or None when it isn't running.
+/// Where the running Apple container service keeps its data (`paths.appRoot`), or None when it isn't running or doesn't
+/// answer (`container_alive` tells the two apart).
 #[cfg(target_os = "macos")]
 fn container_root() -> Option<std::path::PathBuf> {
     let out = std::process::Command::new("container").args(["system", "status"]).output().ok()?;
@@ -333,6 +391,30 @@ fn container_root() -> Option<std::path::PathBuf> {
     let root = text.lines().find_map(|l| l.strip_prefix("paths.appRoot").map(|v| v.trim().trim_end_matches('/').to_string()))?;
     running.then(|| std::path::PathBuf::from(root))
 }
+
+/// How long a service that runs but doesn't answer is left alone.
+#[cfg(target_os = "macos")]
+const SILENT: Duration = Duration::from_secs(600);
+
+/// What macOS itself says: whether Apple container's service runs now, whatever its own tool answers.
+#[cfg(target_os = "macos")]
+fn container_alive() -> bool {
+    let target = format!("gui/{}/com.apple.container.apiserver", unsafe { libc::getuid() });
+    std::process::Command::new("/bin/launchctl").args(["print", &target]).output().is_ok_and(|o| o.status.success() && launchd_running(&String::from_utf8_lossy(&o.stdout)))
+}
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn launchd_running(print: &str) -> bool { print.lines().any(|l| l == "\tstate = running") }
+
+/// Whether the node may start Apple container when its tool gives no answer. Starting it again ends every sandbox on this
+/// computer, so a service that runs is left alone; only one silent for `SILENT`, with no sandbox running, is started again
+/// (7 Dec 2026: a status that failed for a moment restarted a working service).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn may_start(alive: bool, silent: Duration, limit: Duration, sandboxes: impl FnOnce() -> bool) -> bool { !alive || (silent >= limit && !sandboxes()) }
+
+/// A sandbox is a process of its own (`container-runtime-linux`), so it shows even when the service doesn't answer.
+/// Anything but a clear "none" counts as one.
+#[cfg(target_os = "macos")]
+fn sandboxes_running() -> bool { std::process::Command::new("/usr/bin/pgrep").args(["-f", "container-runtime-linux"]).output().map_or(true, |o| o.status.code() != Some(1)) }
 
 /// Starts Apple container with its data in `root`. `container system start --app-root` writes the service's launchd
 /// file into the app root, and launchd refuses to load one from an external volume ("Bootstrap failed: 5: Input/output
@@ -397,9 +479,10 @@ async fn run() -> Result<()> {
 fn vm_storage_watch() {
     let mut first = true;
     let mut said = String::new();
+    let mut silent = None;
     loop {
         let Some(base) = state::config()["vm_storage"].as_str().map(std::path::PathBuf::from) else { return };
-        let (ready, say) = vm_storage_step(&base, first);
+        let (ready, say) = vm_storage_step(&base, first, &mut silent);
         if !say.is_empty() && say != said { eprintln!("{say}"); }
         said = say;
         first = false;
@@ -409,7 +492,7 @@ fn vm_storage_watch() {
 
 /// One look. Returns whether Apple container now runs on `base`/pavilion-vms, and what to say (said once per change).
 #[cfg(target_os = "macos")]
-fn vm_storage_step(base: &std::path::Path, first: bool) -> (bool, String) {
+fn vm_storage_step(base: &std::path::Path, first: bool, silent: &mut Option<std::time::Instant>) -> (bool, String) {
     let image = state::config()["vm_storage_image"].as_str().map(std::path::PathBuf::from);
     if !base.is_dir() {
         // The drive is a disk image the node has seen it on: attach it, if the disk holding the image is there.
@@ -428,7 +511,12 @@ fn vm_storage_step(base: &std::path::Path, first: bool) -> (bool, String) {
     }
     let root = base.join("pavilion-vms");
     let same = |r: &std::path::Path| std::fs::canonicalize(r).ok() == std::fs::canonicalize(&root).ok();
-    match container_root() {
+    let at = container_root();
+    if at.is_none() && !may_start(container_alive(), silent.get_or_insert_with(std::time::Instant::now).elapsed(), SILENT, sandboxes_running) {
+        return (false, "Apple container is running but doesn't answer; leaving it alone, and looking again".into());
+    }
+    *silent = None;
+    match at {
         Some(r) if same(&r) => (true, String::new()),
         Some(r) if !first => (false, format!("Apple container runs with its data in {}, not on VM storage {}; leaving it (`pavilion-node storage {}` moves it back)", r.display(), root.display(), base.display())),
         running => {
@@ -466,6 +554,17 @@ fn image_for_mount(info: &Value, mount: &std::path::Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_container_service_that_runs_is_not_started_again_because_its_tool_gave_no_answer() {
+        assert!(launchd_running("gui/501/com.apple.container.apiserver = {\n\tactive count = 2\n\tstate = running\n\n\tprogram = /x\n"));
+        assert!(!launchd_running("gui/501/x = {\n\tstate = not running\n\tendpoints = {\n\t\tstate = running\n") && !launchd_running(""));
+        let (m, limit) = (Duration::from_secs(60), Duration::from_secs(600));
+        assert!(may_start(false, Duration::ZERO, limit, || true), "not running: started, as after a restart of the computer");
+        assert!(!may_start(true, m * 9, limit, || false), "running, silent for a while: left alone");
+        assert!(!may_start(true, m * 60, limit, || true), "never while a sandbox runs");
+        assert!(may_start(true, m * 10, limit, || false), "silent for ten minutes and nothing to lose");
+    }
 
     #[test]
     fn the_disk_image_is_the_one_mounted_at_vm_storage_and_nothing_else() {

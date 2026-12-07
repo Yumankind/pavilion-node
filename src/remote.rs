@@ -422,7 +422,7 @@ pub fn env(j: &RemoteJob) -> Vec<(String, String)> {
 /// The sandbox's flags and size, as for every job (sandbox.rs): only the fields the flags read.
 fn spec_for(j: &RemoteJob, image: &str) -> JobSpec {
     JobSpec { job: j.job.clone(), project: j.project.clone(), image: image.into(), cmd: String::new(), cpus: j.cpus, memory_mib: j.memory_mib,
-        timeout_s: j.timeout_s, grants: j.grants.clone(), env: vec![], warm: None, slot: j.slot.clone(), packages: vec![], rosetta: false }
+        timeout_s: j.timeout_s, grants: j.grants.clone(), env: vec![], warm: None, slot: j.slot.clone(), packages: vec![], rosetta: false, private: vec![] }
 }
 
 /// `run -d` of the VM: this node's labels and flags (no host folder, no DNS, its own host-only network), the image's own
@@ -456,7 +456,7 @@ pub async fn run(j: RemoteJob, gate: &str, pavilion: &str, key: ed25519_dalek::S
     let token: String = (0..32).map(|_| format!("{:02x}", rand::random::<u8>())).collect();
     let door = Arc::new(WorkDoor { phase: std::sync::atomic::AtomicU8::new(WORK_IN), out_token: token.clone() });
     if j.slot.is_some() { crate::accounts::set_budget(&j.job, j.budget); }
-    let broker = Arc::new(Broker { packages: vec![], gate: gate.into(), pavilion: pavilion.into(), job: j.job.clone(), key, grants: j.grants.clone(), subnet: sub,
+    let broker = Arc::new(Broker { private: vec![], packages: vec![], gate: gate.into(), pavilion: pavilion.into(), job: j.job.clone(), key, grants: j.grants.clone(), subnet: sub,
         http: crate::tls::builder().redirect(reqwest::redirect::Policy::none()).build()?, role: None, work: Some(door.clone()),
         slot: j.slot.as_deref().and_then(|s| crate::accounts::door_for(s, &j.job)).map(Arc::new) });
     let (port, broker_task) = match broker.serve().await { Ok(x) => x, Err(e) => { sandbox::remove_named(&name).await; return Err(e); } };
@@ -469,9 +469,16 @@ pub async fn run(j: RemoteJob, gate: &str, pavilion: &str, key: ed25519_dalek::S
     r
 }
 
+/// What is held of a step's output, per stream: the last megabyte. Only 16,000 characters are sent, and the results' lines
+/// come last; a step that printed without end filled this computer's memory (audit 7 Dec 2026).
+const STEP_OUTPUT: usize = 1 << 20;
+
 async fn steps(rt: &Runtime, name: &str, j: &RemoteJob, image: &str, base: &str, door: &WorkDoor, token: &str) -> anyhow::Result<(sandbox::Outcome, Value)> {
     let cli = rt.cli();
-    let go = |args: Vec<String>, t: u64, note: String| async move { sandbox::finish(sandbox::runtime_command(cli).args(&args).output(), t, note).await };
+    let go = |args: Vec<String>, t: u64, note: String| async move {
+        let mut c = sandbox::runtime_command(cli); c.args(&args);
+        sandbox::finish(sandbox::output_tail(c, STEP_OUTPUT, None), t, note).await
+    };
     let (c, o, n) = go(start_args(rt, name, j, image, base), 300, String::new()).await;
     if c != 0 { anyhow::bail!("couldn't start the sandbox: {}", if n.is_empty() { o.trim().chars().take(400).collect::<String>() } else { n }); }
     let describe = format!("sandbox: {} · fresh, {image}", rt.describe());
@@ -508,6 +515,16 @@ mod tests {
                 { "kind": "project_files", "n": 2, "as": "project" } ], "timeoutS": 600 } })
     }
     fn with(path: &[&str], v: Value) -> Value { let mut e = envelope(); let mut x = &mut e; for p in &path[..path.len() - 1] { x = if let Ok(i) = p.parse::<usize>() { &mut x[i] } else { &mut x[*p] }; } x[path[path.len() - 1]] = v; e }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_steps_output_is_held_to_its_last_part() {
+        let mut c = tokio::process::Command::new("sh");
+        c.args(["-c", "head -c 3000000 /dev/zero | tr '\\0' a; echo; echo 'pavilion-result: last'; echo oops >&2; exit 3"]);
+        let o = sandbox::output_tail(c, 1000, None).await.unwrap();
+        assert!(o.stdout.len() == 1000 && o.stdout.ends_with(b"\npavilion-result: last\n"));
+        assert_eq!((o.stderr.as_slice(), o.status.code()), (&b"oops\n"[..], Some(3)));
+    }
 
     #[test]
     fn a_checked_envelope_becomes_a_job() {

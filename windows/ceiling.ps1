@@ -23,6 +23,8 @@ if ($From) { Copy-Item -Force -LiteralPath $From -Destination $File } else { Set
 # Well-known SIDs, so this works on Windows in any language.
 foreach ($p in @($Dir, $File)) {
     & icacls.exe $p /setowner '*S-1-5-32-544' | Out-Null
+    # Any user may make folders in ProgramData: rights left on one made before this ran go first.
+    & icacls.exe $p /reset | Out-Null
     & icacls.exe $p /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' 2>$null | Out-Null
 }
 & icacls.exe $File /inheritance:r /grant:r '*S-1-5-32-544:F' '*S-1-5-18:F' '*S-1-5-32-545:R' | Out-Null

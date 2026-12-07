@@ -101,6 +101,7 @@ fn none(lease: &str, agent: &str, why: &str) -> Value { json!({ "t": "still.none
 pub async fn answer(v: &Value) -> Option<Value> {
     let (lease, agent, turn, mw, mh, every) = read_lease(v)?;
     if !v["formats"].as_array().map_or(true, |f| f.iter().any(|x| x == "image/jpeg")) { return Some(none(&lease, &agent, "this node sends JPEG stills, which the lease doesn't take")); }
+    if crate::viewer::signed_only() { return Some(none(&lease, &agent, crate::viewer::NOT_SEALED)); }
     let Some(turn) = turn else { return Some(none(&lease, &agent, "the request names no turn, so this machine can't tell which sandbox to show")) };
     let Some((name, display)) = box_for(&turn) else { return Some(none(&lease, &agent, "that turn didn't run in a sandbox on this machine")) };
     if !display { return Some(none(&lease, &agent, "this sandbox's image has no display (Xvfb): only the agent's terminal text exists")); }

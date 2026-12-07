@@ -148,7 +148,8 @@ pub(crate) fn scan_with(root: &Path, seen: Option<&Seen>) -> Result<(Vec<Local>,
     let (mut files, mut skipped) = (vec![], vec![]);
     let mut stack = vec![(root.clone(), String::new())];
     while let Some((dir, rel)) = stack.pop() {
-        let mut entries: Vec<_> = std::fs::read_dir(&dir)?.filter_map(|e| e.ok()).collect();
+        // An entry that can't be read stops the scan: left out, sync would take it for deleted (audit of 7 Dec 2026).
+        let mut entries: Vec<_> = std::fs::read_dir(&dir)?.collect::<std::io::Result<_>>().with_context(|| format!("{} couldn't be read", dir.display()))?;
         entries.sort_by_key(|e| e.file_name());
         for e in entries {
             let Some(name) = e.file_name().to_str().map(str::to_string) else { skipped.push(format!("{rel}{} (not UTF-8)", e.file_name().to_string_lossy())); continue };
@@ -271,13 +272,21 @@ pub async fn push(c: &Client, project: &str, root: &Path, message: &str, branch:
     Ok(PushReport { files: files.len(), uploaded, bytes, version: v["version"].as_u64(), unchanged: v["unchanged"].as_bool() == Some(true), skipped })
 }
 
+/// Whether a folder or file of this name is `.git` to some file system: any case, with the characters HFS+ ignores, with
+/// the dots and spaces Windows drops at the end, or by its short name there.
+pub(crate) fn git_folder(name: &str) -> bool {
+    let n: String = name.chars().filter(|c| !matches!(*c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}')).collect();
+    let n = n.split(':').next().unwrap_or("").trim_end_matches([' ', '.']).to_ascii_lowercase();
+    n == ".git" || n == "git~1"
+}
+
 /// A path from the Gate as a place under `root`: relative, plain names only, never through a symlink.
 pub(crate) fn local_path(root: &Path, rel: &str) -> Result<PathBuf> {
     let p = Path::new(rel);
     if rel.is_empty() || !p.components().all(|c| matches!(c, Component::Normal(_))) || rel.split('/').any(|s| !name_ok(s)) { bail!("refusing the path {rel:?}"); }
     // Never into a .git folder: a hook pulled there runs on this computer at the next commit, outside every sandbox
     // (security audit 23 Nov 2026 #6). The Gate refuses such paths too; this holds even if it didn't.
-    if rel.split('/').any(|s| s.eq_ignore_ascii_case(".git")) { bail!("refusing {rel:?}: a project's files never go into a .git folder"); }
+    if rel.split('/').any(git_folder) { bail!("refusing {rel:?}: a project's files never go into a .git folder"); }
     let mut at = root.to_path_buf();
     for c in p.components() {
         at.push(c);

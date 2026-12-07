@@ -2,7 +2,8 @@
 //! The file is owned by root (Administrators on Windows): the node reads it, and refuses to trust it if anyone else
 //! could have written it. Two sections are read here, each on its own, so a mistake in one never changes the other:
 //! `devices:` (docs/DEVICES.md §3b), `jobs:` (docs/MACHINES.md §3) and `screen:` (docs/STREAMS.md step 4); `remote:`
-//! (MACHINES.md §5e) and the one-line `h264: local-only` (docs/STREAMS.md step 7) below them.
+//! (MACHINES.md §5e) and the one-line `h264: local-only` (docs/STREAMS.md step 7) and `supervised: no`
+//! (docs/MACHINE-ACCESS.md §14) below them.
 //!
 //! ```text
 //! # /Library/Application Support/pavilion-node/ceiling   (macOS; /etc/pavilion-node/ceiling on Linux,
@@ -62,15 +63,29 @@ pub fn path() -> PathBuf {
     // the user can edit) could point the root-owned ceiling at nothing (security audit 23 Nov 2026).
     if cfg!(debug_assertions) || cfg!(test) { if let Ok(p) = std::env::var("PAVILION_CEILING") { return PathBuf::from(p); } }
     #[cfg(windows)]
-    return PathBuf::from(std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into())).join("pavilion-node").join("ceiling");
+    return crate::platform::windows::program_data().join("pavilion-node").join("ceiling");
     if cfg!(target_os = "macos") { PathBuf::from("/Library/Application Support/pavilion-node/ceiling") } else { PathBuf::from("/etc/pavilion-node/ceiling") }
+}
+
+/// The file's text. Windows tools may write UTF-8 with a mark in front, or UTF-16 ("Unicode" in Notepad): the mark alone
+/// made the first section (`jobs: none`, say) go unread, so less was refused than its owner wrote.
+pub(crate) fn read(p: &std::path::Path) -> std::io::Result<String> { std::fs::read(p).and_then(decode) }
+fn decode(b: Vec<u8>) -> std::io::Result<String> {
+    let bad = || std::io::Error::new(std::io::ErrorKind::InvalidData, "it isn't plain text (save it as UTF-8)");
+    let wide = |of: fn([u8; 2]) -> u16| String::from_utf16(&b[2..].chunks(2).map(|c| of([c[0], *c.get(1).unwrap_or(&0)])).collect::<Vec<_>>()).map_err(|_| bad());
+    match b.as_slice() {
+        [0xFF, 0xFE, ..] => wide(u16::from_le_bytes),
+        [0xFE, 0xFF, ..] => wide(u16::from_be_bytes),
+        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8(rest.to_vec()).map_err(|_| bad()),
+        _ => String::from_utf8(b).map_err(|_| bad()),
+    }
 }
 
 /// The ceiling as it is on disk now. Never fails: anything wrong reads as `devices: none`, with the reason.
 pub fn load() -> Ceiling {
     let p = path();
     let none = |problem: Option<String>| Ceiling { devices: Devices::default(), source: p.display().to_string(), problem };
-    let text = match std::fs::read_to_string(&p) {
+    let text = match read(&p) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ceiling { devices: Devices::default(), source: format!("no ceiling file at {} (devices: none)", p.display()), problem: None },
         Err(e) => return none(Some(format!("can't read {}: {e}", p.display()))),
@@ -325,7 +340,7 @@ pub fn load_jobs() -> Result<Jobs, String> {
     if crate::state::paused() { return Err("this computer's owner paused pavilion-node (pavilion-node resume, on the machine, starts it again)".into()); }
     let p = path();
     let signed = crate::orders::mode() == crate::orders::Mode::Signed;
-    let text = match std::fs::read_to_string(&p) {
+    let text = match read(&p) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Jobs::node_default().with_default_kinds(signed)),
         // It may hold a jobs: section the node can't see; run nothing rather than guess.
@@ -459,7 +474,7 @@ pub fn parse_screen(text: &str) -> Result<Screen, String> {
 /// This computer's screen switches now, or why they're off when the file couldn't be used.
 pub fn load_screen() -> (Screen, Option<String>) {
     let p = path();
-    let Ok(text) = std::fs::read_to_string(&p) else { return (Screen::default(), None) };
+    let Ok(text) = read(&p) else { return (Screen::default(), None) };
     let parsed = parse_screen(&text);
     if matches!(parsed, Ok(Screen { watch: false, .. })) { return (Screen::default(), None); }
     if let Err(why) = trusted(&p) { return (Screen::default(), Some(why)); }
@@ -491,9 +506,8 @@ impl Remote {
 }
 /// `15m`, `2h`: 5 minutes to 24 hours.
 pub fn parse_duration(v: &str) -> Result<u64, String> {
-    let (n, unit) = v.split_at(v.len().saturating_sub(1));
-    let n: u64 = n.parse().map_err(|_| format!("{v:?} should be minutes or hours, like 15m or 2h"))?;
-    let s = match unit { "m" => n * 60, "h" => n * 3600, _ => return Err(format!("{v:?} should be minutes or hours, like 15m or 2h")) };
+    let (n, unit) = if let Some(n) = v.strip_suffix('m') { (n, 60) } else if let Some(n) = v.strip_suffix('h') { (n, 3600) } else { ("", 0) };
+    let s = n.parse::<u64>().ok().and_then(|n| n.checked_mul(unit)).ok_or_else(|| format!("{v:?} should be minutes or hours, like 15m or 2h"))?;
     if !(AUTO_MIN_S..=AUTO_MAX_S).contains(&s) { return Err(format!("{v}: auto-approval is 5m to 24h")); }
     Ok(s)
 }
@@ -535,7 +549,7 @@ pub fn parse_remote(text: &str) -> Result<Remote, String> {
 /// This computer's `remote:` settings now: all off when there's no file, no section, a file the node can't trust, or a mistake.
 pub fn load_remote() -> (Remote, Option<String>) {
     let p = path();
-    let Ok(text) = std::fs::read_to_string(&p) else { return (Remote::default(), None) };
+    let Ok(text) = read(&p) else { return (Remote::default(), None) };
     let parsed = parse_remote(&text);
     if matches!(parsed, Ok(r) if r == Remote::default()) { return (Remote::default(), None); }
     if let Err(why) = trusted(&p) { return (Remote::default(), Some(why)); }
@@ -591,11 +605,144 @@ pub fn parse_h264(text: &str) -> (bool, Option<String>) {
 /// This computer's `h264:` line now. Read even from a file the node wouldn't otherwise trust: it can only refuse more
 /// (as `commands: signed`). No file means the console may switch it.
 pub fn h264_local_only() -> (bool, Option<String>) {
-    std::fs::read_to_string(path()).map(|t| parse_h264(&t)).unwrap_or((false, None))
+    read(&path()).map(|t| parse_h264(&t)).unwrap_or((false, None))
 }
 
-/// What the network of a job's sandbox is. Not set in the ceiling: it is always this (sandbox.rs).
-pub const NETWORK: &str = "network: each sandbox gets a host-only network of its own, no DNS, and only this node's broker to talk to, which passes on just what the job's grants allow, through the Gate (cli jobs get no network at all); no LAN and no direct internet, and the ceiling can't open either; jobs wait until a check finds none of this computer's own services reachable from a sandbox";
+/* ---------- supervised: whether this machine shares everything with its pavilion (docs/MACHINE-ACCESS.md §14) ---------- */
+
+/// The `supervised:` line. Only exactly `no` makes a machine unsupervised: it then shares everything it can do with the
+/// whole pavilion. No line, `yes` or a mistake is supervised. Said when the machine joins and kept by the Gate for that
+/// enrolment: changing the line later changes nothing until the node is installed and joined again.
+pub fn parse_supervised(text: &str) -> bool { crate::orders::ceiling_line(text, "supervised").as_deref() != Some("no") }
+/// This computer's choice. `no` opens the machine, so it counts only from a file nobody but root could have written.
+pub fn supervised() -> bool {
+    let p = path();
+    if trusted(&p).is_err() { return true; }
+    read(&p).map(|t| parse_supervised(&t)).unwrap_or(true)
+}
+
+/* ---------- network: private destinations, and how this node itself gets out (docs/PRIVATE-NETWORKS.md) ---------- */
+
+/// The `network:` section. Set only here, by whoever installed the node: the cloud and the console can never add a
+/// destination, a proxy or a certificate. Nothing is open unless written; a mistake anywhere in the section means none
+/// of it is used (no destination is open, and the proxy and CA lines are ignored too).
+/// ```text
+/// network:
+///   private:                       # what jobs on this computer may reach inside this network, one host:port each
+///     - git.corp.example:443
+///     - 10.2.0.15:5432             # the reporting database
+///   relay_from_cloud: off          # the pavilion's cloud computers may not use this door (the default)
+///   proxy: http://proxy.corp.example:3128   # how this node reaches the pavilion (else HTTPS_PROXY); `none`: direct
+///   no_proxy: .corp.example, 10.0.0.0/8     # hosts reached directly, besides loopback and private addresses
+///   extra_ca: /Library/Application Support/pavilion-node/corp-root.pem   # a TLS-inspecting proxy's root, root-owned
+/// ```
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Network {
+    pub private: Vec<crate::private_net::Dest>,
+    pub relay_from_cloud: bool,
+    /// `None`: not written (the environment's HTTPS_PROXY counts); `Some("")`: `proxy: none`; else the proxy's URL.
+    pub proxy: Option<String>,
+    pub no_proxy: Option<String>,
+    pub extra_ca: Option<PathBuf>,
+}
+
+/// The settings `network:` takes, which are mistakes when written at the left edge.
+const NETWORK_KEYS: &[&str] = &["private", "relay_from_cloud", "proxy", "no_proxy", "extra_ca"];
+
+/// Reads the `network:` section. Strict like the others: an unknown setting, a destination that isn't one, a setting
+/// twice, or the section twice is an error. `network: none` (or `off`) is the same as no section.
+pub fn parse_network(text: &str) -> Result<Network, String> {
+    use crate::private_net::{Dest, MAX_DESTS};
+    let (mut n, mut inside, mut seen) = (Network::default(), false, false);
+    let mut keys: BTreeSet<String> = BTreeSet::new();
+    let mut in_private = false;
+    let add = |n: &mut Network, item: &str| -> Result<(), String> {
+        let d = Dest::parse(item)?;
+        if n.private.contains(&d) { return Err(format!("{d} is listed twice")); }
+        if n.private.len() >= MAX_DESTS { return Err(format!("private: lists more than {MAX_DESTS} destinations")); }
+        n.private.push(d);
+        Ok(())
+    };
+    for raw in text.lines() {
+        let line = raw.split(" #").next().unwrap_or("");
+        let line = if line.trim_start().starts_with('#') { "" } else { line };
+        if line.trim().is_empty() { continue; }
+        if !(line.starts_with(' ') || line.starts_with('\t')) {
+            in_private = false;
+            let (k, v) = line.split_once(':').map(|(k, v)| (k.trim(), v.trim())).unwrap_or((line.trim(), ""));
+            if NETWORK_KEYS.contains(&k) { return Err(format!("{k}: belongs under network:, indented")); }
+            inside = k == "network";
+            if inside {
+                if seen { return Err("network: appears twice".into()); }
+                seen = true;
+                if v == "none" || v == "off" { inside = false; } else if !v.is_empty() { return Err(format!("network: {v:?}: write `network: none` or a section below it")); }
+            }
+            continue;
+        }
+        if !inside { continue; }
+        let t = line.trim();
+        if let Some(item) = t.strip_prefix("- ").or_else(|| (t == "-").then_some("")) {
+            if !in_private { return Err(format!("{t:?} isn't under private:")); }
+            add(&mut n, item.trim().trim_matches('"').trim_matches('\''))?;
+            continue;
+        }
+        in_private = false;
+        let (k, v) = t.split_once(':').ok_or_else(|| format!("{t:?} should be `setting: value`"))?;
+        let (k, v) = (k.trim(), v.trim());
+        if !keys.insert(k.to_string()) { return Err(format!("{k}: appears twice under network:")); }
+        match k {
+            "private" => {
+                if v.is_empty() { in_private = true; }
+                else if v == "none" || v == "[]" {}
+                else { for item in list(v) { add(&mut n, &item)?; } }
+            }
+            "relay_from_cloud" => n.relay_from_cloud = match v { "on" => true, "off" => false, _ => return Err(format!("relay_from_cloud: {v:?} should be on or off")) },
+            "proxy" => {
+                if v == "none" || v == "off" { n.proxy = Some(String::new()); }
+                else { crate::proxy::ProxyUrl::parse(v).map_err(|e| format!("proxy: {e}"))?; n.proxy = Some(v.to_string()); }
+            }
+            "no_proxy" => { crate::proxy::NoProxy::parse(v).map_err(|e| format!("no_proxy: {e}"))?; n.no_proxy = Some(v.to_string()); }
+            "extra_ca" => {
+                let p = PathBuf::from(v.trim_matches('"').trim_matches('\''));
+                if !p.is_absolute() { return Err(format!("extra_ca: {v:?} should be the full path of a PEM file")); }
+                n.extra_ca = Some(p);
+            }
+            _ => return Err(format!("{k:?} isn't a network setting ({})", NETWORK_KEYS.join(", "))),
+        }
+    }
+    Ok(n)
+}
+
+/// This computer's `network:` section now: nothing open when there's no file, no section, a file the node can't trust,
+/// or a mistake (with the reason). Read again at every private connection, so removing a line closes it at once.
+pub fn load_network() -> (Network, Option<String>) {
+    let p = path();
+    let Ok(text) = read(&p) else { return (Network::default(), None) };
+    network_from(&p, &text, || trusted(&p))
+}
+fn network_from(p: &std::path::Path, text: &str, trust: impl FnOnce() -> Result<(), String>) -> (Network, Option<String>) {
+    let parsed = parse_network(text);
+    if matches!(parsed, Ok(ref n) if *n == Network::default()) { return (Network::default(), None); }
+    if let Err(why) = trust() { return (Network::default(), Some(format!("{why}; until then no private destination is open and its proxy lines are ignored"))); }
+    match parsed {
+        Ok(n) => (n, None),
+        Err(why) => (Network::default(), Some(format!("the network: section of {} has a mistake ({why}), so no private destination is open until it's fixed", p.display()))),
+    }
+}
+
+/// The lines for `pavilion-node ceiling network <host:port>…`: printed, never written (the file is root's).
+pub fn network_lines(args: &[String]) -> Result<String, String> {
+    if args.is_empty() { return Err("name each destination: pavilion-node ceiling network git.corp.example:443 10.2.0.15:5432".into()); }
+    let mut s = String::from("network:\n  private:\n");
+    for a in args { for d in list(a) { s.push_str(&format!("    - {d}\n")); } }
+    s.push_str("  relay_from_cloud: off\n");
+    parse_network(&s)?;
+    Ok(s)
+}
+
+/// What the network of a job's sandbox is (sandbox.rs). The ceiling can't change this; `network: private:` opens named
+/// destinations through the broker only.
+pub const NETWORK: &str = "network: each sandbox gets a host-only network of its own, no DNS, and only this node's broker to talk to, which passes on just what the job's grants allow, through the Gate (cli jobs get no network at all), and the private destinations this ceiling lists, from this computer, for jobs granted them; no LAN and no direct internet otherwise; jobs wait until a check finds none of this computer's own services reachable from a sandbox";
 
 /// The ceiling in one line, for `pavilion-node status`: the job limits, the network, the devices.
 pub fn status_line() -> String {
@@ -622,7 +769,7 @@ pub fn status_line() -> String {
         (true, None) => "h264: only switched on here (local-only)".into(),
         (false, None) => "h264: its owner may switch it from the console too".into(),
     };
-    format!("ceiling ({file}): {jobs} · {NETWORK} · {devices} · {screen} · {h264}")
+    format!("ceiling ({file}): {jobs} · {NETWORK} · {} · {devices} · {screen} · {h264}", crate::private_net::status_line())
 }
 
 /// Minutes after midnight, this computer's local time.
@@ -861,7 +1008,7 @@ mod tests {
         println!("{line}");
         assert!(line.starts_with("ceiling (no file at /nonexistent/pavilion-ceiling): job kinds: all · images: "), "{line}");
         assert!(!line.contains("images: any"), "{line}");
-        assert!(line.contains(NETWORK) && line.contains("devices: none · ") && line.ends_with("screen: off · h264: its owner may switch it from the console too"));
+        assert!(line.contains(NETWORK) && line.contains("private destinations: none (network: private: lists none) · devices: none · ") && line.ends_with("screen: off · h264: its owner may switch it from the console too"));
     }
 
     #[test]
@@ -909,8 +1056,96 @@ mod tests {
         assert_eq!(parse_screen(include_str!("../macos/ceiling.example")), Ok(Screen::default()));
     }
 
+    #[test]
+    fn the_network_section_opens_only_what_it_names() {
+        use crate::private_net::Dest;
+        // Nothing written: nothing open, no relay, the environment's proxy.
+        assert_eq!(parse_network("").unwrap(), Network::default());
+        assert_eq!(parse_network("network: none\n").unwrap(), Network::default());
+        assert_eq!(parse_network("devices: none\njobs:\n  kinds: command\n").unwrap(), Network::default());
+        let n = parse_network("network:\n  private:\n    - git.corp.example:443\n    - 10.2.0.15:5432   # the reporting database\n  relay_from_cloud: off\n").unwrap();
+        assert_eq!(n.private, vec![Dest::parse("git.corp.example:443").unwrap(), Dest::parse("10.2.0.15:5432").unwrap()]);
+        assert!(!n.relay_from_cloud && n.proxy.is_none() && n.extra_ca.is_none());
+        // The inline list, a range, the relay switch, a proxy, its exceptions and a CA.
+        let n = parse_network("network:\n  private: [git.corp.example:22, 10.2.0.0/28:5432]\n  relay_from_cloud: on\n  proxy: http://proxy.corp.example:3128\n  no_proxy: .corp.example, 10.0.0.0/8\n  extra_ca: /etc/pavilion-node/corp.pem\n").unwrap();
+        assert_eq!(n.private.len(), 2);
+        assert!(n.private[1].is_range() && n.relay_from_cloud);
+        assert_eq!(n.proxy.as_deref(), Some("http://proxy.corp.example:3128"));
+        assert_eq!(n.extra_ca, Some(PathBuf::from("/etc/pavilion-node/corp.pem")));
+        assert_eq!(parse_network("network:\n  proxy: none\n").unwrap().proxy.as_deref(), Some(""));
+        assert!(parse_network("network:\n  private: none\n").unwrap().private.is_empty());
+    }
+
+    #[test]
+    fn any_mistake_in_network_means_nothing_is_open() {
+        for bad in [
+            "network:\n  privat:\n    - git.corp.example:443\n",                  // typo
+            "network:\n  private:\n    - git.corp.example\n",                      // no port
+            "network:\n  private:\n    - git.corp.example:443\n    - nope\n",     // one bad line spoils the list
+            "network:\n  private:\n    - 10.0.0.0/8:22\n",                         // a range wider than /16
+            "network:\n  private:\n    - git.corp.example:443\n    - git.corp.example:443\n", // twice
+            "network:\n  private: [a.example:1]\n  private: [b.example:1]\n",      // the setting twice
+            "network:\n  relay_from_cloud: yes\n",
+            "network:\n  proxy: socks5://proxy:1080\n",
+            "network:\n  proxy: https://proxy:3128\n",
+            "network:\n  extra_ca: corp.pem\n",                                     // not a full path
+            "network:\n  - git.corp.example:443\n",                                 // not under private:
+            "network: all\n",
+            "private:\n  - git.corp.example:443\n",                                 // meant to be under network:
+            "network:\n  private: [a.example:1]\nnetwork:\n  private: [b.example:1]\n",
+        ] {
+            assert!(parse_network(bad).is_err(), "{bad:?}");
+        }
+        let too_many: String = (0..=crate::private_net::MAX_DESTS).map(|i| format!("    - h{i}.corp.example:443\n")).collect();
+        assert!(parse_network(&format!("network:\n  private:\n{too_many}")).unwrap_err().contains("more than"));
+        // load: a mistake or a file the node can't trust opens nothing, and says why.
+        let p = Path::new("/c");
+        let (n, why) = network_from(p, "network:\n  private:\n    - git.corp.example\n", || Ok(()));
+        assert_eq!(n, Network::default());
+        assert!(why.unwrap().contains("has a mistake"));
+        let (n, why) = network_from(p, "network:\n  private:\n    - git.corp.example:443\n", || Err("/c isn't owned by root".into()));
+        assert_eq!(n, Network::default());
+        assert!(why.unwrap().contains("isn't owned by root"));
+        // No section: no trust needed, nothing to say.
+        assert_eq!(network_from(p, "devices: none\n", || Err("untrusted".into())), (Network::default(), None));
+        // A mistake in network: leaves the other sections as they were, and the other way round.
+        let mixed = "devices:\n  capabilities: lan\njobs:\n  kinds: command\nnetwork:\n  private:\n    - nope\n";
+        assert!(parse(mixed).unwrap().capabilities.contains("lan"));
+        assert_eq!(parse_jobs(mixed).unwrap().unwrap().kinds, Some(set(&["command"])));
+        let bad_jobs = "jobs:\n  kinds: comand\nnetwork:\n  private: [git.corp.example:443]\n";
+        assert_eq!(parse_network(bad_jobs).unwrap().private.len(), 1);
+    }
+
+    #[test]
+    fn ceiling_network_prints_lines_that_parse() {
+        let a = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(network_lines(&a(&["git.corp.example:443", "10.2.0.15:5432"])).unwrap(),
+            "network:\n  private:\n    - git.corp.example:443\n    - 10.2.0.15:5432\n  relay_from_cloud: off\n");
+        assert!(network_lines(&a(&["git.corp.example"])).is_err());
+        assert!(network_lines(&[]).is_err());
+        // The example file has it commented out: nothing open. Uncommented, it parses.
+        let text = include_str!("../macos/ceiling.example");
+        assert_eq!(parse_network(text).unwrap(), Network::default());
+        let at = text.find("\n#network:").unwrap() + 1;
+        let end = text[at..].find("\n\n").map(|e| at + e).unwrap_or(text.len());
+        let on: String = text[at..end].lines().map(|l| l.strip_prefix('#').unwrap_or(l)).collect::<Vec<_>>().join("\n");
+        let n = parse_network(&on).unwrap();
+        assert_eq!(n.private.len(), 2);
+        assert!(!n.relay_from_cloud);
+    }
+
     /// `h264: local-only` keeps the console's "on" away; no line, or `remote`, lets the owner switch it from there; a
     /// mistake only refuses more. Other sections never read the line.
+    #[test]
+    fn only_a_plain_no_is_unsupervised() {
+        for t in ["", "supervised: yes\n", "supervised: false\n", "supervised: No\n", "supervised:\n", "#supervised: no\n", "remote:\n  supervised: no\n"] { assert!(parse_supervised(t), "{t:?}"); }
+        assert!(!parse_supervised("devices: none\nsupervised: no   # a server nobody sits at\n"));
+        // The line changes no other section: devices and jobs read as they did.
+        let with = "supervised: no\ndevices:\n  capabilities: lan\njobs:\n  kinds: command\nsupervised: no\n";
+        let without = "devices:\n  capabilities: lan\njobs:\n  kinds: command\n";
+        assert_eq!(parse(with), parse(without));
+        assert_eq!(parse_jobs(with), parse_jobs(without));
+    }
     #[test]
     fn h264_local_only_or_not() {
         assert_eq!(parse_h264(""), (false, None));
@@ -928,5 +1163,22 @@ mod tests {
         assert_eq!(parse_jobs(&on), parse_jobs(text));
         assert_eq!(parse_screen(&on), parse_screen(text));
         assert_eq!(parse_remote(&on), parse_remote(text));
+    }
+
+    #[test]
+    fn a_file_saved_by_a_windows_editor_counts_in_full() {
+        let t = "jobs: none\r\ndevices: none\r\n";
+        let mark = [&[0xEF, 0xBB, 0xBF], t.as_bytes()].concat();
+        let le: Vec<u8> = [0xFF, 0xFE].into_iter().chain(t.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        let be: Vec<u8> = [0xFE, 0xFF].into_iter().chain(t.encode_utf16().flat_map(u16::to_be_bytes)).collect();
+        for b in [t.as_bytes().to_vec(), mark, le, be] { assert_eq!(decode(b).unwrap(), t); }
+        assert!(parse_jobs(t).unwrap().is_some());
+        assert!(decode(vec![0x80, 0x81]).is_err());
+    }
+
+    #[test]
+    fn odd_durations_are_refused_and_never_panic() {
+        for bad in ["", "m", "é", "5é", "15", "99999999999999999999h", "18446744073709551615h", "-5m", "1m"] { assert!(parse_duration(bad).is_err(), "{bad}"); }
+        assert_eq!((parse_duration("15m"), parse_duration("2h")), (Ok(900), Ok(7200)));
     }
 }

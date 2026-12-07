@@ -42,8 +42,16 @@ pub fn install() {
     });
 }
 
-/// A reqwest client builder whose TLS is ours. Use this, never `reqwest::Client::builder()`.
+/// A reqwest client builder whose TLS is ours, and whose proxy rules are ours (proxy.rs: the ceiling's `network:`
+/// proxy or HTTPS_PROXY, NO_PROXY, the ceiling's extra CA). Use this, never `reqwest::Client::builder()`.
 pub fn builder() -> reqwest::ClientBuilder {
+    install();
+    crate::proxy::apply(reqwest::Client::builder())
+}
+
+/// Tests only: a reqwest builder with our TLS and without our proxy rules, for checking those rules on their own.
+#[cfg(test)]
+pub fn bare_builder() -> reqwest::ClientBuilder {
     install();
     reqwest::Client::builder()
 }

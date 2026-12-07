@@ -93,6 +93,15 @@ pub fn media_dir() -> PathBuf {
     { crate::state::dir().join("media") }
 }
 
+/// When the firewall rule was last put in place or taken away, from a file its installer writes: the node then checks its
+/// sandboxes again, so jobs start (or stop starting) without a restart of the node.
+pub fn firewall_stamp() -> Option<std::time::SystemTime> { std::fs::metadata(firewall_file()).and_then(|m| m.modified()).ok() }
+fn firewall_file() -> PathBuf {
+    if cfg!(target_os = "macos") { return "/Library/LaunchDaemons/com.cloudpavilion.pf.plist".into(); }
+    if cfg!(windows) { return PathBuf::from(std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into())).join("Cloud Pavilion").join("rules.stamp"); }
+    "/etc/pavilion-node/pavilion.nft".into()
+}
+
 /// What to run when sandboxes can reach this machine's services: the copy that came with this node (inside Pavilion
 /// Node.app on a Mac, beside the binary from install.sh on Linux), else the one in a source checkout.
 pub fn firewall_hint() -> String {

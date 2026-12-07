@@ -4,10 +4,12 @@
 // VMs, work, CPU, memory, drives, network, account slots and the ceiling. It opens no port and sends nothing anywhere.
 // Its one button fits the node's state (NodeAction): Start (`service start`), Resume (`resume`), or a quiet Pause
 // (`pause`, asked first) with Restart (`service restart`) beside it. Those four fixed argument lists of that same node
-// are all it runs besides the status: never a shell, never words anyone typed, nothing as root or as an administrator.
+// are all it runs besides the status, `setup terminal` and `setup terminal add` (the Terminal command's button), and
+// opening Pavilion Node's window to join or add the firewall rule: never words anyone typed, nothing as root or as an
+// administrator.
 //
 // It lives inside Pavilion Node.app (Contents/Helpers/Pavilion Monitor.app) and finds the node two folders up.
-// `--snapshot <out.png> [--width <pt>] [--dark] [--from <status.json>] [--busy <action>] [--failed <words>]` renders
+// `--snapshot <out.png> [--width <pt>] [--dark] [--from <status.json>] [--busy <action>] [--failed <words>] [--terminal missing|adding|added|ready|<error>]` renders
 // one reading to a picture and quits (for docs and checks).
 import AppKit
 import SwiftUI
@@ -70,12 +72,16 @@ enum NodeAction: String {
     }
 }
 
+/// Whether `pavilion-node` works in a new Terminal window (node/src/terminal.rs).
+enum TerminalCommand: Equatable { case unknown, missing, adding, added, ready, failed(String) }
+
 final class Feed: ObservableObject {
     @Published var status: J? = nil
     @Published var problem: String? = nil
     /// The node's button: the action running now, and why the last one failed.
     @Published var busy: NodeAction? = nil
     @Published var actionError: String? = nil
+    @Published var terminal: TerminalCommand = .unknown
     private var proc: Process?
     private var buffer = Data()
     private var doneBy: Date? = nil
@@ -118,6 +124,21 @@ final class Feed: ObservableObject {
         do { try p.run(); proc = p } catch { problem = "Couldn't start \(bin.path): \(error.localizedDescription)" }
     }
 
+    /// The Terminal command: looked at once when this app opens, and added when its button is pressed.
+    func terminal(add: Bool) {
+        guard terminal != .adding, let bin = Feed.nodeBinary() else { return }
+        if add { terminal = .adding }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let (ok, text) = Feed.output(bin, ["setup", "terminal"] + (add ? ["add"] : []))
+            let j = J(text.split(whereSeparator: \.isNewline).last.flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) })
+            DispatchQueue.main.async {
+                if ok, j["terminal"].str == "ready" { self.terminal = add ? .added : .ready }
+                else if add { self.terminal = .failed(j["error"].str ?? "Couldn’t add it. Try again.") }
+                else { self.terminal = ok && j["terminal"].str == "missing" ? .missing : .unknown }
+            }
+        }
+    }
+
     func stop() { proc?.terminationHandler = nil; proc?.terminate(); proc = nil }
 
     /// Runs an action's commands, one after another, off the main thread. Pause asks first.
@@ -155,7 +176,9 @@ final class Feed: ObservableObject {
     }
 
     /// One command of the node, by argument list. Returns nil when it worked, else why not in its own words.
-    static func run(_ bin: URL, _ args: [String]) -> String? {
+    static func run(_ bin: URL, _ args: [String]) -> String? { let (ok, text) = output(bin, args); return ok ? nil : plainError(text) }
+    /// Whether it worked, and what it said (its errors first, when it failed).
+    static func output(_ bin: URL, _ args: [String]) -> (Bool, String) {
         let p = Process()
         p.executableURL = bin
         p.arguments = args
@@ -163,7 +186,7 @@ final class Feed: ObservableObject {
         let out = Pipe(), err = Pipe()
         p.standardOutput = out
         p.standardError = err
-        do { try p.run() } catch { return "Couldn't run \(bin.path): \(error.localizedDescription)" }
+        do { try p.run() } catch { return (false, "Couldn't run \(bin.path): \(error.localizedDescription)") }
         // `service start` waits up to 15 s for the node; past a minute something is wrong.
         let killer = DispatchWorkItem { if p.isRunning { p.terminate() } }
         DispatchQueue.global().asyncAfter(deadline: .now() + 60, execute: killer)
@@ -176,9 +199,8 @@ final class Feed: ObservableObject {
         g.wait()
         p.waitUntilExit()
         killer.cancel()
-        if p.terminationStatus == 0 { return nil }
-        let text = String(decoding: said.isEmpty ? o : said, as: UTF8.self)
-        return plainError(text)
+        let ok = p.terminationStatus == 0
+        return (ok, String(decoding: ok || said.isEmpty ? o : said, as: UTF8.self))
     }
 
     /// Its last `error: …` line, else the last line it said; one line, no control characters, capitalised.
@@ -206,6 +228,21 @@ final class Feed: ObservableObject {
             }
         }
         if buffer.count > 4 << 20 { buffer.removeAll() } // never grow without end
+    }
+}
+
+// MARK: - Joining and the firewall rule
+
+/// Pavilion Node's window does both (node/macos/setup, docs/MAC-INSTALL.md). This app only opens it.
+enum SetupWindow {
+    /// The file the rule's installer leaves, so it comes back after a restart.
+    static var firewallThere: Bool { FileManager.default.fileExists(atPath: "/Library/LaunchDaemons/com.cloudpavilion.pf.plist") }
+    static func open() {
+        guard let bin = Feed.nodeBinary() else { return }
+        let c = NSWorkspace.OpenConfiguration()
+        c.createsNewApplicationInstance = true
+        c.arguments = ["setup", "window"]
+        NSWorkspace.shared.openApplication(at: bin.resolvingSymlinksInPath().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent(), configuration: c)
     }
 }
 
@@ -322,6 +359,8 @@ struct StatusView: View {
     var busy: NodeAction? = nil
     var actionError: String? = nil
     var act: (NodeAction) -> Void = { _ in }
+    var terminal: TerminalCommand = .unknown
+    var addTerminal: () -> Void = {}
 
     var wide: Bool { width >= 720 }
 
@@ -338,7 +377,7 @@ struct StatusView: View {
                 } else {
                     health(s); Hairline(); vms(s); Hairline(); work(s); Hairline(); setup(s)
                 }
-                Text("Buttons run pavilion-node on this Mac: service start, pause, resume, service restart.\(s["node"]["version"].str.map { " v\($0)" } ?? "")")
+                Text("Buttons run pavilion-node on this Mac: service start, pause, resume, service restart, setup terminal.\(s["node"]["version"].str.map { " v\($0)" } ?? "")")
                     .font(.system(size: 11)).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true).padding(.vertical, 12)
             } else {
                 Text(problem ?? "Reading…").font(.system(size: 13)).foregroundStyle(.secondary).padding(.vertical, 24)
@@ -367,9 +406,9 @@ struct StatusView: View {
                 control(main, beside)
             }
             if s != nil && !joined {
-                Text("This Mac hasn't joined a pavilion. To join, run in Terminal:").font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                Text("pavilion-node join").font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
+                setupRow("This Mac hasn't joined a pavilion.", "Join a pavilion")
             }
+            if joined && !SetupWindow.firewallThere { setupRow("Jobs wait for the firewall rule.", "Add it") }
             if paused && busy == nil { Text("Agents can't use this Mac until you resume.").font(.system(size: 12)).foregroundStyle(.secondary) }
             if let e = actionError { Text(e).font(.system(size: 12)).foregroundStyle(Tone.bad.color).fixedSize(horizontal: false, vertical: true).textSelection(.enabled) }
             HStack(alignment: .top, spacing: 8) {
@@ -391,6 +430,11 @@ struct StatusView: View {
             if running, let note = node["live_note"].str { Text(note).font(.system(size: 12)).foregroundStyle(Tone.warn.color).fixedSize(horizontal: false, vertical: true) }
         }
         .padding(.vertical, 14)
+    }
+
+    /// Something left for later, and the button that opens Pavilion Node's own window at it (macos/setup).
+    func setupRow(_ words: String, _ button: String) -> some View {
+        HStack(spacing: 8) { Text(words).font(.system(size: 12)).foregroundStyle(.secondary); Spacer(minLength: 8); Button(button) { SetupWindow.open() }.controlSize(.small) }
     }
 
     /// The node's button: Start or Resume (prominent), or a quiet Pause with Restart in its menu; while one runs, its words.
@@ -542,8 +586,26 @@ struct StatusView: View {
             if let t = ce["jobs"]["text"].str { Text(t).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).padding(.bottom, 4) }
             row("Devices", devices.isEmpty ? "off" : devices.joined(separator: ", "))
             row("Screen", sc["control"].bool ? "watch and control" : sc["watch"].bool ? "watch" : "off")
+            if terminal != .unknown { SectionTitle(title: "Terminal"); command }
         }
         .padding(.bottom, 8)
+    }
+
+    /// The Terminal command: its button, then what came of it.
+    @ViewBuilder var command: some View {
+        let failed: String? = { if case .failed(let e) = terminal { return e }; return nil }()
+        HStack(spacing: 8) {
+            Text("pavilion-node").font(.system(size: 12, design: .monospaced))
+            Spacer(minLength: 8)
+            switch terminal {
+            case .adding: ProgressView().controlSize(.small); Text("Adding…").font(.system(size: 12)).foregroundStyle(.secondary)
+            case .added, .ready: Text("ready").font(.system(size: 12)).foregroundStyle(Tone.ok.color)
+            default: Button(failed == nil ? "Add the Terminal command" : "Try again", action: addTerminal).controlSize(.small)
+            }
+        }
+        .padding(.vertical, 5)
+        if terminal == .added { Text("Open a new Terminal window and type pavilion-node status.").font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).textSelection(.enabled) }
+        if let e = failed { Text(e).font(.system(size: 12)).foregroundStyle(Tone.bad.color).fixedSize(horizontal: false, vertical: true).textSelection(.enabled) }
     }
 }
 
@@ -553,7 +615,7 @@ struct MonitorWindow: View {
     @ObservedObject var feed: Feed
     var body: some View {
         GeometryReader { g in
-            ScrollView { StatusView(s: feed.status, problem: feed.problem, width: g.size.width, busy: feed.busy, actionError: feed.actionError, act: feed.perform) }
+            ScrollView { StatusView(s: feed.status, problem: feed.problem, width: g.size.width, busy: feed.busy, actionError: feed.actionError, act: feed.perform, terminal: feed.terminal, addTerminal: { feed.terminal(add: true) }) }
         }
         .frame(minWidth: 340, idealWidth: 400, minHeight: 420, idealHeight: 760)
         .background(Color(nsColor: .windowBackgroundColor))
@@ -572,7 +634,7 @@ struct PavilionMonitor: App {
         if let i = CommandLine.arguments.firstIndex(of: "--snapshot") { MainActor.assumeIsolated { Snapshot.run(CommandLine.arguments, at: i) } }
     }
     @StateObject private var feed: Feed = {
-        let f = Feed(); f.start()
+        let f = Feed(); f.start(); f.terminal(add: false)
         #if DEBUG
         MainActor.assumeIsolated { DebugDrive.attach(f) }
         #endif
@@ -638,7 +700,8 @@ enum Snapshot {
         // The button mid-action, or after one failed: `--busy start|resume|pause|restart`, `--failed "<what it said>"`.
         let busy = arg("--busy").flatMap(NodeAction.init(rawValue:))
         let failed = arg("--failed").map { Feed.failureWords(.start, Feed.plainError($0)) }
-        let view = StatusView(s: status, problem: status == nil ? "No reading." : nil, width: width, busy: busy, actionError: failed)
+        let command: TerminalCommand = { switch arg("--terminal") { case nil: return .unknown; case "missing": return .missing; case "adding": return .adding; case "added": return .added; case "ready": return .ready; case let e?: return .failed(e) } }()
+        let view = StatusView(s: status, problem: status == nil ? "No reading." : nil, width: width, busy: busy, actionError: failed, terminal: command)
             .frame(width: width)
             .background(Color(nsColor: .windowBackgroundColor))
             .environment(\.colorScheme, dark ? .dark : .light)

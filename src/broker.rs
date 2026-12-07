@@ -48,6 +48,9 @@ pub struct Broker {
     pub work: Option<Arc<WorkDoor>>,
     /// The package door's registries for this job (docs/MACHINES.md §5f), from its signed envelope; empty: no door.
     pub packages: Vec<String>,
+    /// The private destinations this job was granted (docs/PRIVATE-NETWORKS.md phase 3): single hosts, each also checked
+    /// against the ceiling as it is on disk at every connection. Empty: no private route at all.
+    pub private: Vec<crate::private_net::Dest>,
 }
 
 /// `/pkg/<registry>/<path>`: the registry and the rest, when the registry is a plain id. Pure, for the tests.
@@ -114,6 +117,9 @@ pub struct RoleDoor {
     pub grants: std::sync::RwLock<HashMap<String, Grant>>,
     /// e.g. http://127.0.0.1:11434 (Ollama) when an orchestrator runs on a local model.
     pub local: std::sync::RwLock<Option<String>>,
+    /// The machine owner's own plan slot for the one turn running now (a person's own Steward on their own personal
+    /// machine, WORK-ROUTING §21c, roles.rs): set when the turn takes the slot, cleared when it ends.
+    pub slot: std::sync::RwLock<Option<Arc<crate::accounts::SlotDoor>>>,
 }
 
 /// MCP messages are small JSON; a megabyte is plenty.
@@ -131,7 +137,7 @@ fn text(status: StatusCode, s: String) -> Response<Body> {
 pub fn parse_subnet(cidr: &str) -> Option<(u32, u32)> {
     let (ip, bits) = cidr.split_once('/')?;
     let ip: std::net::Ipv4Addr = ip.parse().ok()?;
-    let bits: u32 = bits.parse().ok()?;
+    let bits: u32 = bits.parse().ok().filter(|b| *b <= 32)?;
     let mask = if bits == 0 { 0 } else { u32::MAX << (32 - bits) };
     Some((u32::from(ip) & mask, mask))
 }
@@ -140,7 +146,45 @@ fn in_subnet(ip: IpAddr, (net, mask): (u32, u32)) -> bool { matches!(ip, IpAddr:
 /// Whether this computer itself holds `ip` (it can bind it): the job network's gateway, or any of the host's own
 /// addresses. A process on the host that connects to the gateway arrives *from* the gateway, which is inside the job's
 /// subnet, so the subnet alone can't tell it from the sandbox (security audit 23 Nov 2026 #3).
-pub fn host_holds(ip: IpAddr) -> bool { std::net::UdpSocket::bind((ip, 0)).is_ok() }
+/// Only "no such address here" means it isn't ours: any other failure (no file handles left) proves nothing, and the peer
+/// is kept out.
+pub fn host_holds(ip: IpAddr) -> bool { holds(std::net::UdpSocket::bind((ip, 0)).map(|_| ())) }
+fn holds(bound: std::io::Result<()>) -> bool { !matches!(bound, Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable) }
+
+/// What one job's requests may hold in this computer's memory at once. Each is read whole (up to 32 MB) before it is
+/// signed or checked, so 48 connections of one sandbox could otherwise take 1.5 GB here.
+const HELD_MAX: usize = 256 << 20;
+static HELD: std::sync::Mutex<Option<HashMap<String, usize>>> = std::sync::Mutex::new(None);
+/// Bytes counted against a job until the last copy of them is dropped.
+struct HeldBytes { job: String, b: Vec<u8>, n: usize }
+impl HeldBytes {
+    fn grow(&mut self, more: usize) -> bool {
+        let mut h = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        let used = h.get_or_insert_with(HashMap::new).entry(self.job.clone()).or_default();
+        if *used + more > HELD_MAX { return false; }
+        *used += more; self.n += more;
+        true
+    }
+}
+impl AsRef<[u8]> for HeldBytes { fn as_ref(&self) -> &[u8] { &self.b } }
+impl Drop for HeldBytes {
+    fn drop(&mut self) {
+        let mut h = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(m) = h.as_mut() else { return };
+        if let Some(u) = m.get_mut(&self.job) { *u = u.saturating_sub(self.n); if *u == 0 { m.remove(&self.job); } }
+    }
+}
+/// A request's body, `max` bytes at most, counted against the job. Err: too big, cut off, or the job holds too much.
+async fn held_body<B>(job: &str, body: B, max: usize) -> Result<Bytes, ()> where B: hyper::body::Body<Data = Bytes>, B::Error: Into<Box<dyn std::error::Error + Send + Sync>> {
+    let mut body = std::pin::pin!(Limited::new(body, max));
+    let mut held = HeldBytes { job: job.into(), b: vec![], n: 0 };
+    while let Some(f) = body.frame().await {
+        let Ok(d) = f.map_err(|_| ())?.into_data() else { continue };
+        if !held.grow(d.len()) { return Err(()); }
+        held.b.extend_from_slice(&d);
+    }
+    Ok(Bytes::from_owner(held))
+}
 
 /// Who may talk to a job's broker: an address in the job's own network that is not this computer's. Only the job's VM
 /// holds such an address. (Tests run brokers over loopback, which the host holds.)
@@ -160,6 +204,8 @@ pub fn from_a_browser(headers: &hyper::HeaderMap, connect: bool) -> bool {
 }
 
 /// Media door bodies hold images and audio, so they may be larger than egress bodies (the Gate's limit too).
+/// After a failed accept (no file handles left, say): without a pause the loop would take a whole processor core.
+const ACCEPT_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
 const DOOR_MAX: usize = 32 * 1024 * 1024;
 
 /// A door path: `/v1/` and plain segments only. No dot segments or escapes, so it can't become another Gate route.
@@ -264,6 +310,60 @@ fn ssh_refused(status: StatusCode, why: &str) -> Response<Body> {
     r
 }
 
+/* ---------- private destinations (docs/PRIVATE-NETWORKS.md phase 3) ---------- */
+
+/// A request through the proxy form is read whole, up to this; anything larger goes by CONNECT.
+const PRIVATE_HTTP_MAX: usize = 8 * 1024 * 1024;
+
+/// The destination a CONNECT or a proxy-form request names: one host and port (`http://host/` means port 80).
+pub fn private_target<B>(req: &Request<B>) -> Option<crate::private_net::Dest> {
+    let a = req.uri().authority()?.as_str();
+    if a.contains('@') { return None; }
+    let d = if req.method() == hyper::Method::CONNECT { crate::private_net::Dest::parse(&a.to_ascii_lowercase()).ok()? } else {
+        if req.uri().scheme_str() != Some("http") { return None; }
+        let with_port = if req.uri().port_u16().is_some() { a.to_string() } else { format!("{a}:80") };
+        crate::private_net::Dest::parse(&with_port.to_ascii_lowercase()).ok()?
+    };
+    (!d.is_range()).then_some(d)
+}
+
+/// One private connection's counters. Its activity row is sent when it is dropped: when the connection ends, or when
+/// the job ends and its broker (and every connection with it) goes.
+pub struct Tally { job: String, dest: crate::private_net::Dest, via: &'static str, start: std::time::Instant,
+    up: std::sync::atomic::AtomicU64, down: std::sync::atomic::AtomicU64, result: std::sync::Mutex<&'static str> }
+impl Tally {
+    pub fn new(job: &str, dest: &crate::private_net::Dest, via: &'static str) -> Arc<Tally> {
+        Arc::new(Tally { job: job.into(), dest: dest.clone(), via, start: std::time::Instant::now(), up: Default::default(), down: Default::default(), result: std::sync::Mutex::new("ok") })
+    }
+    pub fn add_up(&self, n: u64) { self.up.fetch_add(n, std::sync::atomic::Ordering::Relaxed); }
+    pub fn add_down(&self, n: u64) { self.down.fetch_add(n, std::sync::atomic::Ordering::Relaxed); }
+    pub fn set_result(&self, r: &'static str) { *self.result.lock().unwrap() = r; }
+}
+impl Drop for Tally {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        crate::private_net::report(&self.job, &self.dest, self.via, self.up.load(Relaxed), self.down.load(Relaxed), self.start.elapsed().as_millis() as u64, *self.result.lock().unwrap());
+    }
+}
+
+/// Bytes both ways between the sandbox and a private destination, counted. Each side's end is passed on as a half-close;
+/// it ends when both directions have.
+async fn pipe_counted<A: tokio::io::AsyncRead + tokio::io::AsyncWrite, B: tokio::io::AsyncRead + tokio::io::AsyncWrite>(a: A, b: B, t: &Tally) {
+    let (mut ar, mut aw) = tokio::io::split(a);
+    let (mut br, mut bw) = tokio::io::split(b);
+    let up = async {
+        let mut buf = vec![0u8; 32 * 1024];
+        loop { match ar.read(&mut buf).await { Ok(0) | Err(_) => break, Ok(n) => { if bw.write_all(&buf[..n]).await.is_err() { break; } t.add_up(n as u64); } } }
+        let _ = bw.shutdown().await;
+    };
+    let down = async {
+        let mut buf = vec![0u8; 32 * 1024];
+        loop { match br.read(&mut buf).await { Ok(0) | Err(_) => break, Ok(n) => { if aw.write_all(&buf[..n]).await.is_err() { break; } t.add_down(n as u64); } } }
+        let _ = aw.shutdown().await;
+    };
+    tokio::join!(up, down);
+}
+
 /// SSH bytes both ways between the sandbox's connection and the Gate's WebSocket, starting with the proxy's first bytes.
 async fn pipe<T: tokio::io::AsyncRead + tokio::io::AsyncWrite>(io: T, ws: GateSocket, first: Vec<u8>) {
     use futures_util::{SinkExt, StreamExt};
@@ -363,6 +463,38 @@ Host *
 "#;
 
 /// The job's command, after the SSH setup. The command itself is unchanged and runs in the same shell.
+/// Run before a job's command when it has private destinations (`PAVILION_PRIVATE`) and the image has node:
+/// `pavilion-tunnel host:port <local port>` on the PATH, which listens on the sandbox's own 127.0.0.1 and carries each
+/// connection through this job's broker by CONNECT, for clients that can't use a proxy (psql, redis-cli…). It reaches
+/// nothing the broker wouldn't: the broker checks the grant and the ceiling at every connection.
+const PRIVATE_SETUP: &str = r#"if [ -n "${PAVILION_PRIVATE:-}" ] && [ -n "${PAVILION_BROKER:-}" ] && command -v node >/dev/null 2>&1; then
+( umask 022; d=/tmp/.pavilion-private; mkdir -p "$d" || exit 1
+  cat > "$d/tunnel.js" <<'PAVILION_TUNNEL'
+// pavilion-tunnel <host:port> <local port> (written by pavilion-node): 127.0.0.1:<local port> → this job's broker → host:port.
+const net = require('net'); const [dest, lp] = process.argv.slice(2); const b = new URL(process.env.PAVILION_BROKER);
+if (!dest || !/^\d+$/.test(lp || '')) { process.stderr.write('usage: pavilion-tunnel host:port <local port>\n'); process.exit(2); }
+net.createServer(c => {
+  const s = net.connect(+b.port, b.hostname, () => s.write(`CONNECT ${dest} HTTP/1.1\r\nHost: ${dest}\r\n\r\n`));
+  let head = Buffer.alloc(0); c.pause();
+  const first = d => {
+    head = Buffer.concat([head, d]); const i = head.indexOf('\r\n\r\n');
+    if (i < 0) { if (head.length > 16384) { s.destroy(); c.destroy(); } return; }
+    s.off('data', first);
+    if (!/^HTTP\/1\.[01] 200/.test(head.toString('latin1', 0, 12))) { process.stderr.write('pavilion: ' + head.slice(i + 4).toString() + '\n'); s.destroy(); c.destroy(); return; }
+    const rest = head.slice(i + 4); if (rest.length) c.write(rest); c.pipe(s); s.pipe(c); c.resume();
+  };
+  s.on('data', first); s.on('error', () => c.destroy()); c.on('error', () => s.destroy());
+}).listen(+lp, '127.0.0.1', () => process.stderr.write(`pavilion-tunnel: 127.0.0.1:${lp} -> ${dest}\n`));
+PAVILION_TUNNEL
+  printf '#!/bin/sh\nexec node /tmp/.pavilion-private/tunnel.js "$@"\n' > "$d/pavilion-tunnel" && chmod 755 "$d/pavilion-tunnel"
+) >/dev/null 2>&1
+export PATH="$PATH:/tmp/.pavilion-private"
+fi
+"#;
+
+/// The job's command with the private-destination helper before it (it does nothing without `PAVILION_PRIVATE`).
+pub fn with_private_setup(cmd: &str) -> String { format!("{PRIVATE_SETUP}{cmd}") }
+
 pub fn with_ssh_setup(cmd: &str) -> String {
     format!("{}{cmd}", SSH_SETUP.replace("@CONNECT@", SSH_CONNECT).replace("@CONFIG@", SSH_CONFIG))
 }
@@ -394,7 +526,7 @@ impl Broker {
             // Every connection, SSH tunnels included, lives in this set: when the job ends and this task is aborted, they all go.
             let mut conns = tokio::task::JoinSet::new();
             loop {
-                let Ok((stream, peer)) = listener.accept().await else { continue };
+                let Ok((stream, peer)) = listener.accept().await else { tokio::time::sleep(ACCEPT_PAUSE).await; continue };
                 while conns.try_join_next().is_some() {}
                 if !peer_allowed(peer.ip(), self.subnet) || conns.len() >= MAX_CONNS { drop(stream); continue; }
                 let me = self.clone();
@@ -425,7 +557,7 @@ impl Broker {
         Ok(tokio::spawn(async move {
             let mut conns = tokio::task::JoinSet::new();
             loop {
-                let Ok((stream, _)) = listener.accept().await else { continue };
+                let Ok((stream, _)) = listener.accept().await else { tokio::time::sleep(ACCEPT_PAUSE).await; continue };
                 while conns.try_join_next().is_some() {}
                 if conns.len() >= MAX_CONNS { drop(stream); continue; }
                 let me = self.clone();
@@ -442,7 +574,10 @@ impl Broker {
     }
 
     async fn handle(&self, req: Request<Incoming>, _peer: SocketAddr, slot: &Slot) -> Response<Body> {
-        if from_a_browser(req.headers(), req.method() == hyper::Method::CONNECT) {
+        // `GET http://host:port/…`: the HTTP proxy form, used only for a private destination (below). Its Host header is
+        // that destination, like a CONNECT's; a browser never sends this form to a server.
+        let absolute = req.method() != hyper::Method::CONNECT && req.uri().scheme().is_some() && req.uri().authority().is_some();
+        if from_a_browser(req.headers(), req.method() == hyper::Method::CONNECT || absolute) {
             return text(StatusCode::FORBIDDEN, "Blocked by the node: this broker answers its job's sandbox, not a web browser.\n".into());
         }
         let path = req.uri().path().to_string();
@@ -450,6 +585,11 @@ impl Broker {
         // A live session's agent (live_agent.rs): its doors and nothing else, whatever else this broker could do.
         if is_live_job(&self.job) { return self.live(req, &path, &query, slot).await; }
         if path == "/live" || path.starts_with("/live/") { return text(StatusCode::NOT_FOUND, "Blocked by the node: this job is not a live session.\n".into()); }
+        // The proxy form to one of this job's private destinations goes there whatever its path (http://git.corp/pkg/x is
+        // the internal server's /pkg/x, never this broker's package door). Hosted roles and members' agents have none.
+        if absolute && self.role.is_none() && self.work.is_none() {
+            if let Some(t) = private_target(&req).filter(|t| self.private.contains(t)) { return self.private_route(req, t, slot).await; }
+        }
         if let Some(r) = &self.role {
             if path == "/mcp" { return self.mcp(req, r).await; }
             if path.starts_with("/local/") { return self.local(req, r, &path).await; }
@@ -474,7 +614,25 @@ impl Broker {
             if self.role.is_some() || self.work.is_some() { return text(StatusCode::FORBIDDEN, "Blocked by the node: this sandbox has no package door.\n".into()); }
             return self.pkg(req, &path, &query).await;
         }
-        if req.method() == hyper::Method::CONNECT { return self.ssh(req, slot).await; }
+        if req.method() == hyper::Method::CONNECT || absolute {
+            let target = private_target(&req);
+            // The sandbox's own SSH (its ProxyCommand sends x-pavilion-ssh-client) always goes the Gate's SSH way, with the
+            // proxy's pinned host key: a private host on port 22 is reached with pavilion-tunnel (docs/PRIVATE-NETWORKS.md §9).
+            let ssh_client = req.headers().contains_key("x-pavilion-ssh-client");
+            if let Some(t) = target.as_ref().filter(|t| self.private.contains(t) && !(ssh_client && req.method() == hyper::Method::CONNECT)) { return self.private_route(req, t.clone(), slot).await; }
+            if absolute {
+                // A private-looking target this job wasn't granted is an activity row too (docs/PRIVATE-NETWORKS.md §9).
+                if let Some(t) = target.as_ref().filter(|_| !self.private.is_empty()) { crate::private_net::report(&self.job, t, "http", 0, 0, 0, "refused: not granted to this job"); }
+                return text(StatusCode::FORBIDDEN, format!("Blocked by the node: {}. The proxy form (http://host:port/…) is for this job's private destinations only{}.\n",
+                    target.map(|t| format!("{t} isn't one of this job's private destinations")).unwrap_or_else(|| "that isn't a host:port this broker reaches".into()), self.private_list()));
+            }
+            // A CONNECT without the SSH key header isn't the ProxyCommand: a tool asking for a host it wasn't granted.
+            if !self.private.is_empty() && !req.headers().contains_key("x-pavilion-ssh-client") && target.is_some() {
+                crate::private_net::report(&self.job, target.as_ref().unwrap(), "connect", 0, 0, 0, "refused: not granted to this job");
+                return ssh_refused(StatusCode::FORBIDDEN, &format!("{} isn't one of this job's private destinations{}", target.unwrap(), self.private_list()));
+            }
+            return self.ssh(req, slot).await;
+        }
         if path == "/v1" || path.starts_with("/v1/") { return self.door(req, &path).await; }
         let parts: Vec<&str> = path.trim_start_matches('/').splitn(3, '/').collect();
         if parts.len() < 2 || parts[0].is_empty() {
@@ -495,7 +653,7 @@ impl Broker {
             if let Ok(v) = v.to_str() { headers.push((k, v.to_string())); }
         }
         // Bodies are signed, so they're read whole (8 MB at most, like the Gate).
-        let body = match Limited::new(req.into_body(), 8 * 1024 * 1024).collect().await { Ok(b) => b.to_bytes(), Err(_) => return text(StatusCode::PAYLOAD_TOO_LARGE, "Blocked by the node: request over 8 MB.\n".into()) };
+        let body = match held_body(&self.job, req.into_body(), 8 * 1024 * 1024).await { Ok(b) => b, Err(_) => return text(StatusCode::PAYLOAD_TOO_LARGE, "Blocked by the node: request over 8 MB.\n".into()) };
 
         let gate_url = reqwest::Url::parse(&self.gate).unwrap();
         let gate_host = gate_url.host_str().unwrap_or_default().to_string() + &gate_url.port().map(|p| format!(":{p}")).unwrap_or_default();
@@ -525,7 +683,9 @@ impl Broker {
     /// of the plan is used (plan_usage.rs: percentages and resets only); each answer's `usage` is counted. Nothing else.
     async fn slot_call(&self, req: Request<Incoming>, p: &'static crate::slot_auth::Provider, host: &str, rest: &str, query: &str) -> Response<Body> {
         use crate::slot_auth::{allowed, allowed_words, credential, AuthErr};
-        let Some(door) = self.slot.as_ref() else { return text(StatusCode::FORBIDDEN, "Blocked by the node: this job has no account slot.\n".into()) };
+        // A job's own slot, or the slot the role's current turn took (roles.rs): only ever one of them.
+        let role_slot = self.role.as_ref().and_then(|r| r.slot.read().unwrap().clone());
+        let Some(door) = self.slot.as_ref().or(role_slot.as_ref()) else { return text(StatusCode::FORBIDDEN, "Blocked by the node: this job has no account slot.\n".into()) };
         if door.harness != p.harness { return text(StatusCode::FORBIDDEN, format!("Blocked by the node: this job's slot is a {} slot, not {}.\n", door.harness, p.name)); }
         // Codex's own token refresh, pointed here from the VM (CODEX_REFRESH_TOKEN_URL_OVERRIDE): the real token is
         // refreshed on this machine, and the VM is answered with placeholders. Nothing reaches OpenAI from the VM.
@@ -588,7 +748,7 @@ impl Broker {
                 Err(AuthErr::Other(why)) => return text(StatusCode::BAD_GATEWAY, format!("Blocked by the node: {why}.\n")),
             }
         };
-        let body = match Limited::new(req.into_body(), 32 * 1024 * 1024).collect().await { Ok(b) => b.to_bytes(), Err(_) => return text(StatusCode::PAYLOAD_TOO_LARGE, "Blocked by the node: request over 32 MB.\n".into()) };
+        let body = match held_body(&self.job, req.into_body(), 32 * 1024 * 1024).await { Ok(b) => b, Err(_) => return text(StatusCode::PAYLOAD_TOO_LARGE, "Blocked by the node: request over 32 MB.\n".into()) };
         // Only tools that run in the VM, nothing the provider fetches for it; the checked JSON is what goes (model_guard.rs).
         let enc = headers.iter().find(|(k, _)| k == "content-encoding").map(|(_, v)| v.as_str());
         let body = if method != hyper::Method::POST { body } else { match crate::model_guard::check_body(p.harness, enc, &body) {
@@ -659,7 +819,7 @@ impl Broker {
     /// this machine. Only the JSON body goes; the sandbox can't name another role, project or epoch.
     async fn mcp(&self, req: Request<Incoming>, r: &RoleDoor) -> Response<Body> {
         if req.method() != hyper::Method::POST { return text(StatusCode::METHOD_NOT_ALLOWED, "POST JSON-RPC here\n".into()); }
-        let body = match Limited::new(req.into_body(), MCP_MAX).collect().await { Ok(b) => b.to_bytes(), Err(_) => return text(StatusCode::PAYLOAD_TOO_LARGE, "Blocked by the node: MCP message over 1 MB.\n".into()) };
+        let body = match held_body(&self.job, req.into_body(), MCP_MAX).await { Ok(b) => b, Err(_) => return text(StatusCode::PAYLOAD_TOO_LARGE, "Blocked by the node: MCP message over 1 MB.\n".into()) };
         let epoch = r.epoch.load(std::sync::atomic::Ordering::SeqCst);
         if epoch == 0 { return text(StatusCode::SERVICE_UNAVAILABLE, "Blocked by the node: this machine doesn't hold the role right now.\n".into()); }
         let gate_url = reqwest::Url::parse(&self.gate).unwrap();
@@ -683,7 +843,7 @@ impl Broker {
             return text(StatusCode::NOT_FOUND, "Blocked by the node: only POST /local/v1/messages.\n".into());
         }
         let version = req.headers().get("anthropic-version").and_then(|v| v.to_str().ok()).map(str::to_string);
-        let body = match Limited::new(req.into_body(), 8 * 1024 * 1024).collect().await { Ok(b) => b.to_bytes(), Err(_) => return text(StatusCode::PAYLOAD_TOO_LARGE, "Blocked by the node: request over 8 MB.\n".into()) };
+        let body = match held_body(&self.job, req.into_body(), 8 * 1024 * 1024).await { Ok(b) => b, Err(_) => return text(StatusCode::PAYLOAD_TOO_LARGE, "Blocked by the node: request over 8 MB.\n".into()) };
         let mut rb = self.http.post(format!("{}{sub}", base.trim_end_matches('/'))).header("content-type", "application/json");
         if let Some(v) = version { rb = rb.header("anthropic-version", v); }
         let res = match rb.body(body).send().await { Ok(r) => r, Err(e) => return text(StatusCode::BAD_GATEWAY, format!("Blocked by the node: the local model didn't answer: {e}\n")) };
@@ -700,7 +860,7 @@ impl Broker {
         let method = req.method().clone();
         let ct = req.headers().get("content-type").and_then(|v| v.to_str().ok()).map(str::to_string);
         let base = door_base(req.headers().get("host").and_then(|v| v.to_str().ok()));
-        let body = match Limited::new(req.into_body(), DOOR_MAX).collect().await { Ok(b) => b.to_bytes(), Err(_) => return text(StatusCode::PAYLOAD_TOO_LARGE, "Blocked by the node: request over 32 MB.\n".into()) };
+        let body = match held_body(&self.job, req.into_body(), DOOR_MAX).await { Ok(b) => b, Err(_) => return text(StatusCode::PAYLOAD_TOO_LARGE, "Blocked by the node: request over 32 MB.\n".into()) };
 
         let gate_url = reqwest::Url::parse(&self.gate).unwrap();
         let gate_host = gate_url.host_str().unwrap_or_default().to_string() + &gate_url.port().map(|p| format!(":{p}")).unwrap_or_default();
@@ -753,7 +913,7 @@ impl Broker {
         let method = req.method().clone();
         let mut keep: Vec<(&str, String)> = vec![];
         for k in ["content-type", "content-encoding", "git-protocol", "accept"] { if let Some(v) = req.headers().get(k).and_then(|v| v.to_str().ok()) { keep.push((k, v.to_string())); } }
-        let body = if max == 0 { Bytes::new() } else { match Limited::new(req.into_body(), max).collect().await { Ok(b) => b.to_bytes(), Err(_) => return text(StatusCode::PAYLOAD_TOO_LARGE, format!("Blocked by the node: over {} MB.\n", max >> 20)) } };
+        let body = if max == 0 { Bytes::new() } else { match held_body(&self.job, req.into_body(), max).await { Ok(b) => b, Err(_) => return text(StatusCode::PAYLOAD_TOO_LARGE, format!("Blocked by the node: over {} MB.\n", max >> 20)) } };
         let gate_url = reqwest::Url::parse(&self.gate).unwrap();
         let gate_host = gate_url.host_str().unwrap_or_default().to_string() + &gate_url.port().map(|p| format!(":{p}")).unwrap_or_default();
         let gate_path = format!("/p/{}/node/jobs/{}{}{}", self.pavilion, self.job, path, query);
@@ -785,7 +945,7 @@ impl Broker {
             LiveDoor::Lane(lane) => {
                 use crate::live_agent::{Lane, CHAT_MAX, STT_MAX};
                 let cap = match lane { Lane::Stt => STT_MAX, Lane::Chat => CHAT_MAX, Lane::Tts => 64 * 1024 };
-                let body = match Limited::new(req.into_body(), cap).collect().await { Ok(b) => b.to_bytes(), Err(_) => return text(StatusCode::PAYLOAD_TOO_LARGE, format!("Blocked by the node: over {} KB.\n", cap / 1024)) };
+                let body = match held_body(&self.job, req.into_body(), cap).await { Ok(b) => b, Err(_) => return text(StatusCode::PAYLOAD_TOO_LARGE, format!("Blocked by the node: over {} KB.\n", cap / 1024)) };
                 match crate::live_agent::lane_call(&self.job, lane, &body).await {
                     Ok((ctype, bytes)) => Response::builder().status(200).header("content-type", ctype).body(Full::new(Bytes::from(bytes)).map_err(|never| match never {}).boxed()).unwrap(),
                     Err((code, why)) => text(StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY), format!("Blocked by the node: {why}\n")),
@@ -794,7 +954,7 @@ impl Broker {
             LiveDoor::Gate(what) => {
                 let method = req.method().clone();
                 let cap = if what == "frame" || what == "recording" { 512 * 1024 } else { 256 * 1024 };
-                let body = match Limited::new(req.into_body(), cap).collect().await { Ok(b) => b.to_bytes(), Err(_) => return text(StatusCode::PAYLOAD_TOO_LARGE, format!("Blocked by the node: over {} KB.\n", cap / 1024)) };
+                let body = match held_body(&self.job, req.into_body(), cap).await { Ok(b) => b, Err(_) => return text(StatusCode::PAYLOAD_TOO_LARGE, format!("Blocked by the node: over {} KB.\n", cap / 1024)) };
                 let gate_path = format!("/p/{}/node/live/{}/{what}", self.pavilion, self.job);
                 let mut rb = self.http.request(method.clone(), format!("{}{gate_path}", self.gate.trim_end_matches('/'))).header("content-type", "application/json");
                 for (k, v) in crate::signing::signed_headers(&self.key, &gate_host, method.as_str(), &gate_path, &body) { rb = rb.header(k, v); }
@@ -832,7 +992,7 @@ impl Broker {
                     }
                 };
                 let Ok(wreq) = wreq else { return text(StatusCode::BAD_GATEWAY, "Blocked by the node: bad address.\n".into()) };
-                let other = match tokio::time::timeout(Duration::from_secs(20), tokio_tungstenite::connect_async(wreq)).await {
+                let other = match tokio::time::timeout(Duration::from_secs(20), crate::proxy::connect_ws(wreq)).await {
                     Ok(Ok((ws, _))) => ws,
                     Ok(Err(tungstenite::Error::Http(r))) => return text(StatusCode::BAD_GATEWAY, format!("Blocked by the node: refused there ({}).\n", r.status())),
                     Ok(Err(e)) => return text(StatusCode::BAD_GATEWAY, format!("Blocked by the node: couldn't connect: {e}\n")),
@@ -845,6 +1005,66 @@ impl Broker {
                     .body(Full::new(Bytes::new()).map_err(|never| match never {}).boxed()).unwrap()
             }
         }
+    }
+
+    /// "; it may reach: a:443, b:5432" for refusals, or "; it has none".
+    fn private_list(&self) -> String {
+        if self.private.is_empty() { "; it has none".into() } else { format!("; it may reach: {}", self.private.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(", ")) }
+    }
+
+    /// A private destination, from this computer (docs/PRIVATE-NETWORKS.md phase 3). The grant was checked by the caller;
+    /// here the ceiling as it is on disk now (a removed line closes the door at once), then this computer's own DNS and
+    /// a TCP connection from here. CONNECT: on 200 the sandbox's connection carries the bytes both ways. The proxy form:
+    /// the request is sent on that connection and the answer streamed back. Either way, when it ends, one activity row:
+    /// the destination, the bytes each way and how long, never the content (private_net::report).
+    async fn private_route(&self, mut req: Request<Incoming>, target: crate::private_net::Dest, slot: &Slot) -> Response<Body> {
+        let connect = req.method() == hyper::Method::CONNECT;
+        let via = if connect { "connect" } else { "http" };
+        let refuse = |status: StatusCode, why: String| { let mut r = text(status, format!("Blocked by the node: {why}\n")); r.headers_mut().insert("connection", hyper::header::HeaderValue::from_static("close")); r };
+        let (net, problem) = crate::ceiling::load_network();
+        if let Some(p) = problem { crate::private_net::report(&self.job, &target, via, 0, 0, 0, "refused: the ceiling's network: section can't be used"); return refuse(StatusCode::FORBIDDEN, p); }
+        if let Some(why) = crate::private_net::refusal(&net.private, &target) { crate::private_net::report(&self.job, &target, via, 0, 0, 0, "refused: not in the ceiling"); return refuse(StatusCode::FORBIDDEN, why); }
+        let tally = Tally::new(&self.job, &target, via);
+        let (tcp, _addr) = match crate::private_net::connect(&target).await {
+            Ok(x) => x,
+            Err(why) => { tally.set_result("failed"); return refuse(StatusCode::BAD_GATEWAY, why); }
+        };
+        if connect {
+            let upgrade = hyper::upgrade::on(&mut req);
+            *slot.lock().unwrap() = Some(Box::pin(async move {
+                if let Ok(up) = upgrade.await { pipe_counted(hyper_util::rt::TokioIo::new(up), tcp, &tally).await; } else { tally.set_result("closed before it opened"); }
+            }));
+            return Response::builder().status(StatusCode::OK).body(Full::new(Bytes::new()).map_err(|never| match never {}).boxed()).unwrap();
+        }
+        // The proxy form: the request as the server expects it (its own path, Host, no proxy headers), then the answer.
+        let pq = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| "/".into());
+        let authority = req.uri().authority().map(|a| a.as_str().to_string()).unwrap_or_default();
+        let (parts, body) = req.into_parts();
+        let body = match held_body(&self.job, body, PRIVATE_HTTP_MAX).await { Ok(b) => b, Err(_) => { tally.set_result("refused: request over 8 MB"); return refuse(StatusCode::PAYLOAD_TOO_LARGE, "a request through the proxy form is at most 8 MB; use CONNECT (https://, or curl -p) for more".into()); } };
+        tally.add_up(body.len() as u64);
+        let mut out = Request::builder().method(parts.method.clone()).uri(pq).header("host", authority);
+        for (k, v) in parts.headers.iter() {
+            let n = k.as_str();
+            if ["host", "connection", "proxy-connection", "keep-alive", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade", "content-length"].contains(&n) || n.starts_with("x-pavilion-") { continue; }
+            out = out.header(k, v);
+        }
+        let Ok(out) = out.body(Full::new(body)) else { tally.set_result("failed"); return refuse(StatusCode::BAD_REQUEST, "that request can't be sent on".into()) };
+        let (mut sender, conn) = match hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tcp)).await {
+            Ok(x) => x,
+            Err(e) => { tally.set_result("failed"); return refuse(StatusCode::BAD_GATEWAY, format!("{target} didn't speak HTTP ({e})")); }
+        };
+        tokio::spawn(async move { let _ = conn.await; });
+        let res = match tokio::time::timeout(Duration::from_secs(120), sender.send_request(out)).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => { tally.set_result("failed"); return refuse(StatusCode::BAD_GATEWAY, format!("{target} didn't answer ({e})")); }
+            Err(_) => { tally.set_result("failed"); return refuse(StatusCode::GATEWAY_TIMEOUT, format!("{target} didn't answer in 2 minutes")); }
+        };
+        let (rp, rbody) = res.into_parts();
+        let mut b = Response::builder().status(rp.status);
+        for (k, v) in rp.headers.iter() { if !["connection", "transfer-encoding", "keep-alive"].contains(&k.as_str()) { b = b.header(k, v); } }
+        // The tally goes with the body: its row is sent when the answer has been passed on (or the sandbox went away).
+        let counted = rbody.map_frame(move |f| { if let Some(d) = f.data_ref() { tally.add_down(d.len() as u64); } f }).map_err(std::io::Error::other);
+        b.body(BodyExt::boxed(counted)).unwrap()
     }
 
     /// `CONNECT <host>:<port>` from the sandbox's ProxyCommand → a WebSocket to the Gate for this job, signed by this
@@ -867,7 +1087,7 @@ impl Broker {
         let ws_url = format!("{}{}", self.gate.replacen("https://", "wss://", 1).replacen("http://", "ws://", 1).trim_end_matches('/'), path);
         let Ok(mut wreq) = ws_url.into_client_request() else { return ssh_refused(StatusCode::BAD_GATEWAY, "bad Gate address") };
         for (k, v) in crate::signing::signed_headers(&self.key, &gate_host, "GET", &path, b"") { if let Ok(v) = v.parse() { wreq.headers_mut().insert(k, v); } }
-        let (mut ws, res) = match tokio::time::timeout(Duration::from_secs(30), tokio_tungstenite::connect_async(wreq)).await {
+        let (mut ws, res) = match tokio::time::timeout(Duration::from_secs(30), crate::proxy::connect_ws(wreq)).await {
             Ok(Ok(x)) => x,
             Ok(Err(tungstenite::Error::Http(r))) => {
                 let why = r.body().as_deref().and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok()).and_then(|j| j["error"].as_str().map(str::to_string))
@@ -1053,9 +1273,9 @@ mod tests {
                 });
             }
         });
-        let mk = |packages: Vec<String>, role: bool| Arc::new(Broker { packages, gate: format!("http://127.0.0.1:{gate_port}"), pavilion: "pv".into(), job: "job_abc".into(),
+        let mk = |packages: Vec<String>, role: bool| Arc::new(Broker { private: vec![], packages, gate: format!("http://127.0.0.1:{gate_port}"), pavilion: "pv".into(), job: "job_abc".into(),
             key: SigningKey::from_bytes(&[7u8; 32]), grants: HashMap::new(), subnet: parse_subnet("127.0.0.0/8").unwrap(), http: crate::tls::client(),
-            role: role.then(|| Arc::new(RoleDoor { mcp: "/node/mcp/steward".into(), epoch: Default::default(), grants: Default::default(), local: Default::default() })), work: None, slot: None });
+            role: role.then(|| Arc::new(RoleDoor { mcp: "/node/mcp/steward".into(), epoch: Default::default(), grants: Default::default(), local: Default::default(), slot: Default::default() })), work: None, slot: None });
         let (port, task) = mk(vec!["npm".into()], false).serve().await.unwrap();
         let c = crate::tls::client();
         let r = c.get(format!("http://127.0.0.1:{port}/pkg/npm/@types%2fnode")).header("accept", "application/vnd.npm.install-v1+json")
@@ -1107,7 +1327,7 @@ mod tests {
                 });
             }
         });
-        let broker = Arc::new(Broker { packages: vec![], gate: format!("http://127.0.0.1:{gate_port}"), pavilion: "pv".into(), job: "job_abc".into(),
+        let broker = Arc::new(Broker { private: vec![], packages: vec![], gate: format!("http://127.0.0.1:{gate_port}"), pavilion: "pv".into(), job: "job_abc".into(),
             key: SigningKey::from_bytes(&[7u8; 32]), grants: HashMap::new(), subnet: parse_subnet("127.0.0.0/8").unwrap(), http: crate::tls::client(), role: None, work: None, slot: None });
         let (port, task) = broker.serve().await.unwrap();
         let r = crate::tls::client().post(format!("http://127.0.0.1:{port}/v1/images/generations")).bearer_auth("sk-dummy")
@@ -1191,7 +1411,7 @@ mod tests {
     }
 
     fn test_broker(gate_port: u16) -> Arc<Broker> {
-        Arc::new(Broker { packages: vec![], gate: format!("http://127.0.0.1:{gate_port}"), pavilion: "pv".into(), job: "job_abc".into(),
+        Arc::new(Broker { private: vec![], packages: vec![], gate: format!("http://127.0.0.1:{gate_port}"), pavilion: "pv".into(), job: "job_abc".into(),
             key: SigningKey::from_bytes(&[7u8; 32]), grants: HashMap::new(), subnet: parse_subnet("127.0.0.0/8").unwrap(), http: crate::tls::client(), role: None, work: None, slot: None })
     }
 
@@ -1318,7 +1538,7 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&spec).unwrap();
         let s = |k: &str| v[k].as_str().unwrap().to_string();
         let spec = crate::sandbox::JobSpec { job: s("job"), project: s("project"), image: s("image"), cmd: s("cmd"), cpus: 1, memory_mib: 384, timeout_s: 240,
-            grants: HashMap::new(), env: vec![], warm: None, slot: None, packages: vec![], rosetta: false };
+            grants: HashMap::new(), env: vec![], warm: None, slot: None, packages: vec![], rosetta: false, private: vec![] };
         let out = crate::sandbox::run(spec, &s("gate"), &s("pavilion"), crate::state::key().unwrap()).await.unwrap();
         println!("<<<OUT\n{}\nOUT>>> exit={} note={}", out.output, out.exit_code, out.note);
     }
@@ -1360,7 +1580,7 @@ mod tests {
             let id = crate::accounts::put("claude-code", "work", FAKE).unwrap();
             let mut door = crate::accounts::door(&id).unwrap();
             door.upstream = format!("http://127.0.0.1:{up_port}");
-            let broker = Arc::new(Broker { packages: vec![], gate: "http://127.0.0.1:9".into(), pavilion: "pv".into(), job: "job_abc".into(), key: SigningKey::from_bytes(&[7u8; 32]),
+            let broker = Arc::new(Broker { private: vec![], packages: vec![], gate: "http://127.0.0.1:9".into(), pavilion: "pv".into(), job: "job_abc".into(), key: SigningKey::from_bytes(&[7u8; 32]),
                 grants: HashMap::new(), subnet: parse_subnet("127.0.0.0/8").unwrap(), http: crate::tls::client(), role: None, work: None, slot: Some(Arc::new(door)) });
             let (port, task) = broker.serve().await.unwrap();
             let c = crate::tls::client();
@@ -1392,7 +1612,7 @@ mod tests {
             assert_eq!(crate::accounts::current()[0]["state"], "signed-out");
             // A job without a slot has no such door.
             task.abort();
-            let plain = Arc::new(Broker { packages: vec![], gate: "http://127.0.0.1:9".into(), pavilion: "pv".into(), job: "job_abc".into(), key: SigningKey::from_bytes(&[7u8; 32]),
+            let plain = Arc::new(Broker { private: vec![], packages: vec![], gate: "http://127.0.0.1:9".into(), pavilion: "pv".into(), job: "job_abc".into(), key: SigningKey::from_bytes(&[7u8; 32]),
                 grants: HashMap::new(), subnet: parse_subnet("127.0.0.0/8").unwrap(), http: crate::tls::client(), role: None, work: None, slot: None });
             let (port, task) = plain.serve().await.unwrap();
             let r = c.post(format!("http://127.0.0.1:{port}/CLAUDE_SLOT/api.anthropic.com/v1/messages")).body("{}").send().await.unwrap();
@@ -1434,7 +1654,7 @@ mod tests {
                 let mut door = crate::accounts::door(&id).unwrap();
                 assert!(door.api_key && door.upstream == format!("https://{host}"), "{harness}");
                 door.upstream = format!("http://127.0.0.1:{up_port}");
-                let broker = Arc::new(Broker { packages: vec![], gate: "http://127.0.0.1:9".into(), pavilion: "pv".into(), job: "job_k".into(), key: SigningKey::from_bytes(&[7u8; 32]),
+                let broker = Arc::new(Broker { private: vec![], packages: vec![], gate: "http://127.0.0.1:9".into(), pavilion: "pv".into(), job: "job_k".into(), key: SigningKey::from_bytes(&[7u8; 32]),
                     grants: HashMap::new(), subnet: parse_subnet("127.0.0.0/8").unwrap(), http: crate::tls::client(), role: None, work: None, slot: Some(Arc::new(door)) });
                 let (port, task) = broker.serve().await.unwrap();
                 let base = format!("http://127.0.0.1:{port}/{secret}/{host}");
@@ -1503,7 +1723,7 @@ mod tests {
             crate::accounts::set_budget("job_budget", crate::accounts::Budget { turn: Some(1000), day: None });
             let mut door = crate::accounts::door_for(&id, "job_budget").unwrap();
             door.upstream = format!("http://127.0.0.1:{up_port}");
-            let broker = Arc::new(Broker { packages: vec![], gate: "http://127.0.0.1:9".into(), pavilion: "pv".into(), job: "job_budget".into(), key: SigningKey::from_bytes(&[7u8; 32]),
+            let broker = Arc::new(Broker { private: vec![], packages: vec![], gate: "http://127.0.0.1:9".into(), pavilion: "pv".into(), job: "job_budget".into(), key: SigningKey::from_bytes(&[7u8; 32]),
                 grants: HashMap::new(), subnet: parse_subnet("127.0.0.0/8").unwrap(), http: crate::tls::client(), role: None, work: None, slot: Some(Arc::new(door)) });
             let (port, task) = broker.serve().await.unwrap();
             let c = crate::tls::client();
@@ -1575,7 +1795,7 @@ mod tests {
         (port, seen)
     }
     fn slot_broker(door: crate::accounts::SlotDoor, job: &str) -> Arc<Broker> {
-        Arc::new(Broker { packages: vec![], gate: "http://127.0.0.1:9".into(), pavilion: "pv".into(), job: job.into(), key: SigningKey::from_bytes(&[7u8; 32]),
+        Arc::new(Broker { private: vec![], packages: vec![], gate: "http://127.0.0.1:9".into(), pavilion: "pv".into(), job: job.into(), key: SigningKey::from_bytes(&[7u8; 32]),
             grants: HashMap::new(), subnet: parse_subnet("127.0.0.0/8").unwrap(), http: crate::tls::client(), role: None, work: None, slot: Some(Arc::new(door)) })
     }
 
@@ -1703,5 +1923,28 @@ mod tests {
             task.abort();
             *crate::slot_auth::TEST_TOKEN_URL.lock().unwrap() = None;
         }));
+    }
+
+    #[tokio::test]
+    async fn one_jobs_requests_hold_only_so_much_memory() {
+        let part = || Full::new(Bytes::from(vec![7u8; 32 << 20]));
+        let mut held = vec![];
+        for _ in 0..8 { held.push(held_body("job_mem", part(), 32 << 20).await.unwrap()); }
+        assert!(held_body("job_mem", part(), 32 << 20).await.is_err(), "256 MB is the most");
+        assert_eq!(held_body("job_other", Full::new(Bytes::from_static(b"hi")), 10).await.unwrap(), "hi"); // each job its own
+        held.pop();
+        assert!(held_body("job_mem", part(), 32 << 20).await.is_ok(), "let go when its bytes are dropped");
+        drop(held);
+        assert!(!HELD.lock().unwrap().as_ref().unwrap().contains_key("job_mem"));
+        assert!(held_body("job_mem", Full::new(Bytes::from_static(b"too long")), 3).await.is_err());
+    }
+
+    #[test]
+    fn only_a_missing_address_is_not_ours() {
+        use std::io::{Error, ErrorKind};
+        assert!(!holds(Err(Error::from(ErrorKind::AddrNotAvailable))));
+        assert!(holds(Ok(())) && holds(Err(Error::from_raw_os_error(24))), "24: too many open files");
+        assert!(parse_subnet("10.89.1.0/33").is_none() && parse_subnet("10.89.1.0/4000000000").is_none());
+        assert_eq!(parse_subnet("10.89.1.0/32"), Some((0x0a590100, u32::MAX)));
     }
 }

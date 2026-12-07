@@ -11,6 +11,9 @@
 # For a release (scripts/release-node.sh): NODE_BIN=<a universal pavilion-node built elsewhere> skips cargo, UNIVERSAL=1
 # builds the helper for both Apple Silicon and Intel, and VERSION=<x.y.z> goes into Info.plist.
 #
+# For tests only: SETUP_TEST=1 builds the window with its test switches and every app with a test identifier
+# (com.cloudpavilion.test.…), so nothing on this Mac mistakes it for the installed node. Never signed with a Developer ID.
+#
 # Signing: ad hoc (`-`) unless SIGN_IDENTITY names a Developer ID (then with a secure timestamp, which notarization needs). macOS remembers permissions for an ad-hoc signed app
 # by its exact build, so after a rebuild it asks again. A Developer ID keeps them across builds.
 set -euo pipefail
@@ -29,6 +32,8 @@ OUT=${OUT:-$TARGET_DIR/app}
 SIGN=${SIGN_IDENTITY:--}
 APP="$OUT/Pavilion Node.app"
 mkdir -p "$OUT"
+TEST=${SETUP_TEST:-0}
+[ "$TEST" = 1 ] && [ "$SIGN" != - ] && { echo "a test build is never signed with a Developer ID" >&2; exit 2; }
 
 if [ -n "${NODE_BIN:-}" ]; then
   echo "1/4 the node: $NODE_BIN"
@@ -71,6 +76,17 @@ done
 lipo -create -output "$OUT/pavilion-accounts" $(for a in $MON_ARCHS; do echo "$OUT/pavilion-accounts-$a"; done)
 for a in $MON_ARCHS; do rm -f "$OUT/pavilion-accounts-$a"; done
 
+# The window that installs and joins (macos/setup, docs/MAC-INSTALL.md): part of Pavilion Node itself, not an app of its
+# own. The firewall installer and its rules go into the program as text, so what runs as root is never read from a file.
+FW="$OUT/FirewallText.swift"
+printf 'enum FirewallText {\n    static let install = "%s"\n    static let rules = "%s"\n}\n' "$(base64 -i "$NODE_DIR/pf/install.sh" | tr -d '\n')" "$(base64 -i "$NODE_DIR/pf/pavilion.conf" | tr -d '\n')" > "$FW"
+for arch in $MON_ARCHS; do
+  CLANG_MODULE_CACHE_PATH="$CACHE" swiftc -O $([ "$TEST" = 1 ] && echo "-D DEBUG") -parse-as-library -swift-version 5 -target "$arch-apple-macos14" -module-cache-path "$CACHE" \
+    "$NODE_DIR"/macos/setup/*.swift "$FW" -o "$OUT/pavilion-setup-$arch"
+done
+lipo -create -output "$OUT/pavilion-setup" $(for a in $MON_ARCHS; do echo "$OUT/pavilion-setup-$a"; done)
+for a in $MON_ARCHS; do rm -f "$OUT/pavilion-setup-$a"; done
+
 # The macOS VM runner (macos/vmhost, docs/MACHINES.md §13c): Apple silicon only (macOS guests need it), its own
 # entitlement (com.apple.security.virtualization) and nothing else; and the guest program it runs inside each VM.
 if [ "$(uname -m)" = arm64 ]; then
@@ -91,6 +107,7 @@ fi
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 cp "$NODE_BIN" "$APP/Contents/MacOS/pavilion-node"
 cp "$OUT/pavilion-devices" "$APP/Contents/MacOS/pavilion-devices"
+cp "$OUT/pavilion-setup" "$APP/Contents/MacOS/pavilion-setup"
 [ -f "$OUT/pavilion-vmhost" ] && cp "$OUT/pavilion-vmhost" "$APP/Contents/MacOS/pavilion-vmhost"
 [ -f "$OUT/pavilion-vmguest" ] && cp "$OUT/pavilion-vmguest" "$APP/Contents/MacOS/pavilion-vmguest"
 MON="$APP/Contents/Helpers/Pavilion Monitor.app"
@@ -105,6 +122,15 @@ cp "$NODE_DIR/macos/accounts/Info.plist" "$ACC/Contents/Info.plist"
 if [ -n "${VERSION:-}" ]; then plutil -replace CFBundleShortVersionString -string "$VERSION" "$ACC/Contents/Info.plist"; plutil -replace CFBundleVersion -string "$VERSION" "$ACC/Contents/Info.plist"; fi
 printf 'APPL????' > "$ACC/Contents/PkgInfo"
 cp "$OUT/pavilion-accounts" "$ACC/Contents/MacOS/pavilion-accounts"
+# The icons (macos/icons/built, committed): Assets.car for macOS 26 and later, AppIcon.icns for 14 and 15.
+for x in "node|$APP" "monitor|$MON" "accounts|$ACC"; do mkdir -p "${x#*|}/Contents/Resources"; cp "$NODE_DIR/macos/icons/built/${x%%|*}"/* "${x#*|}/Contents/Resources/"; done
+NID=com.cloudpavilion.node
+if [ "$TEST" = 1 ]; then
+  NID=com.cloudpavilion.test.node
+  plutil -replace CFBundleIdentifier -string $NID "$APP/Contents/Info.plist"
+  plutil -replace CFBundleIdentifier -string com.cloudpavilion.test.monitor "$MON/Contents/Info.plist"
+  plutil -replace CFBundleIdentifier -string com.cloudpavilion.test.accounts "$ACC/Contents/Info.plist"
+fi
 # The firewall rule that keeps job VMs away from this Mac's services, so `pavilion-node exposure` can name it.
 mkdir -p "$APP/Contents/Resources/pf" && cp "$NODE_DIR/pf/install.sh" "$NODE_DIR/pf/pavilion.conf" "$APP/Contents/Resources/pf/"
 # The screen guest the node copies into its Linux sandboxes (screen-guest/, docs/STREAMS.md step 2): from GUEST_DIR (the
@@ -124,12 +150,14 @@ TS=--timestamp=none; [ "$SIGN" = - ] || TS=--timestamp
 codesign --force --options runtime $TS --sign "$SIGN" "$MON"
 codesign --force --options runtime $TS --sign "$SIGN" "$ACC"
 codesign --force --options runtime $TS --entitlements "$ENT" --sign "$SIGN" --identifier com.cloudpavilion.node.devices "$APP/Contents/MacOS/pavilion-devices"
+# The window needs no entitlements either: it asks macOS for nothing but the password prompt of the firewall rule.
+codesign --force --options runtime $TS --sign "$SIGN" --identifier $NID.setup "$APP/Contents/MacOS/pavilion-setup"
 # The VM runner gets the virtualization entitlement and nothing else; the guest program runs in VMs and needs none.
 if [ -f "$APP/Contents/MacOS/pavilion-vmhost" ]; then
   codesign --force --options runtime $TS --entitlements "$NODE_DIR/macos/vmhost/vmhost.entitlements" --sign "$SIGN" --identifier com.cloudpavilion.node.vmhost "$APP/Contents/MacOS/pavilion-vmhost"
   codesign --force --options runtime $TS --sign "$SIGN" --identifier com.cloudpavilion.node.vmguest "$APP/Contents/MacOS/pavilion-vmguest"
 fi
-codesign --force --options runtime $TS --entitlements "$ENT" --sign "$SIGN" --identifier com.cloudpavilion.node "$APP/Contents/MacOS/pavilion-node"
+codesign --force --options runtime $TS --entitlements "$ENT" --sign "$SIGN" --identifier $NID "$APP/Contents/MacOS/pavilion-node"
 codesign --force --options runtime $TS --entitlements "$ENT" --sign "$SIGN" "$APP"
 codesign --verify --strict --verbose=1 "$APP"
 echo "Built $APP"

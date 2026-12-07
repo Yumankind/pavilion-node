@@ -1,6 +1,6 @@
 [package]
 name = "pavilion-node"
-version = "0.3.2"
+version = "0.4.0"
 edition = "2021"
 description = "Joins your own machine to a Cloud Pavilion: inventory, sandboxed jobs, a broker whose secrets are added by the Gate, and a resource guard."
 license = "Apache-2.0"
@@ -36,7 +36,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "proces
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots-no-provider", "json", "stream"] }
-hyper = { version = "1", features = ["server", "http1"] }
+# client: the broker's proxy form to a private destination (src/broker.rs), on a connection it opened itself.
+hyper = { version = "1", features = ["server", "http1", "client"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 bytes = "1"
@@ -57,6 +58,9 @@ md-5 = "0.10"
 zeroize = "1"
 # Direct WebRTC to a viewer (docs/STREAMS.md §2a, step 6b): the one WebRTC library we use rather than write. Its
 # RustCrypto backend does DTLS in Rust; dimpl still builds aws-lc for making the DTLS certificate (rcgen).
+# The usual web roots beside a company CA from the ceiling (src/proxy.rs, docs/PRIVATE-NETWORKS.md phase 1); already in
+# Cargo.lock through reqwest. Also the network check in src/tls.rs (ignored by default).
+webpki-roots = "1"
 str0m = { version = "0.26", default-features = false, features = ["rust-crypto"] }
 
 # Bluetooth LE for device actions (docs/DEVICES.md §4): CoreBluetooth on macOS, WinRT on Windows. Not on Linux yet
@@ -68,14 +72,12 @@ uuid = "1"
 # Windows: memory, disk and process checks straight from the Windows API (already in Cargo.lock through tokio).
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62.2", features = ["Media_Capture", "Media_MediaProperties", "Devices_Enumeration", "Devices_Geolocation", "Graphics_Imaging", "Storage", "Storage_Streams", "Foundation", "Media_SpeechSynthesis", "Media_Playback", "Media_Core", "Security_Credentials_UI", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_System_WinRT"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Console", "Win32_System_Pipes"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Console", "Win32_System_Pipes", "Win32_System_Com", "Win32_UI_Shell"] }
 
 # Tests only: the simulated Chromecast's self-signed certificate is made in the test (docs/LAUNCH.md §5), with rcgen,
 # already in Cargo.lock through dimpl; the ring backend, already in the tree, so the test build adds no C library.
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
-# The network check in src/tls.rs (ignored by default) trusts the usual web roots; already in Cargo.lock via reqwest.
-webpki-roots = "1"
 
 [profile.dev]
 debug = false

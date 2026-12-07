@@ -191,7 +191,25 @@ mod win {
 
     /// The local ceiling must be owned by Administrators or SYSTEM, so a program running as this user can't have
     /// written it (ceiling.rs). node/windows/ceiling.ps1 makes the folder and file that way.
-    pub fn admin_owned(p: &Path) -> std::result::Result<(), String> {
+    /// Its folder too: whoever owns the folder can put another file in its place, or none.
+    pub fn admin_owned(p: &Path) -> std::result::Result<(), String> { owned_by_admins(p)?; p.parent().map_or(Ok(()), owned_by_admins) }
+
+    /// `C:\ProgramData` as Windows itself says it. The `ProgramData` variable can be set by anything that runs as this user,
+    /// and would point the node at another ceiling, or none.
+    pub fn program_data() -> PathBuf {
+        use windows_sys::Win32::System::Com::CoTaskMemFree;
+        use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramData, SHGetKnownFolderPath};
+        let mut w: *mut u16 = std::ptr::null_mut();
+        // SAFETY: on success `w` is a string ending in 0, read up to there and then freed (freed after a failure too, as documented).
+        unsafe {
+            let ok = SHGetKnownFolderPath(&FOLDERID_ProgramData, 0, std::ptr::null_mut(), &mut w) == 0 && !w.is_null();
+            let dir = ok.then(|| { let n = (0..).take_while(|i| *w.add(*i) != 0).count(); PathBuf::from(String::from_utf16_lossy(std::slice::from_raw_parts(w, n))) });
+            CoTaskMemFree(w as _);
+            dir.unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+        }
+    }
+
+    fn owned_by_admins(p: &Path) -> std::result::Result<(), String> {
         use windows_sys::Win32::Foundation::LocalFree;
         use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
         use windows_sys::Win32::Security::{IsWellKnownSid, WinBuiltinAdministratorsSid, WinLocalSystemSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID};

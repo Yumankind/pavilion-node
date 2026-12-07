@@ -310,7 +310,7 @@ impl Vm {
             developer_dir: if img.xcode_shared { Some(format!("{SHARED_XCODE}/Contents/Developer")) } else { img.developer_dir.clone() } };
         // This job's broker: its grants only, on a socket only the node's user can open.
         // No package door in a macOS VM yet (SwiftPM/CocoaPods through it is an open question, HANDOFF ios-e2e).
-        let b = Arc::new(Broker { packages: vec![], gate: s.gate.into(), pavilion: s.pavilion.into(), job: job.clone(), key: s.key, grants: s.grants, subnet: (0, u32::MAX),
+        let b = Arc::new(Broker { private: vec![], packages: vec![], gate: s.gate.into(), pavilion: s.pavilion.into(), job: job.clone(), key: s.key, grants: s.grants, subnet: (0, u32::MAX),
             http: crate::tls::builder().redirect(reqwest::redirect::Policy::none()).build()?, role: None, work: None,
             slot: s.slot.as_deref().and_then(|sl| crate::accounts::door_for(sl, &job)).map(Arc::new) });
         vm.broker = Some(b.serve_unix(&broker_sock).await?);

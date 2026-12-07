@@ -94,7 +94,8 @@ pub fn cli(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 /// What the inventory says, so the Gate doesn't ask for what this machine refuses. `v` is this protocol's version.
-pub fn report(cfg: &Value) -> Value { let c = ceiling(cfg); json!({ "v": 1, "on": c.on, "actions": c.actions }) }
+/// `live`: an emulator can be watched as a sealed stream (stream.rs, source `emulator`); older nodes have stills only.
+pub fn report(cfg: &Value) -> Value { let c = ceiling(cfg); json!({ "v": 1, "on": c.on, "actions": c.actions, "live": true }) }
 
 /* ================================================================ the message: checked before anything runs */
 
@@ -325,7 +326,8 @@ pub fn inspect_zip(b: &[u8]) -> Result<Archive, String> {
     if cd_off + cd_size > e as u64 { return bad("the directory is out of place"); }
     let (mut at, mut names, mut lower, mut total) = (cd_off as usize, vec![], std::collections::HashSet::new(), 0u64);
     for _ in 0..n {
-        if b.get(at..at + 4) != Some(&[0x50, 0x4b, 0x01, 0x02]) { return bad("a damaged directory entry"); }
+        // A whole entry's fixed part, so nothing below reads past the end (audit of 7 Dec 2026).
+        if at + 46 > b.len() || b[at..at + 4] != [0x50, 0x4b, 0x01, 0x02] { return bad("a damaged directory entry"); }
         let made_by = u16le(b, at + 4).unwrap();
         let (flags, method, csize, usize_, nlen, xlen, clen) = (u16le(b, at + 8).unwrap(), u16le(b, at + 10).unwrap(), u32le(b, at + 20).unwrap(), u32le(b, at + 24).unwrap(), u16le(b, at + 28).unwrap() as usize, u16le(b, at + 30).unwrap() as usize, u16le(b, at + 32).unwrap() as usize);
         let (ext, local) = (u32le(b, at + 38).unwrap(), u32le(b, at + 42).unwrap() as usize);
@@ -714,7 +716,8 @@ static WATCHED: std::sync::Mutex<Option<(std::collections::HashMap<String, std::
 /// The answer to a `still.lease` naming an emulator (`device`): a `still.frame`, a `still.none` with why, or nothing
 /// when asked again sooner than every 2 s. Never the host's own screen: only the emulator's, through adb.
 pub async fn emulator_still(v: &Value) -> Option<Value> {
-    let lease = v["lease"].as_str().filter(|s| (1..=40).contains(&s.len()))?.to_string();
+    // A signature made for a sealed stream (`str_`) can't be turned into pictures the Gate reads.
+    let lease = v["lease"].as_str().filter(|s| (1..=40).contains(&s.len()) && !s.starts_with("str_"))?.to_string();
     let agent = v["agent"].as_str().filter(|s| (1..=80).contains(&s.len()))?.to_string();
     let none = |why: &str| json!({ "t": "still.none", "lease": lease, "agent": agent, "why": why });
     let st = match crate::state::load() { Ok(s) => s, Err(_) => return Some(none("this machine couldn't read its own state")) };
@@ -722,6 +725,7 @@ pub async fn emulator_still(v: &Value) -> Option<Value> {
     let c = ceiling(&crate::state::config());
     if !c.on || !c.actions.iter().any(|a| a == "screenshot") { return Some(none("this machine's owner switched off screenshots of its simulators and emulators")); }
     if crate::state::paused() { return Some(none("this machine's owner paused the node")); }
+    if crate::viewer::signed_only() { return Some(none(crate::viewer::NOT_SEALED)); }
     if crate::orders::Policy::now(&st).required("sim") { return Some(none("this machine takes simulator actions only when a member signed them, and watching isn't signed yet")); }
     let side = |k: &str, d: u32| v[k].as_u64().map_or(d, |x| x.clamp(16, crate::screen::MAX_SIDE as u64) as u32);
     let (mw, mh) = (side("max_w", 640), side("max_h", 400));
@@ -747,8 +751,35 @@ pub async fn emulator_still(v: &Value) -> Option<Value> {
     })
 }
 
-/// adb's raw screen of the emulator → fit → JPEG under 160 kB. Its AVD name and serial never leave in an error.
+/// An emulator's stream (docs/APP-BUILDS.md §7), allowed as a still's lease is: the pavilion's signature over this stream
+/// and device, and the machine's simulator switch, read again before each picture.
+pub fn stream_device(v: &Value) -> Result<String, String> {
+    let st = crate::state::load().map_err(|_| "this machine couldn't read its own state")?;
+    let ask = json!({ "lease": v["stream"], "device": v["source"]["device"], "watch": v["source"]["watch"] });
+    let device = check_watch(&ask, &st.pavilion_key, &st.pavilion, &st.machine, now_ms())?;
+    watchable().map(|()| device)
+}
+fn watchable() -> Result<(), String> {
+    if crate::state::paused() { return Err("this machine's owner paused the node".into()); }
+    let c = ceiling(&crate::state::config());
+    if c.on && c.actions.iter().any(|a| a == "screenshot") { Ok(()) } else { Err("this machine's owner switched off screenshots of its simulators and emulators".into()) }
+}
+/// One picture for that stream, shrunk to fit 720 × 1280.
+pub async fn stream_picture(device: &str) -> Result<crate::screen::Picture, String> {
+    watchable()?;
+    emulator_picture(device, 720, 1280).await
+}
+
+/// adb's raw screen of the emulator → fit → JPEG under 160 kB.
 async fn emulator_capture(device: &str, mw: u32, mh: u32) -> Result<Vec<u8>, String> {
+    let p = emulator_picture(device, mw, mh).await?;
+    tokio::task::spawn_blocking(move || {
+        for q in [80, 65, 50, 35, 20] { let j = crate::screen::jpeg(&p, q); if j.len() <= crate::screen::MAX_BYTES { return Ok(j); } }
+        Err("even at the lowest quality the picture is over 160 kB".to_string())
+    }).await.map_err(|e| e.to_string())?
+}
+/// adb's raw screen of the emulator, shrunk to fit. Its AVD name and serial never leave in an error.
+async fn emulator_picture(device: &str, mw: u32, mh: u32) -> Result<crate::screen::Picture, String> {
     let adb = crate::hardware::adb().ok_or("adb isn't here (Android SDK › platform-tools)")?.to_string_lossy().to_string();
     let avd = crate::hardware::avd_dirs().into_iter().map(|(n, _)| n).find(|n| avd_ok(n) && crate::hardware::avd_id(n) == device).ok_or("no emulator with that id here any more")?;
     let (a2, avd2) = (adb.clone(), avd.clone());
@@ -756,11 +787,7 @@ async fn emulator_capture(device: &str, mw: u32, mh: u32) -> Result<Vec<u8>, Str
         .filter(|s| crate::hardware::emulator_serial_ok(s)).ok_or("the emulator isn't running now")?;
     let raw = exec(&[adb, "-s".into(), serial.clone(), "exec-out".into(), "screencap".into()], 20, 4096 * 4096 * 4 + 16).await
         .map_err(|e| format!("the emulator's screen couldn't be read: {}", scrub(&e, &[&avd, &serial])))?;
-    tokio::task::spawn_blocking(move || {
-        let p = crate::screen::fit(&raw_screencap(&raw)?, mw, mh);
-        for q in [80, 65, 50, 35, 20] { let j = crate::screen::jpeg(&p, q); if j.len() <= crate::screen::MAX_BYTES { return Ok(j); } }
-        Err("even at the lowest quality the picture is over 160 kB".to_string())
-    }).await.map_err(|e| e.to_string())?
+    tokio::task::spawn_blocking(move || raw_screencap(&raw).map(|p| crate::screen::fit(&p, mw, mh))).await.map_err(|e| e.to_string())?
 }
 
 /// The context for one message, from what this node keeps.
@@ -780,25 +807,30 @@ mod tests {
     }
     fn all() -> Ceiling { ceiling(&json!({ "simulators": "on", "simulator_actions": ACTIONS })) }
 
+    #[tokio::test]
+    async fn a_streams_signature_is_never_a_stills_lease() {
+        assert!(emulator_still(&json!({ "lease": "str_0123456789abcdef0123", "agent": "emu:x" })).await.is_none());
+    }
+
     #[test]
     fn the_ceiling_is_off_until_the_owner_switches_it_on_and_strict_about_mistakes() {
         // Never switched on here (M7): off, saying the one command that switches them on.
         let never = ceiling(&json!({}));
         assert!(!never.on && never.problem.as_deref() == Some(OFF_UNTIL_ON));
         assert!(check(&env("boot", json!({})), "pav", "mch_a", 5_000, &never).unwrap_err().contains("pavilion-node sims on"));
-        assert_eq!(report(&json!({})), json!({ "v": 1, "on": false, "actions": [] }));
+        assert_eq!(report(&json!({})), json!({ "v": 1, "on": false, "actions": [], "live": true }));
         let on = json!({ "simulators": "on" });
         // Install and launch run an app on this Mac as its user: off until the owner lists them here.
         assert_eq!(ceiling(&on), Ceiling { on: true, actions: vec!["boot".into(), "shutdown".into(), "screenshot".into(), "open_url".into()], problem: None, local_urls: false });
         assert!(check(&env("install", json!({ "asset": "ast_0123456789abcdef01234567", "size": 10, "sha256": "a".repeat(64) })), "pav", "mch_a", 5_000, &ceiling(&on)).unwrap_err().contains("switched off"));
         assert!(check(&env("launch", json!({ "app": "com.example.app" })), "pav", "mch_a", 5_000, &ceiling(&on)).unwrap_err().contains("switched off"));
         assert_eq!(all().actions.len(), 6);
-        assert_eq!(report(&on), json!({ "v": 1, "on": true, "actions": DEFAULT_ACTIONS }));
+        assert_eq!(report(&on), json!({ "v": 1, "on": true, "actions": DEFAULT_ACTIONS, "live": true }));
         assert!(!ceiling(&json!({ "simulators": "off" })).on);
         assert!(!ceiling(&json!({ "simulators": "yes" })).on && ceiling(&json!({ "simulators": "yes" })).problem.is_some());
         assert_eq!(ceiling(&json!({ "simulators": "on", "simulator_actions": ["screenshot", "boot"] })).actions, vec!["screenshot", "boot"]);
         assert!(!ceiling(&json!({ "simulators": "on", "simulator_actions": ["screenshot", "rm"] })).on);
-        assert_eq!(report(&json!({ "simulators": "on", "simulator_actions": [] })), json!({ "v": 1, "on": false, "actions": [] }));
+        assert_eq!(report(&json!({ "simulators": "on", "simulator_actions": [] })), json!({ "v": 1, "on": false, "actions": [], "live": true }));
         assert!(ceiling(&json!({ "simulators": "on", "simulator_urls": "local" })).local_urls);
         assert!(!ceiling(&json!({ "simulators": "on", "simulator_urls": "lan" })).on);
     }
@@ -966,6 +998,20 @@ mod tests {
         let mut liar = zip(&[("Demo.app/Info.plist", b"x", 0o100644)]);
         liar[30] = b'X';
         assert!(inspect_zip(&liar).unwrap_err().contains("disagree"));
+        // A directory whose last entry says it is longer than the file: refused, where it used to stop the task (7 Dec 2026).
+        for cut_at in 0..46usize {
+            let mut b = zip(&[("Demo.app/Info.plist", b"x", 0o100644)]);
+            let end = b.len() - 22;
+            let cd = u32::from_le_bytes(b[end + 16..end + 20].try_into().unwrap()) as usize;
+            b[end + 8..end + 12].copy_from_slice(&[2, 0, 2, 0]);
+            // The second entry would start `cut_at` bytes before the end of the file, over a signature put there.
+            let want = b.len() + 4 - cut_at.min(4) - (cd + 46 + "Demo.app/Info.plist".len());
+            b[cd + 30..cd + 32].copy_from_slice(&(want as u16).to_le_bytes());
+            b[end + 20..end + 22].copy_from_slice(&(cut_at as u16).to_le_bytes());
+            b.extend_from_slice(&[0x50, 0x4b, 0x01, 0x02][..]);
+            b.extend(vec![0u8; cut_at]);
+            assert!(inspect_zip(&b).is_err(), "{cut_at}");
+        }
     }
 
     #[test]

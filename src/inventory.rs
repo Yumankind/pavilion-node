@@ -146,7 +146,9 @@ fn tools() -> Value {
     for (name, args) in [("claude", vec!["--version"]), ("codex", vec!["--version"]), ("gemini", vec!["--version"]), ("ollama", vec!["--version"]),
         ("ffmpeg", vec!["-version"]), ("git", vec!["--version"]), ("node", vec!["--version"]), ("python3", vec!["--version"]), ("docker", vec!["--version"]),
         ("brew", vec!["--version"]), ("comfy", vec!["--version"])] {
-        if let Some(s) = first_line(run(name, &args)) { v.insert(name.into(), Value::String(s.chars().take(120).collect())); }
+        // With a limit: the first record is sent before the Gate is read, so a tool that hangs would keep every job waiting
+        // (7 Dec 2026: a machine took no work for 3.5 minutes after connecting).
+        if let Some(s) = first_line(crate::probe::run(name, &args, 15, 64_000)) { v.insert(name.into(), Value::String(s.chars().take(120).collect())); }
     }
     Value::Object(v)
 }
@@ -156,6 +158,7 @@ fn tools() -> Value {
 /// (capabilities and context length; never its template, licence or tokenizer) and `/api/ps` (what is loaded now), and
 /// LM Studio's `/api/v1/models`, or `/api/v0/models` from an older LM Studio. Nothing pulls, loads or changes a model.
 pub async fn model_runtimes(b: &crate::relay::Bases) -> Value {
+    // `num_ctx`: how much the model's own file tells Ollama to read at once; null when it doesn't say.
     let c = crate::tls::builder().no_proxy().timeout(Duration::from_millis(1500)).build().unwrap_or_default();
     async fn get(c: &reqwest::Client, u: String) -> Option<Value> { c.get(u).send().await.ok()?.error_for_status().ok()?.json::<Value>().await.ok() }
     let mut out = json!({});
@@ -167,7 +170,7 @@ pub async fn model_runtimes(b: &crate::relay::Bases) -> Value {
             let r = async { c.post(format!("{}/api/show", b.ollama)).json(&json!({ "model": name })).send().await.ok()?.error_for_status().ok()?.json::<Value>().await.ok() }.await;
             if let Some(s) = r {
                 let info: serde_json::Map<String, Value> = s["model_info"].as_object().map(|o| o.iter().filter(|(k, _)| k.ends_with(".context_length") || *k == "general.architecture").map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
-                show.insert(name.to_string(), json!({ "capabilities": s["capabilities"], "details": s["details"], "model_info": info }));
+                show.insert(name.to_string(), json!({ "capabilities": s["capabilities"], "details": s["details"], "model_info": info, "num_ctx": num_ctx(s["parameters"].as_str().unwrap_or_default()), "remote_host": s["remote_host"] }));
             }
         }
         let tags: Vec<Value> = list.iter().map(|m| json!({ "name": m["name"], "model": m["model"], "size": m["size"], "details": m["details"] })).collect();
@@ -185,6 +188,42 @@ pub async fn model_runtimes(b: &crate::relay::Bases) -> Value {
     }
     out
 }
+/// `num_ctx` in the parameters `/api/show` answers (one `name value` per line), or null.
+fn num_ctx(parameters: &str) -> Value {
+    parameters.lines().filter_map(|l| { let mut w = l.split_whitespace(); (w.next()? == "num_ctx").then(|| w.next()?.parse::<u64>().ok()).flatten() }).next_back().map_or(Value::Null, Value::from)
+}
+
+/// Which local models are loaded, and how much each reads at once. One line, to tell when it changed.
+async fn loaded_models(b: &crate::relay::Bases) -> String {
+    let c = crate::tls::builder().no_proxy().timeout(Duration::from_millis(1500)).build().unwrap_or_default();
+    async fn get(c: &reqwest::Client, u: String) -> Value { async { c.get(u).send().await.ok()?.error_for_status().ok()?.json::<Value>().await.ok() }.await.unwrap_or_default() }
+    let mut v: Vec<String> = vec![];
+    for m in get(&c, format!("{}/api/ps", b.ollama)).await["models"].as_array().into_iter().flatten() { v.push(format!("{}={}", m["name"], m["context_length"])); }
+    for m in get(&c, format!("{}/api/v1/models", b.lmstudio)).await["models"].as_array().into_iter().flatten() {
+        for i in m["loaded_instances"].as_array().into_iter().flatten() { v.push(format!("{}={}", m["key"], i["config"]["context_length"])); }
+    }
+    v.sort();
+    v.join(" ")
+}
+
+/// Whether a local model was loaded, unloaded or set to another size since the last time this said so. It answers at
+/// once from the last look and starts the next one on its own task, so the link never waits for a model server.
+pub fn loaded_changed() -> bool {
+    use std::sync::{atomic::{AtomicBool, Ordering}, Mutex};
+    static LAST: Mutex<Option<String>> = Mutex::new(None);
+    static CHANGED: AtomicBool = AtomicBool::new(false);
+    static LOOKING: AtomicBool = AtomicBool::new(false);
+    if !LOOKING.swap(true, Ordering::SeqCst) {
+        tokio::spawn(async {
+            let now = loaded_models(&crate::relay::Bases::from_config(&crate::state::config())).await;
+            let was = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace(now.clone());
+            if was.is_some_and(|w| w != now) { CHANGED.store(true, Ordering::SeqCst); }
+            LOOKING.store(false, Ordering::SeqCst);
+        });
+    }
+    CHANGED.swap(false, Ordering::SeqCst)
+}
+
 /// The pavilion's inventory has room for this many models per runtime (gate `cleanInventory` keeps 128 KB in all).
 pub const MAX_LOCAL_MODELS: usize = 30;
 
@@ -213,7 +252,12 @@ fn capabilities(gpus: &Value, tools: &Value, models: &Value, sandboxes: &Value, 
     if tools.get("claude").is_some() { c.push("agent:claude-code".into()); }
     if tools.get("codex").is_some() { c.push("agent:codex".into()); }
     if tools.get("ffmpeg").is_some() { c.push("media:ffmpeg".into()); }
-    if agent_jobs { c.push("agent-jobs".into()); }
+    // `agent-jobs:scratch`: this node takes agent jobs with no repository (agent.rs `scratch`); the Gate sends one only then.
+    if agent_jobs { c.push("agent-jobs".into()); c.push("agent-jobs:scratch".into());
+        // `agent-jobs:merge`: two runs of one task may push its branch at once (agent.rs, the rescue branch).
+        c.push("agent-jobs:merge".into()); }
+    // `jobs:keep`: the files of a job without a repository go back to the pavilion (keep.rs).
+    if c.iter().any(|x| x.starts_with("sandbox:")) { c.push("jobs:keep".into()); }
     for h in agent_harnesses { c.push(format!("agent-jobs:{h}")); }
     c.sort(); c.dedup(); c
 }
@@ -253,7 +297,7 @@ pub async fn collect() -> Value {
     // jobs: kinds allowing `remote`. The pavilion also needs the owner's switch; this says only that the node can.
     if agent.is_some() && !cfg!(windows) && crate::ceiling::load_jobs().is_ok_and(|j| j.allows_kind("remote").is_ok()) { caps.push("remote-jobs".into()); }
     caps.sort(); caps.dedup();
-    json!({
+    let mut v = json!({
         "os": os(), "cpu": cpu(),
         "memory_mib": s.mem_total_mib,
         "disk": { "free_mib": s.disk_free_mib, "total_mib": s.disk_total_mib },
@@ -303,7 +347,15 @@ pub async fn collect() -> Value {
         // H.264 for sandbox streams (openh264.rs, docs/STREAMS.md step 7): on or off, Cisco's version, why it can't be
         // used when it can't, and whether the console may switch it on here (the ceiling's `h264:` line).
         "h264": crate::openh264::state(),
-    })
+    });
+    // Whether it was installed supervised (ceiling.rs, MACHINE-ACCESS.md §14). The Gate keeps what was said at the join.
+    v["supervised"] = json!(crate::ceiling::supervised());
+    // Private destinations (private_net.rs, docs/PRIVATE-NETWORKS.md): the host:port pairs this computer's ceiling lists
+    // (names and ports only), whether each answered a TCP connect (checked on change and hourly), the relay switch, and
+    // how this node reaches the pavilion (direct or through a proxy; never a password). Set after the macro, which is at
+    // its recursion limit.
+    v["private_network"] = crate::private_net::inventory().await;
+    v
 }
 
 /// `pavilion-node inventory [software|lan]`: exactly what goes to the pavilion. Nothing is sent from here.
@@ -364,6 +416,11 @@ mod tests {
         assert_eq!(r["ollama"]["show"]["qwen3:8b"]["model_info"], json!({ "general.architecture": "qwen3", "qwen3.context_length": 40960 }));
         assert_eq!(r["ollama"]["show"]["llava:7b"]["capabilities"], json!(["completion", "vision"]));
         assert_eq!(r["ollama"]["ps"]["models"][0]["name"], "qwen3:8b");
+        assert_eq!(r["ollama"]["show"]["qwen3:8b"]["num_ctx"], 65536);
+        assert!(r["ollama"]["show"]["llava:7b"]["num_ctx"].is_null());
+        assert_eq!(num_ctx("stop \"<|end|>\"\nnum_ctx    32768\ntemperature 0.6"), 32768);
+        assert!(num_ctx("").is_null() && num_ctx("num_ctx lots").is_null());
+        assert_eq!(loaded_models(&Bases { ollama: ollama.clone(), lmstudio: "http://127.0.0.1:9".into() }).await, "\"qwen3:8b\"=4096");
         let text = r.to_string();
         assert!(!text.contains("tokenizer") && !text.contains("modelfile") && !text.contains("license") && text.len() < 4000, "{}", text.len());
         assert_eq!(r["lmstudio"]["v1"]["models"][0]["capabilities"]["trained_for_tool_use"], true);

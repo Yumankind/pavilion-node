@@ -187,8 +187,10 @@ pub fn cidr((net, mask): (u32, u32)) -> String { format!("{}/{}", Ipv4Addr::from
 
 /// The same reachability check as the sandbox probe, run in the distro itself (as its user, then as root).
 pub fn probe_script(targets: &[Ipv4Addr], ports: &[u16]) -> String {
-    format!("for h in {}; do for p in {}; do (timeout 2 nc -w 1 $h $p </dev/null >/dev/null 2>&1 && echo OPEN $h:$p) & done; done; wait; true",
-        targets.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(" "), ports.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(" "))
+    let round = (targets.len() * ports.len() / 40).max(150);
+    format!("for t in nc timeout; do command -v $t >/dev/null || {{ echo \"no $t in the distro\" >&2; exit 3; }}; done; n=0; \
+        for h in {}; do for p in {}; do (timeout 2 nc -w 1 $h $p </dev/null >/dev/null 2>&1 && echo OPEN $h:$p) & n=$((n+1)); [ $((n % {round})) -ne 0 ] || wait; done; done; wait; echo {}",
+        targets.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(" "), ports.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(" "), crate::sandbox::PROBE_DONE)
 }
 
 /// wsl.exe prints its own messages in UTF-16 (unless WSL_UTF8=1, which older versions ignore); Linux programs' output is UTF-8.
@@ -344,11 +346,12 @@ mod win {
     /// What `user` in the distro (outside any container) reaches on Windows' addresses. DNS (53) stays open to WSL
     /// (install.ps1; WSL resolves names through Windows), so it isn't tried.
     pub async fn probe(user: &str, targets: &[Ipv4Addr], ports: &[u16]) -> Result<Vec<String>> {
-        if targets.is_empty() { return Ok(vec![]); }
+        // Windows always has an address WSL reaches it on: none listed means PowerShell gave no answer, not that all is closed.
+        if targets.is_empty() { return Err(anyhow!("couldn't list this PC's addresses, so the firewall rules couldn't be checked")); }
         let ports: Vec<u16> = ports.iter().copied().filter(|p| *p != 53).collect();
         let run = tokio_cmd(user, &["/bin/sh".into(), "-c".into(), probe_script(targets, &ports)]).stdin(std::process::Stdio::null()).kill_on_drop(true).output();
         let out = tokio::time::timeout(Duration::from_secs(120), run).await.map_err(|_| anyhow!("the WSL exposure probe timed out"))??;
-        Ok(decode(&out.stdout).lines().filter_map(|l| l.strip_prefix("OPEN ")).map(String::from).collect())
+        crate::sandbox::probe_says(&decode(&out.stdout), &decode(&out.stderr))
     }
 
     /// Media on Windows: the Linux variants, in the distro; CUDA when WSL's GPU passthrough shows an NVIDIA GPU.
@@ -529,7 +532,7 @@ mod tests {
         assert_eq!(&a[4..], &["/home/pavilion/.pav-relay-47123.sock", "172.22.16.1:47123", "47123", "10.89.7.0/24"]);
         assert!(a[2].contains("range=\"$4\"") && a[2].contains("--rootless-netns") && !a[2].contains("47123"));
         let s = probe_script(&["172.22.16.1".parse().unwrap(), "192.168.1.20".parse().unwrap()], &[22, 445]);
-        assert!(s.starts_with("for h in 172.22.16.1 192.168.1.20; do for p in 22 445; do"));
+        assert!(s.contains("for h in 172.22.16.1 192.168.1.20; do for p in 22 445; do") && s.ends_with("wait; echo PROBE DONE"));
     }
 
     #[test]

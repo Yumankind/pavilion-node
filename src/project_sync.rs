@@ -165,6 +165,10 @@ async fn down(c: &Client, o: &Opts, root: &Path, rel: &str, e: &Ent, version: Op
     fetch_to(c, &o.project, rel, version, &dest, &e.sha256, e.mode).await?;
     Ok(dest)
 }
+/// Nothing is at this path, for sure: an error that says anything else isn't a deletion.
+fn is_gone(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_err_and(|e| matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory))
+}
 /// Removes the folder's file at `rel` if it is still what the round saw, and the folders it leaves empty.
 fn remove(root: &Path, rel: &str, had: Option<&Local>) -> Result<()> {
     let dest = local_path(root, rel)?;
@@ -201,7 +205,9 @@ pub async fn round(c: &Client, o: &Opts, root: &Path, st: &mut SyncState, state_
     for p in local.keys().chain(remote.keys().filter(|p| !local.contains_key(*p))) { *folded.entry(p.to_lowercase()).or_default() += 1; }
     let skip = |p: &str| -> bool {
         if sync_skips(p, &rules) || folded.get(&p.to_lowercase()).copied().unwrap_or(0) > 1 { return true; }
-        match local_path(root, p) { Err(_) => true, Ok(d) => std::fs::symlink_metadata(&d).map(|m| !m.file_type().is_file()).unwrap_or(false) }
+        // Asked only of paths the scan didn't list: something is there all the same (a link, a folder, a file grown over
+        // 2 GB), or it can't be looked at, so it isn't deleted (audit of 7 Dec 2026).
+        match local_path(root, p) { Err(_) => true, Ok(d) => !is_gone(&d) }
     };
     let steps = plan(&st.base, &local, &remote, &skip, &o.copy_tag);
     // An emptied folder (a drive gone, a folder moved) is not a reason to empty the project.
@@ -344,9 +350,15 @@ enum Wake { Remote, Local, Timer, Stop }
 #[derive(Debug, PartialEq)]
 enum Head { Moved, Same, Busy(Duration), Failed(String) }
 
-async fn ask_head(c: &Client, path: &str, version: Option<u64>) -> (Head, Duration) {
+/// The Gate holds the ask for 25 s at most. Past this the connection is dead (the computer slept, the network changed),
+/// and nothing else would ever say so (audit of 7 Dec 2026).
+const HEAD_LIMIT: Duration = Duration::from_secs(60);
+
+async fn ask_head(c: &Client, path: &str, version: Option<u64>) -> (Head, Duration) { ask_head_within(c, path, version, HEAD_LIMIT).await }
+async fn ask_head_within(c: &Client, path: &str, version: Option<u64>, limit: Duration) -> (Head, Duration) {
     let t = Instant::now();
-    let h = match c.json_status(reqwest::Method::GET, path, None).await {
+    let answer = tokio::time::timeout(limit, c.json_status(reqwest::Method::GET, path, None)).await.unwrap_or_else(|_| Err(anyhow!("no answer in {} s", limit.as_secs())));
+    let h = match answer {
         // Too many syncs held on this project: the Gate says when to come back (`retry_after`, also the retry-after header).
         Ok((429, v)) => Head::Busy(Duration::from_secs(v["retry_after"].as_u64().unwrap_or(15).clamp(1, 300))),
         Ok((s, v)) if (200..300).contains(&s) && v.get("error").is_none() => if v["version"].as_u64() != version { Head::Moved } else { Head::Same },
@@ -402,19 +414,25 @@ async fn wait(c: &Client, o: &Opts, root: &Path, st: &mut SyncState, last: &Tree
 }
 
 /// Only one sync of a folder at a time: a lock file in the node's folder, with the process that holds it.
-struct Lock(PathBuf);
+/// On Windows the file is also kept open so that nobody else may delete it: that is how the next sync tells a running
+/// one from a crashed one, which used to block the folder's sync until someone deleted the file (audit of 7 Dec 2026).
+struct Lock(PathBuf, Option<std::fs::File>);
 impl Lock {
     fn take(path: PathBuf) -> Result<Lock> {
         use std::io::Write;
         for _ in 0..2 {
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(mut f) => { let _ = write!(f, "{}", std::process::id()); return Ok(Lock(path)); }
+            let mut o = std::fs::OpenOptions::new();
+            o.write(true).create_new(true);
+            #[cfg(windows)]
+            { use std::os::windows::fs::OpenOptionsExt; o.share_mode(1); } // others may read it, not write or delete it
+            match o.open(&path) {
+                Ok(mut f) => { let _ = write!(f, "{}", std::process::id()); let _ = f.flush(); return Ok(Lock(path, Some(f))); }
                 Err(_) => {
                     let pid: i32 = std::fs::read_to_string(&path).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
                     #[cfg(unix)]
                     let alive = pid > 0 && unsafe { libc::kill(pid, 0) } == 0;
                     #[cfg(not(unix))]
-                    let alive = pid > 0;
+                    let alive = path.exists() && std::fs::remove_file(&path).is_err();
                     if alive { bail!("another sync of this folder is running (process {pid}); stop it first"); }
                     let _ = std::fs::remove_file(&path); // a sync that ended without tidying up
                 }
@@ -423,7 +441,7 @@ impl Lock {
         Err(anyhow!("couldn't take {}", path.display()))
     }
 }
-impl Drop for Lock { fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); } }
+impl Drop for Lock { fn drop(&mut self) { drop(self.1.take()); let _ = std::fs::remove_file(&self.0); } }
 
 /// Where this folder's sync of this project and branch keeps its state.
 fn state_file(root: &Path, project: &str, branch: &str) -> PathBuf {
@@ -487,6 +505,33 @@ mod tests {
     fn e(s: &str) -> Ent { Ent { sha256: s.into(), mode: FILE } }
     fn t(xs: &[(&str, &str)]) -> Tree { xs.iter().map(|(p, s)| (p.to_string(), e(s))).collect() }
     const NO: &dyn Fn(&str) -> bool = &|_| false;
+
+    #[tokio::test]
+    async fn a_dead_connection_is_noticed() {
+        // Takes the connection and never answers, as one does after the computer slept.
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gate = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { let mut kept = vec![]; while let Ok((c, _)) = l.accept().await { kept.push(c); } });
+        let (h, _) = ask_head_within(&client(&gate), "/p/pv/x", Some(1), Duration::from_millis(200)).await;
+        assert!(matches!(h, Head::Failed(_)), "{h:?}");
+    }
+
+    #[test]
+    fn only_a_path_with_nothing_there_is_a_deletion() {
+        let d = std::env::temp_dir().join(format!("pav-gone-{}-{:x}", std::process::id(), rand::random::<u32>()));
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        std::fs::write(d.join("big"), b"x").unwrap();
+        assert!(is_gone(&d.join("no")) && is_gone(&d.join("no/deeper")));
+        assert!(!is_gone(&d.join("big")) && !is_gone(&d.join("sub")));
+        #[cfg(unix)]
+        if unsafe { libc::getuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(d.join("sub"), std::fs::Permissions::from_mode(0)).unwrap();
+            assert!(!is_gone(&d.join("sub/closed")));
+            std::fs::set_permissions(d.join("sub"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn three_way_per_file() {

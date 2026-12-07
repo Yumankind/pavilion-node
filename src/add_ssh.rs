@@ -84,15 +84,18 @@ pub struct Ssh {
 impl Ssh {
     pub fn new(dest: &str, port: Option<u16>) -> Result<Ssh> {
         if !dest_ok(dest) { bail!("{dest:?} isn't [user@]host"); }
-        let ctl = std::env::temp_dir().join(format!("pavilion-ssh-{}-{}", std::process::id(), rand_hex()));
-        std::fs::create_dir_all(&ctl)?;
+        // Made here and now, for this user only, under /tmp: a Mac's own temporary folder is so long that ssh refused
+        // the socket's path ("ControlPath too long", at most 103 bytes), so this never worked there (audit of 7 Dec 2026).
         #[cfg(unix)]
-        { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&ctl, std::fs::Permissions::from_mode(0o700))?; }
+        let ctl = { use std::os::unix::fs::DirBuilderExt; let d = PathBuf::from(format!("/tmp/pav-ssh-{}", rand_hex())); std::fs::DirBuilder::new().mode(0o700).create(&d)?; d };
+        #[cfg(not(unix))]
+        let ctl = PathBuf::new();
         Ok(Ssh { prog: ssh_program(), dest: dest.into(), port, ctl, env: vec![] })
     }
     fn args(&self, script: &str) -> Vec<String> {
-        let mut a: Vec<String> = vec!["-T".into(), "-o".into(), "ControlMaster=auto".into(), "-o".into(), format!("ControlPath={}/cm-%C", self.ctl.display()),
-            "-o".into(), "ControlPersist=120".into()];
+        let mut a: Vec<String> = vec!["-T".into()];
+        // Windows' ssh can't share a connection: it asks for the password at each step instead.
+        if cfg!(unix) { a.extend(["-o".into(), "ControlMaster=auto".into(), "-o".into(), format!("ControlPath={}/c", self.ctl.display()), "-o".into(), "ControlPersist=120".into()]); }
         if let Some(p) = self.port { a.extend(["-p".into(), p.to_string()]); }
         a.extend(["--".into(), self.dest.clone(), format!("sh -c '{script}'")]);
         a
@@ -116,8 +119,9 @@ impl Ssh {
 }
 impl Drop for Ssh {
     fn drop(&mut self) {
+        if cfg!(not(unix)) { return; }
         // Closes the shared connection, then removes its folder.
-        let _ = Command::new(&self.prog).args(["-O", "exit", "-o"]).arg(format!("ControlPath={}/cm-%C", self.ctl.display())).arg("--").arg(&self.dest)
+        let _ = Command::new(&self.prog).args(["-O", "exit", "-o"]).arg(format!("ControlPath={}/c", self.ctl.display())).arg("--").arg(&self.dest)
             .envs(self.env.iter().map(|(k, v)| (k.as_str(), v.as_str()))).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
         let _ = std::fs::remove_dir_all(&self.ctl);
     }
@@ -229,6 +233,10 @@ mod tests {
         let ssh = mk();
         assert!(ssh.args("x").windows(2).any(|w| w[0] == "--" && w[1] == "bruno@server"), "-- ends ssh's options");
         assert!(ssh.args("x").windows(2).any(|w| w[0] == "-p" && w[1] == "2222"));
+        // ssh's socket path, with the 17 characters it adds while making it, fits in the 104 bytes macOS has for it.
+        let path = ssh.args("x").iter().find_map(|a| a.strip_prefix("ControlPath=").map(String::from)).unwrap();
+        assert!(path.len() + 17 < 104 && !path.contains('%'), "{path}");
+        assert_eq!(std::fs::metadata(&ssh.ctl).unwrap().permissions().mode() & 0o777, 0o700);
         let bin = b"#!/bin/sh\n[ \"$1\" = join ] || exit 9\ncat > \"$HOME/joined-with\"\n".to_vec();
         let link = format!("https://gate.example/m/acme/{}", "b".repeat(43));
         copy_and_join(&ssh, &bin, &link).unwrap();

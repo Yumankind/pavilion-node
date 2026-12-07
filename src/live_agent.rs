@@ -409,7 +409,7 @@ pub fn spec_for(start: &Start, s: &Settings) -> crate::sandbox::JobSpec {
         job: start.session.clone(), project: start.project.clone(), image: s.image.clone(), cmd: "exec pavilion-live-agent".into(), cpus: 2, memory_mib: MEMORY_MIB,
         timeout_s: start.budget_s + 180, grants: HashMap::new(),
         env: vec![("PAVILION_LIVE".into(), "{broker}/live".into()), ("PAVILION_LIVE_SESSION".into(), start.session.clone()), ("PAVILION_LIVE_MEDIA".into(), start.media.join(","))],
-        warm: None, slot: None, packages: vec![], rosetta: false,
+        warm: None, slot: None, packages: vec![], rosetta: false, private: vec![],
     }
 }
 

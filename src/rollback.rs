@@ -473,7 +473,10 @@ fn gate_reach() -> Reach {
     let Ok(st) = crate::state::load() else { return Reach::NotJoined };
     let Ok(u) = reqwest::Url::parse(&st.gate) else { return Reach::NotJoined };
     let (Some(host), Some(port)) = (u.host_str(), u.port_or_known_default()) else { return Reach::NotJoined };
-    let Ok(addrs) = (host, port).to_socket_addrs() else { return Reach::Down };
+    // Behind a company proxy (proxy.rs) the Gate is reached through it: the proxy answering is the network working.
+    let c = crate::proxy::conf();
+    let (host, port) = match c.for_target(u.scheme() == "https", host) { Some(p) => (p.host.clone(), p.port), None => (host.to_string(), port) };
+    let Ok(addrs) = (host.as_str(), port).to_socket_addrs() else { return Reach::Down };
     if addrs.into_iter().any(|a| std::net::TcpStream::connect_timeout(&a, std::time::Duration::from_secs(5)).is_ok()) { Reach::Up } else { Reach::Down }
 }
 

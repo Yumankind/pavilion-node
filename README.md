@@ -13,7 +13,11 @@ A single Rust binary; no Node.js on the host.
 
 ## Install
 
-macOS and Linux:
+**On a Mac** (from 0.4.0): download `pavilion-node-<version>-macos.dmg` from
+[Releases](https://github.com/Yumankind/pavilion-node/releases), open it and double-click **Pavilion Node**. It installs
+itself, asks for the code from **Machines › Add a machine**, and adds its firewall rule.
+
+In a terminal, macOS and Linux:
 
 ```bash
 curl -fsSL https://cloudpavilion.net/install.sh | sh
@@ -21,7 +25,7 @@ curl -fsSL https://cloudpavilion.net/install.sh | sh
 
 The script downloads this release from GitHub and checks every file against the SHA-256 written into the script
 itself before installing anything. On a Mac it installs **Pavilion Node.app** (signed with Developer ID and notarized
-by Apple) into `~/Applications` and links `pavilion-node` into `~/.local/bin`; on Linux it installs a static binary
+by Apple) where a copy already is, else into `~/Applications`, and links `pavilion-node` into `~/.local/bin`; on Linux it installs a static binary
 there. No `sudo`. Read it first if you like: <https://cloudpavilion.net/install.sh>.
 
 Or download a file from [Releases](https://github.com/Yumankind/pavilion-node/releases) yourself. Each release has

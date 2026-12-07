@@ -89,7 +89,7 @@ impl Level {
 /// anything else, or a word it doesn't know, is `notify`, with why.
 pub fn level() -> (Level, Option<String>) {
     let p = crate::ceiling::path();
-    let Ok(text) = std::fs::read_to_string(&p) else { return (Level::Notify, None) };
+    let Ok(text) = crate::ceiling::read(&p) else { return (Level::Notify, None) };
     let Some(v) = crate::orders::ceiling_line(&text, "updates") else { return (Level::Notify, None) };
     if let Err(why) = crate::ceiling::trusted(&p) { return (Level::Notify, Some(format!("{why}; updates stay at notify"))); }
     match Level::parse(&v) { Some(l) => (l, None), None => (Level::Notify, Some(format!("updates: {v:?} isn't notify, node-only, security-packages or all; updates stay at notify"))) }
@@ -245,7 +245,14 @@ pub fn status() -> Value {
 /// How many jobs the link runs now (link.rs sets it every 2 seconds): an update waits for none.
 static JOBS: AtomicUsize = AtomicUsize::new(0);
 pub fn set_jobs(n: usize) { JOBS.store(n, Ordering::Relaxed); }
-fn idle() -> bool { JOBS.load(Ordering::Relaxed) == 0 && crate::roles::memory_mib() == 0 && !crate::media::busy() }
+fn idle() -> bool { JOBS.load(Ordering::Relaxed) == 0 && crate::roles::memory_mib() == 0 && !crate::media::busy()
+    && crate::live_agent::memory_mib() == 0 && crate::relay::global().running() == 0 }
+/// Waits until nothing runs here, 24 hours at most, or until `until` (Unix seconds). Says whether that came.
+async fn wait_idle(until: u64, every: Duration) -> bool {
+    let end = now_s().saturating_add(86_400).min(until);
+    while !idle() { if now_s() >= end { return false; } tokio::time::sleep(every).await; }
+    true
+}
 
 /// The keys built into this binary. Development builds only may check against others (scripts/test-release-signing.sh
 /// sets PAVILION_RELEASE_KEYS and PAVILION_FRESHNESS_KEY); a release build trusts only ours.
@@ -315,11 +322,10 @@ async fn fetch_checked(platform: &str) -> Result<Release, String> {
 pub async fn binary_for(platform: &str) -> Result<(Version, Vec<u8>), String> {
     if !platform.starts_with("linux-") { return Err(format!("no single binary for {platform}")); }
     let r = fetch_checked(platform).await?;
-    let work = std::env::temp_dir().join(format!("pavilion-add-ssh-{}-{}", std::process::id(), now_s()));
-    let _ = std::fs::remove_dir_all(&work);
-    std::fs::create_dir_all(work.join("x")).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o700)); }
+    // In the node's own folder: in the shared /tmp another user of this computer could have had the folder ready first,
+    // and changed the program between its check and its copy to the server.
+    let work = state::make_dir().map_err(|e| e.to_string())?.join(format!("add-ssh-{}-{:08x}", std::process::id(), rand::random::<u32>()));
+    state::private_dir(&work.join("x")).map_err(|e| e.to_string())?;
     let res = (async {
         let archive = work.join(&r.name);
         download(&r, &archive).await?;
@@ -355,13 +361,27 @@ async fn download(r: &Release, to: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn run(cmd: &str, args: &[&std::ffi::OsStr]) -> Result<String, String> {
-    let o = std::process::Command::new(cmd).args(args).output().map_err(|e| format!("{cmd}: {e}"))?;
+fn run(cmd: &str, args: &[&std::ffi::OsStr]) -> Result<String, String> { run_within(cmd, args, Duration::from_secs(600)) }
+/// A program that doesn't end in `most` is ended: an update stuck on one would keep every later update from starting.
+fn run_within(cmd: &str, args: &[&std::ffi::OsStr], most: Duration) -> Result<String, String> {
+    use std::process::Stdio;
+    let mut child = std::process::Command::new(cmd).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("{cmd}: {e}"))?;
+    let (pid, over) = (child.id(), std::time::Instant::now() + most);
+    let read = |r: Option<Box<dyn std::io::Read + Send>>| std::thread::spawn(move || { let mut b = vec![]; if let Some(mut r) = r { let _ = std::io::Read::read_to_end(&mut r, &mut b); } b });
+    let (out, err) = (read(child.stdout.take().map(|s| Box::new(s) as _)), read(child.stderr.take().map(|s| Box::new(s) as _)));
+    let status = loop {
+        match child.try_wait().map_err(|e| format!("{cmd}: {e}"))? {
+            Some(s) => break s,
+            None if std::time::Instant::now() >= over => { let _ = child.kill(); let _ = child.wait(); return Err(format!("{cmd} (pid {pid}) gave no answer in {} s", most.as_secs())); }
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    let o = std::process::Output { status, stdout: out.join().unwrap_or_default(), stderr: err.join().unwrap_or_default() };
     if !o.status.success() { return Err(format!("{cmd} failed: {}", String::from_utf8_lossy(&o.stderr).trim().chars().take(300).collect::<String>())); }
     Ok(String::from_utf8_lossy(&o.stdout).to_string())
 }
 pub(crate) fn says_version(bin: &Path, v: Version) -> Result<(), String> {
-    let out = run(bin.to_str().ok_or("a path that isn't text")?, &["version".as_ref()])?;
+    let out = run_within(bin.to_str().ok_or("a path that isn't text")?, &["version".as_ref()], Duration::from_secs(60))?;
     if out.trim() != format!("pavilion-node {}", version_text(v)) { return Err(format!("the new binary says {:?}, not {}", out.trim(), version_text(v))); }
     Ok(())
 }
@@ -384,6 +404,8 @@ async fn install(r: &Release) -> Result<PathBuf, String> {
     { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o700)); }
     let archive = work.join(&r.name);
     download(r, &archive).await?;
+    // The download may have taken minutes, and a job may have started meanwhile: nothing is replaced under it.
+    if !wait_idle(r.expires_at, Duration::from_secs(10)).await { let _ = std::fs::remove_dir_all(&work); return Err("busy again since the download; trying again later".into()); }
     let x = work.join("x");
     let res = if cfg!(target_os = "macos") { install_app(r, &exe, &archive, &x) } else { install_binary(r, &exe, &archive, &x) };
     let _ = std::fs::remove_dir_all(&work);
@@ -392,7 +414,7 @@ async fn install(r: &Release) -> Result<PathBuf, String> {
 
 fn install_app(r: &Release, exe: &Path, archive: &Path, x: &Path) -> Result<PathBuf, String> {
     let app = app_of(exe).ok_or("this node isn't running from Pavilion Node.app, so it can't replace itself; re-run the install line")?;
-    run("ditto", &["-x".as_ref(), "-k".as_ref(), archive.as_os_str(), x.as_os_str()])?;
+    run("/usr/bin/ditto", &["-x".as_ref(), "-k".as_ref(), archive.as_os_str(), x.as_os_str()])?;
     let new_app = x.join("Pavilion Node.app");
     if !new_app.join("Contents/MacOS/pavilion-node").is_file() { return Err("the release has no Pavilion Node.app".into()); }
     // Next to the running app (same disk, so the swap is one step); the copy there is what is checked and swapped in, so
@@ -401,7 +423,7 @@ fn install_app(r: &Release, exe: &Path, archive: &Path, x: &Path) -> Result<Path
     let staged = parent.join(".Pavilion Node.app.new");
     let old = parent.join(".Pavilion Node.app.old");
     let _ = std::fs::remove_dir_all(&staged);
-    run("ditto", &[new_app.as_os_str(), staged.as_os_str()])?;
+    run("/usr/bin/ditto", &[new_app.as_os_str(), staged.as_os_str()])?;
     let checked = mac_signed(&staged).and_then(|_| says_version(&staged.join("Contents/MacOS/pavilion-node"), r.version));
     if let Err(e) = checked { let _ = std::fs::remove_dir_all(&staged); return Err(e); }
     // The app running now is kept, whole, in the state folder before anything changes (rollback.rs).
@@ -420,7 +442,7 @@ fn install_app(r: &Release, exe: &Path, archive: &Path, x: &Path) -> Result<Path
 /// plain --verify. The SHA-256 in the signed metadata already pins the archive; this is the second lock. The same check
 /// runs on a kept app before a rollback puts it back (rollback.rs).
 pub(crate) fn mac_signed(app: &Path) -> Result<(), String> {
-    run("codesign", &["--verify".as_ref(), "--deep".as_ref(), "--strict".as_ref(), format!("-R={}", MAC_REQUIREMENT).as_ref(), app.as_os_str()])
+    run("/usr/bin/codesign", &["--verify".as_ref(), "--deep".as_ref(), "--strict".as_ref(), format!("-R={}", MAC_REQUIREMENT).as_ref(), app.as_os_str()])
         .map(|_| ()).map_err(|e| format!("Pavilion Node.app isn't signed by Yumankind's Developer ID: {e}"))
 }
 
@@ -517,15 +539,14 @@ async fn look(apply: bool) {
         return;
     }
     // Only when nothing runs here: wait (up to a day, while the metadata is still good) for jobs to finish.
-    for _ in 0..288 {
-        if idle() || now_s() >= r.expires_at { break; }
-        tokio::time::sleep(Duration::from_secs(300)).await;
-    }
-    if !idle() { eprintln!("update: still busy after a day; trying again later"); return; }
+    if !wait_idle(r.expires_at, Duration::from_secs(60)).await && now_s() < r.expires_at { eprintln!("update: still busy after a day; trying again later"); return; }
     if now_s() >= r.expires_at { eprintln!("update: the release metadata expired while this machine was busy; looking again later"); return; }
     eprintln!("update: installing pavilion-node {} (signed, SHA-256 checked)", version_text(r.version));
     match install(&r).await {
-        Ok(bin) => { crate::media::kill_running(); let _ = crate::sandbox::sweep().await; restart(&bin) }
+        Ok(bin) => {
+            // A job that started while the files were swapped (a few seconds) finishes first.
+            if !wait_idle(u64::MAX, Duration::from_secs(2)).await { eprintln!("update: still busy a day after the new version was put in place; starting it now"); }
+            crate::media::kill_running(); let _ = crate::sandbox::sweep().await; restart(&bin) }
         Err(e) => { eprintln!("update: {e}"); set_status(json!({ "current": version_text(current()), "latest": version_text(r.version), "checked_at": now_s(), "error": e })); }
     }
 }
@@ -852,5 +873,15 @@ mod tests {
         assert_eq!(Level::parse("node-only"), Some(Level::NodeOnly));
         assert!(Level::NodeOnly > Level::Notify && Level::All > Level::SecurityPackages);
         assert_eq!(Level::parse("yes"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_hangs_does_not_hold_the_update() {
+        let t = std::time::Instant::now();
+        assert!(run_within("/bin/sleep", &["30".as_ref()], Duration::from_millis(200)).unwrap_err().contains("gave no answer"));
+        assert!(t.elapsed() < Duration::from_secs(5));
+        assert_eq!(run_within("/bin/sh", &["-c".as_ref(), "echo hi".as_ref()], Duration::from_secs(10)).unwrap(), "hi\n");
+        assert!(run_within("/bin/sh", &["-c".as_ref(), "echo no >&2; exit 2".as_ref()], Duration::from_secs(10)).unwrap_err().contains("no"));
     }
 }

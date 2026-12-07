@@ -157,13 +157,24 @@ pub fn make_private_dir(d: &Path) -> Result<()> {
     std::fs::create_dir_all(d)?;
     Ok(())
 }
-/// Removes a slot's folder, each file overwritten first.
+/// Removes a slot's folder, each file overwritten first. Links are removed, never followed (audit of 7 Dec 2026): a
+/// vendor's CLI may keep links to its own program in there, and what they point at isn't the slot's. The same for a
+/// file with a second name somewhere else (a hard link), and for anything that isn't a plain file (a pipe would hang).
 pub fn scrub(d: &Path) {
     fn walk(p: &Path) {
+        if !std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()) { return; }
         let Ok(rd) = std::fs::read_dir(p) else { return };
         for e in rd.flatten() {
             let q = e.path();
-            if q.is_dir() { walk(&q); } else if let Ok(m) = std::fs::metadata(&q) { let _ = std::fs::write(&q, vec![0u8; m.len() as usize]); }
+            let Ok(m) = std::fs::symlink_metadata(&q) else { continue };
+            #[cfg(unix)]
+            let alone = { use std::os::unix::fs::MetadataExt; m.nlink() == 1 };
+            #[cfg(not(unix))]
+            let alone = true;
+            if m.is_dir() { walk(&q); }
+            else if m.is_file() && alone {
+                if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(&q) { let _ = std::io::copy(&mut std::io::Read::take(std::io::repeat(0), m.len()), &mut f); let _ = f.sync_all(); }
+            }
         }
     }
     walk(d);
@@ -376,6 +387,23 @@ pub(crate) fn tests_jwt(exp_s: u64) -> String { fake_jwt(json!({ "exp": exp_s })
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn scrub_never_goes_through_a_link() {
+        let t = std::env::temp_dir().join(format!("pav-scrub-{}-{:x}", std::process::id(), rand::random::<u32>()));
+        let (slot, out) = (t.join("slot"), t.join("outside"));
+        std::fs::create_dir_all(slot.join("tmp")).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        for f in ["tool", "hard", "in-dir"] { std::fs::write(out.join(f), b"the person's own").unwrap(); }
+        std::fs::write(slot.join("auth.json"), b"secret").unwrap();
+        std::os::unix::fs::symlink(out.join("tool"), slot.join("tmp/codex")).unwrap();
+        std::os::unix::fs::symlink(&out, slot.join("tmp/dir")).unwrap();
+        std::fs::hard_link(out.join("hard"), slot.join("hard")).unwrap();
+        scrub(&slot);
+        assert!(!slot.exists());
+        for f in ["tool", "hard", "in-dir"] { assert_eq!(std::fs::read(out.join(f)).unwrap(), b"the person's own", "{f}"); }
+        let _ = std::fs::remove_dir_all(&t);
+    }
     use super::*;
 
     /// A person's own API key: its provider's model calls on its API host, never the plan's backend; shapes checked.

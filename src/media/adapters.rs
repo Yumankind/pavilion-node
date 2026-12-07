@@ -817,7 +817,7 @@ mod tests {
             p.also = vec!["mlx-community/gemma-3-12b-it-4bit".into()];
             let a = &Ltx2.steps(&p).unwrap()[0];
             assert!(a.contains(&"--prompt=-o /etc/x".to_string()) && a.contains(&"--no-sync".to_string()) && a.contains(&"--offline".to_string()));
-            assert_eq!(a[a.iter().position(|x| x == "--frames").unwrap() + 1], "49");
+            assert_eq!(a[a.iter().position(|x| x == "--frames").unwrap() + 1], "41"); // 2 s at 24 fps is 48: the 8k+1 below it
             assert_eq!(a[a.iter().position(|x| x == "--gemma").unwrap() + 1], "mlx-community/gemma-3-12b-it-4bit");
             assert_eq!(a[a.iter().position(|x| x == "--image").unwrap() + 2], "0");
             let w = &Wan22.steps(&p).unwrap()[0];

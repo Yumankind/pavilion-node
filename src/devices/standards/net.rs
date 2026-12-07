@@ -85,8 +85,8 @@ pub fn unix_time(s: &str) -> Option<u64> {
     let off = if offset == "Z" || offset.is_empty() { 0 } else {
         let sign = if offset.starts_with('-') { -1 } else { 1 };
         let o = offset[1..].replace(':', "");
-        if o.len() < 4 { return None; }
-        sign * (o[..2].parse::<i64>().ok()? * 3600 + o[2..4].parse::<i64>().ok()? * 60)
+        // `get`: a device may send anything here, and a cut inside a letter would stop the action without an answer.
+        sign * (o.get(..2)?.parse::<i64>().ok()? * 3600 + o.get(2..4)?.parse::<i64>().ok()? * 60)
     };
     // Days from civil (Howard Hinnant's algorithm).
     let y2 = if m <= 2 { y - 1 } else { y };
@@ -120,5 +120,7 @@ mod tests {
         assert_eq!(unix_time("2026-11-13T09:30:00.123456+00:00"), Some(1_794_562_200));
         assert_eq!(unix_time("2026-11-13T10:30:00+01:00"), Some(1_794_562_200));
         assert_eq!(unix_time("nonsense"), None);
+        assert_eq!(unix_time("2026-11-13T10:30:00+ééé"), None);
+        assert_eq!(unix_time("2026-11-13T10:30:00+1é1"), None);
     }
 }

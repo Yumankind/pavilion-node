@@ -9,6 +9,9 @@
 #   sudo node/pf/install.sh live       also install the live-session helper (docs/LIVE.md §11b), for the user who ran sudo
 #   sudo node/pf/install.sh live-remove
 set -eu
+# The system's own tools: run with sudo, the PATH may start with folders this user can write (Homebrew's).
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
 [ "$(id -u)" = 0 ] || { echo "run with sudo: sudo $0 $*"; exit 1; }
 HERE=$(cd "$(dirname "$0")" && pwd)
 ANCHOR_FILE=/etc/pf.anchors/cloudpavilion

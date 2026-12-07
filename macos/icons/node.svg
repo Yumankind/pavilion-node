@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>Pavilion Node: the mark (brand/mark.svg), a cloud roof on three pillars, the middle one awake</title>
+  <g transform="translate(89.6 22) scale(13.2)">
+    <g fill="#f5f3ee">
+      <path d="M10 31.5a9.5 9.5 0 0 1 9.2-9.5A13 13 0 0 1 44 19.6a9.2 9.2 0 0 1 10 9.1V31.5a2.5 2.5 0 0 1-2.5 2.5h-39A2.5 2.5 0 0 1 10 31.5Z"/>
+      <rect x="15" y="37.5" width="7" height="15" rx="2"/><rect x="42" y="37.5" width="7" height="15" rx="2"/>
+      <rect x="10" y="55" width="44" height="4" rx="2"/>
+    </g>
+    <rect x="28.5" y="37.5" width="7" height="15" rx="2" fill="#ff5a36"/>
+  </g>
+</svg>

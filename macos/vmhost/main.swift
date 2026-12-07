@@ -28,6 +28,9 @@ import AppKit
 #endif
 
 setvbuf(stdout, nil, _IOLBF, 0)
+// A write to a connection the other side has closed is an error here, not the end of this program and the job's VM with
+// it: the broker closes early when it refuses a call (audit of 7 Dec 2026).
+signal(SIGPIPE, SIG_IGN)
 
 func say(_ obj: [String: Any]) {
     if let d = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]), let s = String(data: d, encoding: .utf8) { print(s) }
@@ -274,7 +277,7 @@ case "run":
             Thread.detachNewThread {
                 while true {
                     let fd = accept(lfd, nil, nil)
-                    if fd < 0 { continue }
+                    if fd < 0 { usleep(100_000); continue }
                     q.async {
                         dev.connect(toPort: 1024) { r in
                             switch r {

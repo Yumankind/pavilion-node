@@ -87,6 +87,14 @@ pub fn read_vm_open(v: &Value) -> Option<(String, String, u64)> {
     Some((stream.into(), job.into(), v["until"].as_u64().unwrap_or(0)))
 }
 
+/// A stream of an Android emulator here (docs/APP-BUILDS.md §7): `source: {kind: "emulator", device, watch}`, `watch` the
+/// pavilion's signature over this stream and device (sims.rs `stream_device`). Watch only.
+pub fn read_emulator_open(v: &Value) -> Option<(String, u64)> {
+    if v["source"]["kind"] != "emulator" { return None; }
+    let mut x = v.clone(); x["source"] = json!({ "kind": "display" });
+    read_open(&x).map(|(stream, _, _, until)| (stream, until))
+}
+
 /// Whether the Gate lets this stream's viewer take control (it sends `input: true` only for an operator who may watch).
 pub fn input_allowed(v: &Value) -> bool { v["input"] == true }
 
@@ -145,6 +153,7 @@ pub async fn sources(v: &Value) -> Option<Value> {
         return none(problem.unwrap_or_else(|| format!("this computer's own screen is off: someone at it switches it on in {} (screen: watch: on)", crate::ceiling::path().display())));
     }
     if !cfg!(target_os = "macos") { return none("only a Mac's own screen can be watched for now".into()); }
+    if crate::viewer::signed_only() { return none(crate::viewer::NOT_SEALED.into()); } // windows' titles pass through the Gate
     match helper_sources().await {
         Ok(r) => Some(json!({ "t": "screen.sources", "id": id, "sources": clean_sources(&r) })),
         Err(e) => none(e),
@@ -255,6 +264,13 @@ pub async fn open(v: Value) {
         match r { Ok(why) => eprintln!("stream {stream}: ended ({why})"), Err(e) => eprintln!("stream {stream}: {e}") }
         return;
     }
+    if let Some((stream, until)) = read_emulator_open(&v) {
+        if OPEN.fetch_add(1, Ordering::SeqCst) >= MAX_STREAMS { OPEN.fetch_sub(1, Ordering::SeqCst); let _ = refuse(&stream, &format!("this machine already sends {MAX_STREAMS} streams")).await; return; }
+        let r = match crate::sims::stream_device(&v) { Ok(d) => serve(&stream, until, false, Start::Emulator(d)).await, Err(why) => { let _ = refuse(&stream, &why).await; Err(anyhow!(why)) } };
+        OPEN.fetch_sub(1, Ordering::SeqCst);
+        match r { Ok(why) => eprintln!("stream {stream}: ended ({why})"), Err(e) => eprintln!("stream {stream}: {e}") }
+        return;
+    }
     let Some((stream, agent, turn, until)) = read_open(&v) else { eprintln!("stream: a stream.open that isn't one"); return };
     if OPEN.fetch_add(1, Ordering::SeqCst) >= MAX_STREAMS {
         OPEN.fetch_sub(1, Ordering::SeqCst);
@@ -283,7 +299,7 @@ async fn connect_seats(stream: &str) -> Result<(Ws, bool)> {
     let mut req = ws_url.into_client_request()?;
     for (k, v) in crate::signing::signed_headers(&key, &host, "GET", &path, b"") { req.headers_mut().insert(k, v.parse()?); }
     req.headers_mut().insert(SEATS_HEADER, "1".parse()?);
-    let (ws, res) = tokio_tungstenite::connect_async(req).await.map_err(|e| anyhow!("connecting to the relay: {e}"))?;
+    let (ws, res) = tokio::time::timeout(Duration::from_secs(30), crate::proxy::connect_ws(req)).await.map_err(|_| anyhow!("connecting to the relay: no answer in 30 s"))?.map_err(|e| anyhow!("connecting to the relay: {e}"))?;
     let seats = res.headers().get(SEATS_HEADER).is_some_and(|v| v == "1");
     Ok((ws, seats))
 }
@@ -321,6 +337,16 @@ fn agree(stream: &str, viewer_pub: &str) -> Result<(Seat, String, String)> {
 pub fn must_ask(locked: bool, ask_first: bool, allowed: &std::collections::BTreeSet<u8>, seat: u8) -> bool { locked || (ask_first && !allowed.contains(&seat)) }
 /// Whether a viewer's input may be done: on `control: on`, only once the person at the Mac allowed that viewer.
 pub fn may_drive(ask_first: bool, allowed: &std::collections::BTreeSet<u8>, seat: u8) -> bool { !ask_first || allowed.contains(&seat) }
+
+/// A viewer left: what the person at the Mac allowed was allowed to them, not to whoever gets the seat's number next (a
+/// relay that lies could say "left" and come back with a key of its own). An ask still on the Mac's screen stays open for
+/// nobody (`NOBODY`), so its answer can't go to someone else either: the next to ask waits for a new one.
+pub fn seat_left(seat: u8, allowed: &mut std::collections::BTreeSet<u8>, asking: &mut Option<u8>) {
+    allowed.remove(&seat);
+    if *asking == Some(seat) { *asking = Some(NOBODY); }
+}
+/// Seats start at 1 (`seat_of`).
+const NOBODY: u8 = 0;
 
 /// Where a message goes: every seat, or (copied text, with seats on) only the seat with the hand.
 pub fn seats_for(kind: u8, seats_on: bool, all: &[u8], hand: Option<u8>) -> Vec<u8> {
@@ -369,7 +395,7 @@ fn helper_file() -> Option<std::path::PathBuf> { crate::devices::helper::helper_
 fn helper_file() -> Option<std::path::PathBuf> { None }
 
 /// Where a stream's pictures come from.
-enum Start { Sandbox(String), Host { helper: std::path::PathBuf, by: String, control: bool, ask: bool, window: Option<u32> }, MacVm(String), Camera(tokio::sync::watch::Receiver<Option<crate::devices::video::Frame>>) }
+enum Start { Sandbox(String), Host { helper: std::path::PathBuf, by: String, control: bool, ask: bool, window: Option<u32> }, MacVm(String), Emulator(String), Camera(tokio::sync::watch::Receiver<Option<crate::devices::video::Frame>>) }
 
 /// A live camera's stream (docs/DEVICES-PROTOCOL.md §24b, devices/video.rs): the session's pictures, whole JPEGs, watch
 /// only. The session already has the person's Allow; this only sends what its camera gives to the relay, sealed per seat.
@@ -382,32 +408,50 @@ async fn serve(stream: &str, until: u64, input: bool, start: Start) -> Result<St
     let (mut ws, on) = connect_seats(stream).await?;
 
     // The first viewer's key, then ours, signed.
-    let (first, viewer_pub, first_h264) = tokio::time::timeout(HELLO_WAIT, async {
+    let (first, hello) = tokio::time::timeout(HELLO_WAIT, async {
         while let Some(m) = ws.next().await {
             if let Message::Text(t) = m? {
                 let v: Value = serde_json::from_str(&t).unwrap_or_default();
-                if v["t"] == "hello" { if let Some(n) = seat_of(&v, on) { return Ok::<_, anyhow::Error>((n, v["pub"].as_str().unwrap_or_default().to_string(), says_h264(&v))); } }
+                if v["t"] == "hello" { if let Some(n) = seat_of(&v, on) { return Ok::<_, anyhow::Error>((n, v)); } }
                 if v["t"] == "end" { bail!("the relay ended it before the viewer came"); }
             }
         }
         bail!("the relay closed before the viewer came")
     }).await.map_err(|_| anyhow!("no viewer came"))??;
-    let (mut seat, my_pub, sig) = agree(stream, &viewer_pub)?;
-    seat.h264 = first_h264;
+    // Who it is, when their device says (viewer.rs): before the key, and before anything is captured. A camera's session
+    // already has the person's Allow here, and no screen.
+    let is_host = matches!(start, Start::Host { .. });
+    let is_screen = !matches!(start, Start::Camera(_));
+    let is_emulator = matches!(start, Start::Emulator(_));
+    let who = |v: &Value| if is_screen { crate::viewer::check_now(is_host, is_emulator, stream, v) } else { Ok(None) };
+    let proved = match who(&hello) {
+        Ok(p) => p,
+        Err(why) => {
+            let _ = ws.send(Message::text(json!({ "t": "none", "why": why.chars().take(300).collect::<String>() }).to_string())).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), ws.close(None)).await;
+            bail!("a viewer was refused: {why}");
+        }
+    };
+    let (mut seat, my_pub, sig) = agree(stream, hello["pub"].as_str().unwrap_or_default())?;
+    seat.h264 = says_h264(&hello);
     let mut seats: std::collections::BTreeMap<u8, Seat> = std::collections::BTreeMap::new();
     seats.insert(first, seat);
 
     // The screen: our guest program inside the sandbox when there is one for its kind of processor (only changed tiles
     // leave the sandbox), else the whole screen copied out and compared here (step 1). Input needs the guest.
-    let is_host = matches!(start, Start::Host { .. });
+    // The name on the Mac's sign: the one its key list has for a proved viewer, else the one the Gate said.
+    let mut start = start;
+    if let (Start::Host { by, .. }, Some(name)) = (&mut start, &proved) { *by = name.chars().filter(|c| !c.is_control()).take(80).collect(); }
     let host_by = if let Start::Host { by, .. } = &start { by.clone() } else { String::new() };
+    let mut refused: std::collections::BTreeSet<u8> = Default::default(); // told why once, then not heard until they leave
+    let mut names: std::collections::BTreeMap<u8, String> = proved.map(|n| (first, n)).into_iter().collect();
     let mut asking: Option<u8> = None; // a seat waiting for the Mac's Allow
     // This computer's own screen with `control: on`: each viewer waits for the person at the Mac to allow them before
     // their first input in this stream (M3, security audit 3 Dec 2026), whatever the relay says about the hand.
     let mut ask_first = matches!(start, Start::Host { ask: true, .. });
     let mut allowed: std::collections::BTreeSet<u8> = std::collections::BTreeSet::new();
     let started = match start { Start::Sandbox(name) => Source::start(&name, input).await, Start::Host { helper, by, control, window, .. } => Source::host(&helper, &by, control, seats_h264(&seats), window).await,
-        Start::MacVm(job) => Source::mac_vm(&job), Start::Camera(rx) => Ok(Source::Camera { rx, again: true }) };
+        Start::MacVm(job) => Source::mac_vm(&job), Start::Emulator(d) => Source::emulator(d).await, Start::Camera(rx) => Ok(Source::Camera { rx, again: true }) };
     let mut src = match started {
         Ok(s) => s,
         Err(e) => {
@@ -447,7 +491,12 @@ async fn serve(stream: &str, until: u64, input: bool, start: Start) -> Result<St
                         if v["t"] == "end" { return Ok(v["why"].as_str().unwrap_or("ended").chars().take(120).collect()); }
                         let Some(n) = seat_of(&v, on) else { continue };
                         // Another viewer arrives (seats): its own key, and the whole screen so it has a picture at once.
-                        if v["t"] == "hello" && on && !seats.contains_key(&n) && seats.len() < 32 {
+                        if v["t"] == "hello" && on && !seats.contains_key(&n) && !refused.contains(&n) && seats.len() < 32 {
+                            match who(&v) {
+                                Ok(Some(name)) => { names.insert(n, name); }
+                                Ok(None) => { names.remove(&n); }
+                                Err(why) => { refused.insert(n); tx.send(to_seat(n, json!({ "t": "end", "why": why.chars().take(300).collect::<String>() }))).await.context("sending")?; continue; }
+                            }
                             if let Ok((mut s, p, g)) = agree(stream, v["pub"].as_str().unwrap_or_default()) {
                                 s.h264 = says_h264(&v);
                                 seats.insert(n, s);
@@ -458,6 +507,7 @@ async fn serve(stream: &str, until: u64, input: bool, start: Start) -> Result<St
                         }
                         if v["t"] == "left" && on {
                             seats.remove(&n); rtc.remove(n);
+                            seat_left(n, &mut allowed, &mut asking); refused.remove(&n);
                             src.set_h264(seats_h264(&seats)).await;
                             if hand == Some(n) { hand = None; if touched { touched = false; src.input(&["r".to_string()]).await; } }
                         }
@@ -482,7 +532,7 @@ async fn serve(stream: &str, until: u64, input: bool, start: Start) -> Result<St
                         // The hand went back (or was taken away): nothing stays pressed in the sandbox.
                         // Locked at the Mac: control waits for its person's Allow (none until they answer).
                         if v["t"] == "hand" && v["on"] == true && is_host && hand.is_none() && must_ask(LOCKED.load(Ordering::SeqCst), ask_first, &allowed, n) {
-                            if asking.is_none() { asking = Some(n); src.ask_control(&host_by).await; }
+                            if asking.is_none() { asking = Some(n); src.ask_control(names.get(&n).map_or(if n == first { host_by.as_str() } else { "another viewer" }, |s| s.as_str())).await; }
                             tx.send(to_seat(n, json!({ "t": "hand_wait", "why": "waiting for the person at the Mac to allow it" }))).await.context("sending")?;
                             continue;
                         }
@@ -516,6 +566,8 @@ async fn serve(stream: &str, until: u64, input: bool, start: Start) -> Result<St
                 _ = screen_check.tick() => {
                     // Paused by the owner at this computer (M6): every stream ends, whatever it shows.
                     if crate::state::paused() { return Ok("this computer's owner paused pavilion-node".into()); }
+                    // `screens: signed` written since: a stream with a viewer who proved nothing ends (they may open it again, signed).
+                    if is_screen && crate::viewer::signed_only() && seats.keys().any(|n| !names.contains_key(n)) { return Ok("this computer now shows its screens only to signed devices".into()); }
                     if !is_host { continue; }
                     let (sc, _) = crate::ceiling::load_screen();
                     if !sc.watch { return Ok("its screen was switched off at the computer".into()); }
@@ -547,6 +599,8 @@ async fn serve(stream: &str, until: u64, input: bool, start: Start) -> Result<St
             // streams), paused it by using their own mouse or keys, or answered an ask.
             while let Some((kind, why)) = src.take_said() {
                 match kind {
+                    // The viewer it was asked for is gone: whatever the answer, nobody gets the hand from it.
+                    b'A' | b'D' if asking == Some(NOBODY) => { asking = None; src.say_hand(hand.is_some()).await; }
                     b'Y' => {
                         LOCKED.store(true, Ordering::SeqCst);
                         allowed.clear();
@@ -625,20 +679,79 @@ async fn guest_video(name: &str, arch: &str) -> bool {
 const COPY_MAX: usize = 64 * 1024;
 const MAX_GUEST_MSG: usize = 900 * 1024;
 
+/// Reads whole messages inside a `select!`. The stream's loop drops `Source::next` whenever something else happens first
+/// (a viewer's message, the 5 s check), often in the middle of a picture. What has come stays here and the next call
+/// goes on from it: read straight into a local buffer it was lost, and the stream ended on bytes that made no sense
+/// (found 7 Dec 2026 by the streams walk; since the 5 s check of 30 Nov).
+struct Whole<R> { r: R, buf: Vec<u8> }
+impl<R: tokio::io::AsyncRead + Unpin> Whole<R> {
+    fn new(r: R) -> Self { Whole { r, buf: Vec::new() } }
+    /// Waits until the first `n` bytes of the message are here (the caller checked `n`), never reading past them.
+    /// A message that has begun must go on coming: 10 s without a byte ends it.
+    async fn need(&mut self, n: usize) -> Result<()> {
+        while self.buf.len() < n {
+            let (begun, left) = (!self.buf.is_empty(), n - self.buf.len());
+            self.buf.reserve_exact(left);
+            let mut part = (&mut self.r).take(left as u64);
+            let read = part.read_buf(&mut self.buf); // cancel safe: bytes are in `buf` or still in the pipe
+            let got = if begun { tokio::time::timeout(Duration::from_secs(10), read).await.map_err(|_| anyhow!("the screen stopped coming"))? } else { read.await }.context("reading the screen")?;
+            if got == 0 { bail!("the screen's program stopped sending"); }
+        }
+        Ok(())
+    }
+    /// One message after its 4-byte big-endian length, of 1 to `max` bytes.
+    async fn msg(&mut self, max: usize, who: &str) -> Result<Vec<u8>> {
+        self.need(4).await?;
+        let len = u32::from_be_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]) as usize;
+        if len < 1 || len > max { bail!("{who} sent a message of {len} bytes"); }
+        self.need(4 + len).await?;
+        let mut m = std::mem::take(&mut self.buf);
+        m.drain(..4);
+        Ok(m)
+    }
+}
+
+/// A picture compared with the one before it, on a thread of its own. `work` outlives a dropped `Source::next` too: the
+/// next call waits for the same comparison, so no picture is lost (a still Mac sends no other).
+#[derive(Default)]
+struct Compare { before: Option<Picture>, work: Option<tokio::task::JoinHandle<Result<(Picture, Vec<Vec<u8>>)>>> }
+impl Compare {
+    /// The next picture is sent whole; one being compared now is dropped.
+    fn whole(&mut self) { *self = Compare::default(); }
+    fn start(&mut self, read: impl FnOnce() -> Result<Picture> + Send + 'static) {
+        let prev = self.before.take();
+        self.work = Some(tokio::task::spawn_blocking(move || {
+            let p = read()?;
+            let tiles = changed(&p, prev.as_ref());
+            let msgs = if tiles.is_empty() { vec![] } else { pack_capped(&p, &tiles, QUALITY) };
+            Ok((p, msgs))
+        }));
+    }
+    /// The messages of the picture being compared (none when nothing changed).
+    async fn done(&mut self) -> Result<Vec<Vec<u8>>> {
+        let Some(work) = self.work.as_mut() else { return Ok(vec![]) };
+        let r = work.await;
+        self.work = None;
+        let (p, msgs) = r.map_err(|e| anyhow!("{e}"))??;
+        self.before = Some(p);
+        Ok(msgs)
+    }
+}
+
 /// Where the frames come from.
 enum Source {
     /// `pavilion-screen` in the sandbox: one length-prefixed message per change. Untrusted (the agent could replace it):
     /// each message's size and kind are checked before it is sealed.
     /// H.264 as for the Mac (step 7): `h264` on now, `can_h264` Cisco's library went in with it and no frame was too big.
-    Guest { _child: tokio::process::Child, out: tokio::process::ChildStdout, input: tokio::process::ChildStdin, arch: String, last: tokio::time::Instant, h264: bool, can_h264: bool },
+    Guest { _child: tokio::process::Child, out: Whole<tokio::process::ChildStdout>, input: tokio::process::ChildStdin, arch: String, last: tokio::time::Instant, h264: bool, can_h264: bool },
     /// The whole screen file copied out about 8 times a second and compared here (step 1).
-    Host { _child: tokio::process::Child, out: tokio::process::ChildStdout, before: Option<Picture> },
+    Host { _child: tokio::process::Child, out: Whole<tokio::process::ChildStdout>, pic: Compare, pending: std::collections::VecDeque<Vec<u8>> },
     /// This Mac's own screen: the app's helper (macos/helper `screen_stream`) gives changed frames, compared here, or
     /// H.264 (`h264`: on now; `can_h264`: the helper has an encoder, and none of its frames was too big).
-    Mac { _child: tokio::process::Child, out: tokio::process::ChildStdout, input: tokio::process::ChildStdin, before: Option<Picture>, control: bool, h264: bool, can_h264: bool, pending: std::collections::VecDeque<Vec<u8>>, window: bool, said: std::collections::VecDeque<(u8, String)>, ctl0: bool },
+    Mac { _child: tokio::process::Child, out: Whole<tokio::process::ChildStdout>, input: tokio::process::ChildStdin, pic: Compare, control: bool, h264: bool, can_h264: bool, pending: std::collections::VecDeque<Vec<u8>>, window: bool, said: std::collections::VecDeque<(u8, String)>, ctl0: bool },
     /// An iOS build's simulator in its macOS VM (sandbox/macos_screen.rs): pictures read on a thread of their own from
     /// the guest program's frames, compared here. Watch only.
-    MacVm { rx: tokio::sync::mpsc::Receiver<Result<Option<Picture>>>, before: Option<Picture> },
+    MacVm { rx: tokio::sync::mpsc::Receiver<Result<Option<Picture>>>, pic: Compare, pending: std::collections::VecDeque<Vec<u8>> },
     /// A device's live camera (devices/video.rs): its newest picture, sent whole (kind 4); `again`: send the current one now.
     Camera { rx: tokio::sync::watch::Receiver<Option<crate::devices::video::Frame>>, again: bool },
 }
@@ -722,7 +835,22 @@ impl Source {
             let mut f = crate::sandbox::macos_screen::Frames::new(conn);
             loop { let r = f.next(); let end = r.is_err(); if tx.blocking_send(r).is_err() || end { break; } }
         });
-        Ok(Source::MacVm { rx, before: None })
+        Ok(Source::MacVm { rx, pic: Compare::default(), pending: Default::default() })
+    }
+    /// An Android emulator's screen through adb, about once a second; the stream ends, saying why, when it can't be read.
+    async fn emulator(device: String) -> Result<Source> {
+        let first = crate::sims::stream_picture(&device).await.map_err(|e| anyhow!(e))?;
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tokio::spawn(async move {
+            let mut next = Ok(Some(first));
+            loop {
+                let end = next.is_err();
+                if tx.send(next).await.is_err() || end { break; }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                next = crate::sims::stream_picture(&device).await.map(Some).map_err(|e| anyhow!(e));
+            }
+        });
+        Ok(Source::MacVm { rx, pic: Compare::default(), pending: Default::default() })
     }
     #[cfg(not(unix))]
     fn mac_vm(_: &str) -> Result<Source> { bail!("macOS VMs need a Mac") }
@@ -743,14 +871,14 @@ impl Source {
                     let mut child = crate::sandbox::exec_stream(name, &format!("exec {GUEST} --fps 8 --quality {QUALITY}{display} --watch {n}{h264}"), true)?;
                     let out = child.stdout.take().ok_or_else(|| anyhow!("no output from the sandbox"))?;
                     let input = child.stdin.take().ok_or_else(|| anyhow!("no input to the sandbox"))?;
-                    return Ok(Source::Guest { _child: child, out, input, arch, last: tokio::time::Instant::now(), h264: false, can_h264: video });
+                    return Ok(Source::Guest { _child: child, out: Whole::new(out), input, arch, last: tokio::time::Instant::now(), h264: false, can_h264: video });
                 }
                 Err(e) => eprintln!("stream: couldn't put pavilion-screen in the sandbox ({e}); comparing on this machine instead"),
             }
         }
         let mut child = crate::sandbox::exec_stream(name, &format!("while :; do cat {} || exit 1; sleep 0.1; done", screen::FB_FILE), false)?;
         let out = child.stdout.take().ok_or_else(|| anyhow!("no output from the sandbox"))?;
-        Ok(Source::Host { _child: child, out, before: None })
+        Ok(Source::Host { _child: child, out: Whole::new(out), pic: Compare::default(), pending: Default::default() })
     }
     /// The Mac's own screen, or one window of it (§2b), through the app's helper. It says first whether it captures, or
     /// why not. `h264`: every viewer so far decodes H.264, so the helper starts with it if it can.
@@ -768,7 +896,7 @@ impl Source {
             b'R' => {
                 let r: Value = serde_json::from_slice(&body).unwrap_or_default();
                 let can_h264 = says_h264(&r);
-                Ok(Source::Mac { _child: child, out, input, before: None, control: control && r["control"] == true, h264: h264 && can_h264, can_h264, pending: Default::default(), window: window.is_some(), said: Default::default(), ctl0: control && r["control"] == true })
+                Ok(Source::Mac { _child: child, out: Whole::new(out), input, pic: Compare::default(), control: control && r["control"] == true, h264: h264 && can_h264, can_h264, pending: Default::default(), window: window.is_some(), said: Default::default(), ctl0: control && r["control"] == true })
             }
             b'E' => bail!("{}", String::from_utf8_lossy(&body).chars().take(300).collect::<String>()),
             _ => bail!("the screen helper said something else first"),
@@ -778,7 +906,7 @@ impl Source {
         match self {
             Source::Guest { arch, can_h264, .. } => format!("pavilion-screen compares in the sandbox ({arch}){}", if *can_h264 { ", H.264 with Cisco's openh264 (OpenH264 Video Codec provided by Cisco Systems, Inc.)" } else { "" }),
             Source::Host { .. } => "the screen is compared on this machine (no pavilion-screen for the sandbox)".into(),
-            Source::MacVm { .. } => "the iOS simulator in this build's macOS VM, watch only".into(),
+            Source::MacVm { .. } => "a build's simulator or emulator, watch only".into(),
             Source::Mac { control, h264, window, .. } => format!("this Mac's own {}{}{}", if *window { "window" } else { "screen" }, if *control { ", with control" } else { "" }, if *h264 { ", as H.264" } else { "" }),
             Source::Camera { .. } => "this computer's camera, watch only, as whole JPEGs".into(),
         }
@@ -809,9 +937,9 @@ impl Source {
     async fn keyframe(&mut self) {
         match self {
             Source::Guest { input, .. } => { let _ = input.write_all(b"k\n").await; let _ = input.flush().await; }
-            Source::Host { before, .. } | Source::MacVm { before, .. } => *before = None,
+            Source::Host { pic, .. } | Source::MacVm { pic, .. } => pic.whole(),
             // The whole screen on the next frame, and the helper sends its last frame again (a still screen sends none).
-            Source::Mac { before, input, .. } => { *before = None; let _ = input.write_all(b"k\n").await; let _ = input.flush().await; }
+            Source::Mac { pic, input, .. } => { pic.whole(); let _ = input.write_all(b"k\n").await; let _ = input.flush().await; }
             Source::Camera { again, .. } => *again = true,
         }
     }
@@ -826,11 +954,11 @@ impl Source {
             let _ = input.write_all(if on { b"h264\n" as &[u8] } else { b"tiles\n" }).await; let _ = input.flush().await;
             return;
         }
-        if let Source::Mac { input, h264, can_h264, before, .. } = self {
+        if let Source::Mac { input, h264, can_h264, pic, .. } = self {
             let on = on && *can_h264;
             if on == *h264 { return; }
             *h264 = on;
-            if !on { *before = None; }
+            if !on { pic.whole(); }
             let _ = input.write_all(if on { b"h264\n" as &[u8] } else { b"tiles\n" }).await; let _ = input.flush().await;
         }
     }
@@ -841,12 +969,8 @@ impl Source {
                 // At most 30 messages a second, whatever runs in the sandbox: a faster one waits (its pipe fills, so it does too).
                 tokio::time::sleep_until(*last + Duration::from_millis(33)).await;
                 *last = tokio::time::Instant::now();
-                let mut len = [0u8; 4];
-                out.read_exact(&mut len).await.context("the sandbox stopped sending")?;
-                let len = u32::from_be_bytes(len) as usize;
-                if len < 1 || len > MAX_GUEST_MSG { bail!("pavilion-screen sent a message of {len} bytes"); }
-                let mut msg = vec![0u8; len];
-                tokio::time::timeout(Duration::from_secs(10), out.read_exact(&mut msg)).await.map_err(|_| anyhow!("the screen stopped coming"))?.context("reading the screen")?;
+                let msg = out.msg(MAX_GUEST_MSG, "pavilion-screen").await?;
+                let len = msg.len();
                 // Kind 2: what was copied in the sandbox, asked for with `c` (Take control); at most 64 kB and a byte.
                 // Copied text over the cap (Latin-1 grown into UTF-8, review #5) is cut, never the end of the stream.
                 if msg[0] == 2 { let mut msg = msg; msg.truncate(COPY_MAX + 2); return Ok(Some(msg)); }
@@ -868,14 +992,16 @@ impl Source {
                 if side(1) == 0 || side(1) > 4096 || side(3) == 0 || side(3) > 4096 { bail!("pavilion-screen sent a screen of {}×{}", side(1), side(3)); }
                 Ok(Some(msg))
             }
-            Source::Mac { out, before, input, h264, can_h264, pending, said, control, .. } => {
+            Source::Mac { out, pic, input, h264, can_h264, pending, said, control, .. } => {
                 if let Some(m) = pending.pop_front() { return Ok(Some(m)); } // the rest of a big update, one message at a time
-                let (kind, body) = read_helper_msg(out).await?;
+                if pic.work.is_some() { pending.extend(pic.done().await?); return Ok(pending.pop_front()); }
+                let mut body = out.msg(MAX_MAC_FRAME + 1, "the screen helper").await?;
+                let kind = body.remove(0);
                 match kind {
                     // H.264 (step 7), checked; dropped when the stream has just gone to tiles (frames already on their way).
                     b'V' => {
                         if !*h264 { return Ok(None); }
-                        *before = None; // tiles after video start from the whole screen
+                        pic.whole(); // tiles after video start from the whole screen
                         match video_msg(&body)? {
                             Some(m) => Ok(Some(m)),
                             None => {
@@ -896,15 +1022,8 @@ impl Source {
                     // What's on the Mac's clipboard, asked with `c` by the one holding the hand (kind 2, as a sandbox's).
                     b'C' => { if body.len() > COPY_MAX { bail!("the screen helper sent too much copied text"); } let mut m = vec![2u8]; m.extend_from_slice(&body); Ok(Some(m)) }
                     b'F' => {
-                        let prev = before.take();
-                        let (pic, msgs) = tokio::task::spawn_blocking(move || -> Result<(Picture, Vec<Vec<u8>>)> {
-                            let p = mac_frame(&body)?;
-                            let tiles = changed(&p, prev.as_ref());
-                            let msgs = if tiles.is_empty() { vec![] } else { pack_capped(&p, &tiles, QUALITY) };
-                            Ok((p, msgs))
-                        }).await.map_err(|e| anyhow!("{e}"))??;
-                        *before = Some(pic);
-                        pending.extend(msgs);
+                        pic.start(move || mac_frame(&body));
+                        pending.extend(pic.done().await?);
                         Ok(pending.pop_front())
                     }
                     _ => Ok(None),
@@ -916,35 +1035,28 @@ impl Source {
                 let f = rx.borrow_and_update().clone();
                 Ok(f.and_then(|f| crate::devices::video::whole_msg(&f)))
             }
-            Source::MacVm { rx, before } => {
-                let Some(r) = rx.recv().await else { bail!("the simulator's screen stopped coming") };
-                let Some(p) = r? else { return Ok(None) }; // no simulator up at this moment
-                let prev = before.take();
-                let (pic, msg) = tokio::task::spawn_blocking(move || -> (Picture, Option<Vec<u8>>) {
-                    let tiles = changed(&p, prev.as_ref());
-                    let msg = (!tiles.is_empty()).then(|| pack(&p, &tiles, QUALITY));
-                    (p, msg)
-                }).await.map_err(|e| anyhow!("{e}"))?;
-                *before = Some(pic);
-                Ok(msg)
+            Source::MacVm { rx, pic, pending } => {
+                if let Some(m) = pending.pop_front() { return Ok(Some(m)); }
+                if pic.work.is_none() {
+                    let Some(r) = rx.recv().await else { bail!("the simulator's screen stopped coming") };
+                    let Some(p) = r? else { return Ok(None) }; // no simulator up at this moment
+                    pic.start(move || Ok(p));
+                }
+                pending.extend(pic.done().await?);
+                Ok(pending.pop_front())
             }
-            Source::Host { out, before, .. } => {
-                let mut head = vec![0u8; 100];
-                out.read_exact(&mut head).await.context("reading the screen")?;
-                let len = screen::xwd_len(&head).ok_or_else(|| anyhow!("the screen file isn't one this node reads"))?;
-                if len > 4096 * 4096 * 4 + 64 * 1024 { bail!("the screen file is too big"); }
-                let mut file = head;
-                file.resize(len, 0);
-                tokio::time::timeout(Duration::from_secs(10), out.read_exact(&mut file[100..])).await.map_err(|_| anyhow!("the screen stopped coming"))?.context("reading the screen")?;
-                let prev = before.take();
-                let (pic, msg) = tokio::task::spawn_blocking(move || -> Result<(Picture, Option<Vec<u8>>)> {
-                    let p = screen::parse_xwd(&file).map_err(|e| anyhow!(e))?;
-                    let tiles = changed(&p, prev.as_ref());
-                    let msg = (!tiles.is_empty()).then(|| pack(&p, &tiles, QUALITY));
-                    Ok((p, msg))
-                }).await.map_err(|e| anyhow!("{e}"))??;
-                *before = Some(pic);
-                Ok(msg)
+            Source::Host { out, pic, pending, .. } => {
+                if let Some(m) = pending.pop_front() { return Ok(Some(m)); }
+                if pic.work.is_none() {
+                    out.need(100).await?;
+                    let len = screen::xwd_len(&out.buf).ok_or_else(|| anyhow!("the screen file isn't one this node reads"))?;
+                    if len > 4096 * 4096 * 4 + 64 * 1024 { bail!("the screen file is too big"); }
+                    out.need(len).await?;
+                    let file = std::mem::take(&mut out.buf);
+                    pic.start(move || screen::parse_xwd(&file).map_err(|e| anyhow!(e)));
+                }
+                pending.extend(pic.done().await?);
+                Ok(pending.pop_front())
             }
         }
     }
@@ -968,6 +1080,22 @@ mod tests {
         assert!(must_ask(true, true, &allowed, 1), "taken back: asked again");
         assert!(!must_ask(false, false, &Default::default(), 1) && may_drive(false, &Default::default(), 1), "without-asking");
         assert!(must_ask(true, false, &Default::default(), 1), "without-asking, but taken back: asked");
+    }
+
+    #[test]
+    fn what_the_person_allowed_ends_when_that_viewer_leaves() {
+        // Audit 7 Dec 2026: a relay that lies said "left" for an allowed seat, then "hello" for it with its own key.
+        let (mut allowed, mut asking) = (std::collections::BTreeSet::from([1u8, 2]), None);
+        seat_left(1, &mut allowed, &mut asking);
+        assert!(!may_drive(true, &allowed, 1) && must_ask(false, true, &allowed, 1), "asked again");
+        assert!(may_drive(true, &allowed, 2) && asking.is_none(), "others keep theirs");
+        // The same while the ask is on the Mac's screen: its answer is for nobody, and no new ask starts under it.
+        asking = Some(3);
+        seat_left(2, &mut allowed, &mut asking);
+        assert_eq!(asking, Some(3), "another viewer's ask stays theirs");
+        seat_left(3, &mut allowed, &mut asking);
+        assert_eq!(asking, Some(NOBODY));
+        assert_eq!(seat_of(&json!({ "v": NOBODY }), true), None, "no viewer has that seat");
     }
 
     #[test]
@@ -1123,6 +1251,14 @@ say(b"E", b"stopped at the Mac")
             let mut b = ok.clone(); b["source"]["window"] = bad.clone();
             assert!(read_host_open(&b).is_none(), "{bad}");
         }
+    }
+
+    #[test]
+    fn an_emulators_open_is_its_own_kind() {
+        let v = json!({ "t": "stream.open", "stream": "str_0123456789abcdef0123", "agent": "build", "until": 5, "source": { "kind": "emulator", "device": "avd_0123456789ab" } });
+        assert_eq!(read_emulator_open(&v), Some(("str_0123456789abcdef0123".into(), 5)));
+        assert!(read_open(&v).is_none() && read_vm_open(&v).is_none() && read_host_open(&v).is_none(), "and nothing else's: an older node leaves it alone");
+        assert!(read_emulator_open(&json!({ "stream": "str_x", "agent": "build", "source": { "kind": "emulator" } })).is_none());
     }
 
     /// §2b: the Gate's ask for the sources, and the helper's answer cleaned before it goes back.
@@ -1328,6 +1464,44 @@ say(b"E", b"done")
         assert!(frames > 0 && keys > 0, "{frames} frames, {keys} key frames");
     }
 
+    /// The loop drops `next` when a viewer says something or the 5 s check comes: a picture half read is still read whole.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_picture_half_read_is_kept_when_next_is_dropped() {
+        // Every message comes in two halves with a pause between, inside the length's 4 bytes too.
+        let script = r#"import sys, struct, time
+def say(b):
+    for part in (b[:2], b[2:len(b)//2], b[len(b)//2:]): sys.stdout.buffer.write(part); sys.stdout.buffer.flush(); time.sleep(0.06)
+for i in range(6):
+    m = bytes([1, 0, 64, 0, 64, 0, 0, i]) + bytes([i]) * 50000
+    say(struct.pack(">I", len(m)) + m)
+"#;
+        let mut child = tokio::process::Command::new("/usr/bin/python3").args(["-I", "-c", script]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+        let (out, input) = (child.stdout.take().unwrap(), child.stdin.take().unwrap());
+        let mut src = Source::Guest { _child: child, out: Whole::new(out), input, arch: "aarch64".into(), last: tokio::time::Instant::now(), h264: false, can_h264: false };
+        let (mut got, mut dropped) = (vec![], 0);
+        while got.len() < 6 {
+            match tokio::time::timeout(Duration::from_millis(15), src.next()).await { Err(_) => { dropped += 1; assert!(dropped < 2000, "nothing comes"); } Ok(m) => got.push(m.unwrap().unwrap()) }
+        }
+        assert!(dropped > 6, "next was dropped in the middle ({dropped})");
+        for (i, m) in got.iter().enumerate() { assert!(m.len() == 50008 && m[7..].iter().all(|b| *b == i as u8), "message {i}"); }
+    }
+
+    /// A comparison under way when `next` is dropped isn't lost; asking for the whole screen drops it.
+    #[tokio::test]
+    async fn a_comparison_outlives_a_dropped_next() {
+        let pic = || Picture { w: 64, h: 64, rgb: vec![9; 64 * 64 * 3] };
+        let slow = move || { std::thread::sleep(Duration::from_millis(80)); Ok(pic()) };
+        let mut c = Compare::default();
+        c.start(slow);
+        assert!(tokio::time::timeout(Duration::from_millis(5), c.done()).await.is_err());
+        assert_eq!(c.done().await.unwrap().len(), 1, "the same picture, after the drop");
+        c.start(slow);
+        assert!(c.done().await.unwrap().is_empty(), "nothing changed");
+        c.start(slow); c.whole(); c.start(slow);
+        assert_eq!(c.done().await.unwrap().len(), 1, "whole again");
+    }
+
     /// The node's side of step 7 for a sandbox, against a stand-in for pavilion-screen: video is passed on only after
     /// the node said `h264` (before, and after `tiles`, it is dropped), tiles always pass, and a broken frame ends it.
     #[cfg(target_os = "macos")]
@@ -1355,7 +1529,7 @@ say(bytes([3, 0, 0, 0, 0, 0, 0, 0, 0, 0]))  # a frame of 0x0
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut child = tokio::process::Command::new(&script).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).kill_on_drop(true).spawn().unwrap();
         let (out, input) = (child.stdout.take().unwrap(), child.stdin.take().unwrap());
-        let mut src = Source::Guest { _child: child, out, input, arch: "aarch64".into(), last: tokio::time::Instant::now(), h264: false, can_h264: true };
+        let mut src = Source::Guest { _child: child, out: Whole::new(out), input, arch: "aarch64".into(), last: tokio::time::Instant::now(), h264: false, can_h264: true };
         assert!(src.describe().contains("OpenH264 Video Codec provided by Cisco Systems, Inc."));
         assert_eq!(src.next().await.unwrap(), None, "video nobody asked for");
         assert_eq!(src.next().await.unwrap().unwrap()[0], 1);
@@ -1370,7 +1544,7 @@ say(bytes([3, 0, 0, 0, 0, 0, 0, 0, 0, 0]))  # a frame of 0x0
         // Without Cisco's library in the sandbox it is never told `h264`.
         let mut child = tokio::process::Command::new("/bin/cat").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).kill_on_drop(true).spawn().unwrap();
         let (out, input) = (child.stdout.take().unwrap(), child.stdin.take().unwrap());
-        let mut plain = Source::Guest { _child: child, out, input, arch: "aarch64".into(), last: tokio::time::Instant::now(), h264: false, can_h264: false };
+        let mut plain = Source::Guest { _child: child, out: Whole::new(out), input, arch: "aarch64".into(), last: tokio::time::Instant::now(), h264: false, can_h264: false };
         plain.set_h264(true).await;
         assert!(matches!(plain, Source::Guest { h264: false, .. }));
         assert!(!plain.describe().contains("H.264"));

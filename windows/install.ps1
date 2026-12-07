@@ -39,6 +39,8 @@ function Set-Rules([string]$Subnet) {
     New-NetFirewallRule @common -DisplayName 'Cloud Pavilion: WSL may reach pavilion-node brokers' -Action Allow -Protocol TCP -LocalPort '47100-47199' | Out-Null
     New-NetFirewallRule @common -DisplayName 'Cloud Pavilion: block WSL from this PC (TCP)' -Action Block -Protocol TCP -LocalPort @('1-52', '54-47099', '47200-65535') | Out-Null
     New-NetFirewallRule @common -DisplayName 'Cloud Pavilion: block WSL from this PC (UDP)' -Action Block -Protocol UDP -LocalPort @('1-52', '54-65535') | Out-Null
+    # pavilion-node checks its sandboxes again when this changes (platform/mod.rs firewall_stamp).
+    Set-Content -LiteralPath (Join-Path $Dir 'rules.stamp') -Value $Subnet -ErrorAction SilentlyContinue
 }
 
 if ($Refresh) {

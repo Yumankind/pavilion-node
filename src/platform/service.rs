@@ -91,10 +91,34 @@ pub fn systemd_unit(exe: &Path, path: &str, home: Option<&str>) -> Result<String
 }
 
 fn plist_path() -> Result<PathBuf> { Ok(home()?.join("Library/LaunchAgents").join(format!("{}.plist", label()))) }
+/// The LaunchAgent's file, if it is there (setup.rs reads which copy of the app it runs).
+#[cfg(target_os = "macos")]
+pub fn agent_file() -> Option<PathBuf> { plist_path().ok().filter(|p| p.is_file()) }
 fn unit_path() -> Result<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).map_or_else(|| home().map(|h| h.join(".config")), Ok)?;
     Ok(base.join("systemd/user").join(unit()))
 }
+/// The service's log on a Mac grows for as long as the node runs, and launchd never shortens it: past 20 MB its last
+/// megabyte goes to `node.err.log.old` and it starts again (audit of 7 Dec 2026). Only when this process writes to that
+/// very file, opened for appending; never a terminal's or another program's output.
+pub fn trim_log() {
+    if cfg!(target_os = "macos") { if let Ok(d) = logs_dir() { trim_log_at(2, &d.join("node.err.log"), 20 << 20, 1 << 20); } }
+}
+fn trim_log_at(fd: i32, path: &std::path::Path, max: u64, keep: u64) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::unix::{fs::MetadataExt, io::FromRawFd};
+    let Ok(m) = std::fs::symlink_metadata(path) else { return false };
+    // SAFETY: the descriptor is only looked at and truncated here, and never closed (ManuallyDrop).
+    let mut mine = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
+    let same = mine.metadata().is_ok_and(|x| (x.dev(), x.ino()) == (m.dev(), m.ino()));
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if !m.is_file() || !same || flags < 0 || flags & libc::O_APPEND == 0 || m.len() <= max { return false; }
+    let mut last = Vec::new();
+    if let Ok(mut f) = std::fs::File::open(path) { let _ = f.seek(SeekFrom::End(-(keep as i64))).and_then(|_| f.take(keep).read_to_end(&mut last)); }
+    let _ = crate::state::write_private(&path.with_file_name("node.err.log.old"), &last);
+    std::ops::DerefMut::deref_mut(&mut mine).set_len(0).is_ok()
+}
+
 /// Where the LaunchAgent writes the node's output: `~/Library/Logs/pavilion-node` (a node with its own folder: a
 /// folder of its own beside it, so its words never mix with the installed node's).
 fn logs_dir() -> Result<PathBuf> {
@@ -291,6 +315,26 @@ pub fn cli(args: &[String]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_long_log_starts_again_and_only_our_own() {
+        use std::{io::Write, os::unix::io::AsRawFd};
+        let d = std::env::temp_dir().join(format!("pav-log-{}-{:x}", std::process::id(), rand::random::<u32>()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("node.err.log");
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&p).unwrap();
+        f.write_all(b"0123456789").unwrap();
+        let other = std::fs::OpenOptions::new().create(true).append(true).open(d.join("other")).unwrap();
+        let plain = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+        assert!(!trim_log_at(other.as_raw_fd(), &p, 5, 3), "another file");
+        assert!(!trim_log_at(plain.as_raw_fd(), &p, 5, 3), "not for appending");
+        assert!(!trim_log_at(f.as_raw_fd(), &p, 10, 3), "not long");
+        assert_eq!(std::fs::read(&p).unwrap(), b"0123456789");
+        assert!(trim_log_at(f.as_raw_fd(), &p, 5, 3));
+        f.write_all(b"next").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"next");
+        assert_eq!(std::fs::read(d.join("node.err.log.old")).unwrap(), b"789");
+        let _ = std::fs::remove_dir_all(&d);
+    }
     use super::*;
 
     #[test]

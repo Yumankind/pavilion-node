@@ -10,18 +10,25 @@
 	<string>Pavilion Node</string>
 	<key>CFBundleExecutable</key>
 	<string>pavilion-node</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundleIconName</key>
+	<string>AppIcon</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.3.2</string>
+	<string>0.4.0</string>
 	<key>CFBundleVersion</key>
-	<string>0.3.2</string>
+	<string>0.4.0</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
-	<!-- No Dock icon: it runs in the background and shows a window only to ask you. -->
+	<!-- No Dock icon: it runs in the background and shows a window only to ask you. Opened from Finder it shows its
+	     own window (macos/setup) and takes a Dock icon while that is open. -->
 	<key>LSUIElement</key>
+	<true/>
+	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSCameraUsageDescription</key>
 	<string>An agent in your pavilion can ask for one photo or a short video from this Mac. You allow each one here, see it for 3 seconds, and can cancel before it's sent.</string>

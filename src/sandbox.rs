@@ -47,6 +47,9 @@ pub struct JobSpec {
     /// (docs/MACHINES.md §5c, "Rosetta for x86-64 tools"). It adds no file, folder or network to the sandbox. Off unless
     /// the image is listed in config.json's `rosetta_images` (agent.rs `rosetta_for`).
     pub rosetta: bool,
+    /// The private destinations granted to this job (docs/PRIVATE-NETWORKS.md): its broker reaches these, from this
+    /// computer, while the ceiling lists them. The sandbox learns them as `PAVILION_PRIVATE`.
+    pub private: Vec<crate::private_net::Dest>,
 }
 
 pub struct Warm { pub key: String, pub keep_s: u64 }
@@ -60,6 +63,13 @@ pub(crate) fn env_args(env: &[(String, String)], broker: &str) -> Vec<String> {
     with_broker(env, broker).into_iter().flat_map(|(k, v)| ["-e".to_string(), format!("{k}={v}")]).collect()
 }
 
+/// `-e PAVILION_PRIVATE=a:443,b:5432` when the job has private destinations: what the sandbox may reach through its
+/// broker (names only; the route and the checks are the broker's).
+pub(crate) fn private_env_args(private: &[crate::private_net::Dest]) -> Vec<String> {
+    if private.is_empty() { return vec![]; }
+    vec!["-e".into(), format!("PAVILION_PRIVATE={}", private.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(","))]
+}
+
 /// Whether an image is already on this machine (the node never pulls one for an agent job).
 pub async fn image_present(rt: &Runtime, image: &str) -> bool {
     match rt {
@@ -69,7 +79,9 @@ pub async fn image_present(rt: &Runtime, image: &str) -> bool {
 }
 
 /// A sandbox kept running between the steps of one task. Never shared across projects: the key and the project must match.
-struct WarmBox { name: String, project: String, image: String, gw: String, sub: (u32, u32), memory_mib: u64, last: std::time::Instant, keep: Duration, busy: bool, job: String }
+struct WarmBox { name: String, project: String, image: String, gw: String, sub: (u32, u32), memory_mib: u64, last: std::time::Instant, keep: Duration, busy: bool, job: String,
+    /// False while its sandbox is still being made (the lock isn't held meanwhile: the link and the guard ask here every 2 s).
+    ready: bool }
 fn warm_boxes() -> &'static tokio::sync::Mutex<HashMap<String, WarmBox>> {
     static W: std::sync::OnceLock<tokio::sync::Mutex<HashMap<String, WarmBox>>> = std::sync::OnceLock::new();
     W.get_or_init(Default::default)
@@ -105,6 +117,15 @@ fn on_path(bin: &str) -> bool {
         || ["/usr/bin", "/usr/local/bin", "/usr/libexec/podman"].iter().any(|d| std::path::Path::new(d).join(bin).exists())
 }
 
+/// Whether this user can use /dev/kvm: there but closed to them (not in the `kvm` group), every krun job would fail while
+/// gVisor beside it works.
+fn kvm() -> bool {
+    #[cfg(unix)]
+    return unsafe { libc::access(c"/dev/kvm".as_ptr(), libc::R_OK | libc::W_OK) } == 0;
+    #[cfg(not(unix))]
+    false
+}
+
 /// The strongest sandbox this machine has, or why there's none. Never falls back to running on the host.
 #[cfg_attr(windows, allow(unreachable_code))]
 pub fn detect() -> Result<Runtime> {
@@ -112,9 +133,9 @@ pub fn detect() -> Result<Runtime> {
     return wsl::detect();
     if cfg!(target_os = "macos") { return if on_path("container") { Ok(Runtime::Apple) } else { Err(anyhow!("Apple container isn't installed (brew install container)")) }; }
     if !on_path("podman") { return Err(anyhow!("Podman isn't installed")); }
-    if std::path::Path::new("/dev/kvm").exists() && on_path("krun") { return Ok(Runtime::Podman { oci: "krun" }); }
+    if kvm() && on_path("krun") { return Ok(Runtime::Podman { oci: "krun" }); }
     if on_path("runsc") { return Ok(Runtime::Podman { oci: "runsc" }); }
-    Err(anyhow!("no strong sandbox here: install krun (with /dev/kvm) or gVisor's runsc. Plain containers are refused for pavilion jobs."))
+    Err(anyhow!("no strong sandbox here: install krun (with /dev/kvm, open to this user) or gVisor's runsc. Plain containers are refused for pavilion jobs."))
 }
 
 /// The runtime's CLI; on Windows, Podman inside the WSL distro (the arguments are the same).
@@ -124,8 +145,40 @@ pub fn runtime_command(cli: &str) -> Command {
     Command::new(cli)
 }
 
+/// How long one call of the runtime's tool may take. `run` may download its image first.
+fn cli_limit(args: &[&str]) -> Duration { if args.first() == Some(&"run") { Duration::from_secs(30 * 60) } else { Duration::from_secs(120) } }
+
+/// A program's output with at most `keep` bytes of each stream held: the last ones. A job that prints without end would
+/// otherwise fill this computer's memory (audit of 7 Dec 2026, finding 3). Past `most` the program is ended.
+pub(crate) async fn output_tail(mut c: Command, keep: usize, most: Option<Duration>) -> std::io::Result<std::process::Output> {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+    async fn last(mut r: impl tokio::io::AsyncRead + Unpin, keep: usize) -> std::io::Result<Vec<u8>> {
+        let (mut kept, mut buf) = (Vec::new(), vec![0u8; 16 * 1024]);
+        loop {
+            let n = r.read(&mut buf).await?;
+            if n == 0 { break; }
+            kept.extend_from_slice(&buf[..n]);
+            if kept.len() > keep * 2 { kept.drain(..kept.len() - keep); }
+        }
+        if kept.len() > keep { kept.drain(..kept.len() - keep); }
+        Ok(kept)
+    }
+    let mut child = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let (out, err) = (child.stdout.take().expect("piped"), child.stderr.take().expect("piped"));
+    let work = async { let (o, e, s) = tokio::join!(last(out, keep), last(err, keep), child.wait()); Ok(std::process::Output { status: s?, stdout: o?, stderr: e? }) };
+    let Some(most) = most else { return work.await };
+    match tokio::time::timeout(most, work).await {
+        Ok(r) => r,
+        Err(_) => { let _ = child.start_kill(); Err(std::io::Error::new(std::io::ErrorKind::TimedOut, format!("no answer in {} s", most.as_secs()))) }
+    }
+}
+/// What a job's output is cut to before it is sent (`tail`: 16,000 characters, 4 bytes each at most).
+const JOB_OUTPUT: usize = 64_000;
+
 async fn cli(rt: &Runtime, args: &[&str]) -> Result<String> {
-    let out = runtime_command(rt.cli()).args(args).output().await.with_context(|| format!("running `{}`", rt.cli()))?;
+    let mut c = runtime_command(rt.cli()); c.args(args);
+    let out = output_tail(c, 16 << 20, Some(cli_limit(args))).await.map_err(|e| anyhow!("running `{} {}`: {e}", rt.cli(), args.first().unwrap_or(&"")))?;
     if !out.status.success() { return Err(anyhow!("{} {}: {}", rt.cli(), args.join(" "), String::from_utf8_lossy(&out.stderr).trim())); }
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
@@ -134,9 +187,20 @@ async fn json(rt: &Runtime, args: &[&str]) -> Vec<Value> {
     cli(rt, args).await.ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).and_then(|v| v.as_array().cloned()).unwrap_or_default()
 }
 
+/// Deletes a network on Apple `container`. Right after its VM went the tool may still call it in use: tried once more.
+/// (7 Dec 2026: three probe networks were left on a Mac, of the four subnets probes chose from then.)
+async fn drop_network(rt: &Runtime, name: &str) {
+    for wait in [2, 0] {
+        match cli(rt, &["network", "delete", name]).await {
+            Err(e) if wait > 0 && !e.to_string().to_lowercase().replace(' ', "").contains("notfound") => tokio::time::sleep(Duration::from_secs(wait)).await,
+            _ => return,
+        }
+    }
+}
+
 async fn remove(rt: &Runtime, name: &str) {
     match rt {
-        Runtime::Apple => { let _ = cli(rt, &["stop", name]).await; let _ = cli(rt, &["delete", "--force", name]).await; let _ = cli(rt, &["network", "delete", name]).await; }
+        Runtime::Apple => { let _ = cli(rt, &["stop", name]).await; let _ = cli(rt, &["delete", "--force", name]).await; drop_network(rt, name).await; }
         Runtime::Podman { .. } => { let _ = cli(rt, &["rm", "--force", "--time", "2", name]).await; let _ = cli(rt, &["network", "rm", "--force", name]).await; }
     }
 }
@@ -177,11 +241,41 @@ pub async fn sweep() -> Vec<String> {
         },
     }
     for n in &names { remove(&rt, n).await; }
+    sweep_networks(&rt, legacy, None).await;
     #[cfg(windows)]
     wsl::sweep_relays().await;
     #[cfg(unix)]
     names.extend(macos_vm::sweep());
     names
+}
+
+async fn networks(rt: &Runtime) -> Vec<Value> {
+    match rt { Runtime::Apple => json(rt, &["network", "list", "--format", "json"]).await, Runtime::Podman { .. } => json(rt, &["network", "ls", "--format", "json"]).await }
+}
+/// The networks in a runtime's list that this node made and may delete (`sweepable`, as for sandboxes); with `before`
+/// (`2026-12-07T01:32`), only those of its probes made earlier than that.
+fn stale_networks(list: &[Value], me: &str, legacy: bool, before: Option<&str>) -> Vec<String> {
+    list.iter().filter_map(|n| {
+        let (name, labels) = if n["configuration"].is_object() { (&n["configuration"]["name"], &n["configuration"]["labels"]) } else { (&n["name"], &n["labels"]) };
+        let name = name.as_str().filter(|n| n.starts_with("pav-"))?;
+        let old = before.map_or(true, |b| labels["pavilion.job"] == "probe" && n["configuration"]["creationDate"].as_str().is_some_and(|c| c < b));
+        (old && sweepable(labels, me, legacy)).then(|| name.to_string())
+    }).collect()
+}
+/// Removes networks left without their sandbox (the node ended between making the two). One in use is refused by the tool.
+async fn sweep_networks(rt: &Runtime, legacy: bool, before: Option<&str>) {
+    for n in stale_networks(&networks(rt).await, node_id(), legacy, before) {
+        let _ = match rt { Runtime::Apple => cli(rt, &["network", "delete", &n]).await, Runtime::Podman { .. } => cli(rt, &["network", "rm", &n]).await };
+    }
+}
+/// A free /24 for a job's network (1–250) or a probe's (251–254 first, then any).
+fn free_subnet(list: &[Value], probe: bool) -> Result<String> {
+    use rand::seq::SliceRandom;
+    let used: Vec<&str> = list.iter().flat_map(|n| [&n["status"]["ipv4Subnet"], &n["configuration"]["ipv4Subnet"], &n["subnets"][0]["subnet"]]).filter_map(Value::as_str).collect();
+    let (mut jobs, mut probes): (Vec<u8>, Vec<u8>) = ((1..=250).collect(), (251..=254).collect());
+    jobs.shuffle(&mut rand::thread_rng()); probes.shuffle(&mut rand::thread_rng());
+    if probe { probes.extend(jobs); } else { probes = jobs; }
+    probes.into_iter().map(|n| format!("10.89.{n}.0/24")).find(|c| !used.contains(&c.as_str())).ok_or_else(|| anyhow!("no free job subnet in 10.89.0.0/16"))
 }
 
 pub async fn running_memory_mib() -> u64 {
@@ -192,15 +286,45 @@ pub async fn running_memory_mib() -> u64 {
         .map(|c| c["configuration"]["resources"]["memoryInBytes"].as_u64().unwrap_or(0) >> 20).sum()
 }
 
-pub async fn stop(job: &str) {
+pub async fn stop(job: &str) { stop_within(job, Duration::from_secs(20)).await }
+/// `most`: how long reading out the files of a job without a repository may take first (keep.rs).
+pub async fn stop_within(job: &str, most: Duration) {
     #[cfg(unix)]
     if macos_vm::stop_job(job) { return; }
+    if let Some(stopped) = warm_waiting().lock().unwrap().get_mut(job) { *stopped = true; } // it waits for another step: it never starts
     let Ok(rt) = detect() else { return };
+    let in_box = if crate::keep::wanted(job) { warm_boxes().lock().await.values().find(|b| b.busy && b.ready && b.job == job).map(|b| b.name.clone()) } else { None };
+    if let Some(name) = in_box { crate::keep::collect(job, &name, most).await; }
     // A job running in a task's warm sandbox (agent jobs always do): that sandbox goes, and isn't reused.
     let warm = { let mut m = warm_boxes().lock().await; let k = m.iter().find(|(_, b)| b.busy && b.job == job).map(|(k, _)| k.clone()); k.and_then(|k| m.remove(&k)) };
     if let Some(b) = warm { remove(&rt, &b.name).await; return; }
     let name = format!("pav-{job}");
     match rt { Runtime::Apple => { let _ = cli(&rt, &["stop", &name]).await; } Runtime::Podman { .. } => { let _ = cli(&rt, &["stop", "--time", "2", &name]).await; } }
+}
+
+/// Ends the agent in a task's sandbox (the Gate's STOP_SCRIPT, gate/src/turn-stop.ts, with Gemini's): the job's script then
+/// goes on to its last steps, which commit what is there and push it.
+pub const END_AGENT: &str = r#"for d in /proc/[0-9]*; do
+  set -f; set -- $(tr '\000' '\n' < "$d/cmdline" 2>/dev/null | head -n 3); set +f
+  a=${1##*/}; b=${2##*/}
+  case "$a:$b:${3:-}" in timeout:*:claude|timeout:*:codex|timeout:*:gemini|claude:*|codex:*|gemini:*|*:claude:*|*:codex:*|*:gemini:*) kill "-$SIG" "${d#/proc/}" 2>/dev/null;; esac
+done; :"#;
+
+/// Stops a job and lets it save first, `wait` at most: an agent job's agent is ended, and its sandbox goes when its script
+/// has pushed, or when the time is up, whatever runs in it. Any other job has nothing to push and stops now.
+pub async fn stop_saved(job: &str, wait: Duration) {
+    let until = std::time::Instant::now() + wait;
+    let busy = || async { warm_boxes().lock().await.iter().find(|(k, b)| k.starts_with("agent|") && b.busy && b.ready && b.job == job).map(|(_, b)| b.name.clone()) };
+    let Some(name) = busy().await else { return stop_within(job, wait).await };
+    let end = |sig: &'static str| { let name = name.clone(); async move { exec_in(&name, &[("SIG".into(), sig.into())], END_AGENT, 5).await } };
+    let _ = tokio::time::timeout(Duration::from_secs(6).min(wait), end("TERM")).await;
+    let hard = std::time::Instant::now() + wait / 4;
+    let mut killed = false;
+    while busy().await.is_some() && std::time::Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if !killed && std::time::Instant::now() > hard { killed = true; let _ = tokio::time::timeout(until.saturating_duration_since(std::time::Instant::now()).min(Duration::from_secs(6)), end("KILL")).await; }
+    }
+    if busy().await.is_some() { stop_within(job, Duration::from_secs(5)).await; }
 }
 
 /// The job network's gateway (where the broker answers) and subnet.
@@ -217,14 +341,11 @@ pub(crate) async fn cli_run(rt: &Runtime, args: &[String]) -> Result<String> { c
 /// A host-only network for one sandbox, in 10.89.0.0/16, so the host's packet filter can let sandboxes reach the brokers
 /// and nothing else (pf/pavilion.conf on macOS). Returns its gateway (where the broker answers) and subnet.
 pub(crate) async fn make_network(rt: &Runtime, name: &str, label: &str) -> Result<(String, (u32, u32))> {
-    let used: Vec<String> = match rt {
-        Runtime::Apple => json(&rt, &["network", "list", "--format", "json"]).await.iter().filter_map(|n| n["status"]["ipv4Subnet"].as_str().map(String::from)).collect(),
-        Runtime::Podman { .. } => json(&rt, &["network", "ls", "--format", "json"]).await.iter().filter_map(|n| n["subnets"][0]["subnet"].as_str().map(String::from)).collect(),
-    };
-    let subnet_arg = (0..50).map(|_| format!("10.89.{}.0/24", 1 + rand::random::<u8>() % 250)).find(|c| !used.contains(c))
-        .ok_or_else(|| anyhow!("no free job subnet in 10.89.0.0/16"))?;
-    cli(rt, &["network", "create", "--internal", "--subnet", &subnet_arg, "--label", label, name]).await?;
-    let inspect: Value = serde_json::from_str(&cli(rt, &["network", "inspect", name]).await?)?;
+    make_network_in(rt, name, label, &free_subnet(&networks(rt).await, false)?).await
+}
+async fn make_network_in(rt: &Runtime, name: &str, label: &str, subnet_arg: &str) -> Result<(String, (u32, u32))> {
+    cli(rt, &["network", "create", "--internal", "--subnet", subnet_arg, "--label", label, "--label", &node_label(), name]).await?;
+    let inspect = match cli(rt, &["network", "inspect", name]).await.and_then(|s| Ok(serde_json::from_str::<Value>(&s)?)) { Ok(v) => v, Err(e) => { remove(rt, name).await; return Err(e); } };
     let (gw, subnet) = gateway_and_subnet(rt, &inspect);
     let Some(sub) = parse_subnet(&subnet) else { remove(rt, name).await; return Err(anyhow!("the job network has no IPv4 subnet")); };
     if gw.is_empty() { remove(rt, name).await; return Err(anyhow!("the job network has no gateway for the broker")); }
@@ -259,6 +380,12 @@ pub(crate) async fn finish(child: impl std::future::Future<Output = std::io::Res
         Ok(Err(e)) => (-1, String::new(), format!("couldn't start the sandbox: {e}")),
         Err(_) => (-1, String::new(), format!("stopped after the {timeout_s} s time limit")),
     }
+}
+/// The runtime's tool with a job's own command in it: the end of what it prints (`JOB_OUTPUT`).
+fn job_output(rt: &Runtime, args: &[String], end_with_us: bool) -> impl std::future::Future<Output = std::io::Result<std::process::Output>> {
+    let mut c = runtime_command(rt.cli());
+    c.args(args).kill_on_drop(end_with_us);
+    output_tail(c, JOB_OUTPUT, None)
 }
 pub(crate) fn tail(s: String) -> String { s.chars().rev().take(16_000).collect::<String>().chars().rev().collect() }
 
@@ -297,7 +424,7 @@ pub async fn run_hooked(spec: JobSpec, gate: &str, pavilion: &str, key: ed25519_
 
     // 2. The broker, answering only this subnet.
     let broker = Arc::new(Broker { gate: gate.into(), pavilion: pavilion.into(), job: spec.job.clone(), key, grants: spec.grants.clone(), subnet: sub,
-        http: crate::tls::builder().redirect(reqwest::redirect::Policy::none()).build()?, role: None, work: None, slot: spec.slot.as_deref().and_then(|s| crate::accounts::door_for(s, &spec.job)).map(Arc::new), packages: spec.packages.clone() });
+        http: crate::tls::builder().redirect(reqwest::redirect::Policy::none()).build()?, role: None, work: None, slot: spec.slot.as_deref().and_then(|s| crate::accounts::door_for(s, &spec.job)).map(Arc::new), packages: spec.packages.clone(), private: spec.private.clone() });
     let (port, broker_task) = match broker.serve().await { Ok(x) => x, Err(e) => { remove(&rt, &name).await; return Err(e); } };
     let broker_task = AbortOnDrop(broker_task);
     #[cfg(windows)]
@@ -305,19 +432,48 @@ pub async fn run_hooked(spec: JobSpec, gate: &str, pavilion: &str, key: ed25519_
 
     // 3. The sandbox, with only the broker's address (and SSH through it, when the image has ssh).
     let broker_url = format!("PAVILION_BROKER=http://{gw}:{port}");
-    let cmd = with_ssh_setup(&spec.cmd);
+    let cmd = crate::broker::with_private_setup(&with_ssh_setup(&spec.cmd));
     let (proj_l, job_env) = (format!("pavilion.project={}", spec.project), format!("PAVILION_JOB={}", spec.job));
     let mut args: Vec<String> = vec!["run".into()];
     if rt == Runtime::Apple { args.extend(["--progress".into(), "none".into()]); }
     args.extend(sandbox_flags(&rt, &name, &spec));
     args.extend(env_args(&spec.env, &format!("http://{gw}:{port}")));
+    args.extend(private_env_args(&spec.private));
     for a in ["--label", &label, "--label", &proj_l, "-e", &broker_url, "-e", &job_env, &spec.image, "sh", "-c", &cmd] { args.push(a.to_string()); }
-    let (exit_code, output, note) = finish(runtime_command(rt.cli()).args(&args).output(), spec.timeout_s, format!("sandbox: {}", rt.describe())).await;
+    let (exit_code, output, note) = finish(job_output(&rt, &args, false), spec.timeout_s, format!("sandbox: {}", rt.describe())).await;
     // 4. Nothing is kept: sandbox, disk and network go; the next job (or project) starts from scratch. The hook's rule
     // closes after the network goes (`_down`, when this returns).
     drop(broker_task);
     remove(&rt, &name).await;
     Ok(Outcome { exit_code, output: tail(output), note })
+}
+
+/// How long a job waits for its task's warm sandbox while another step is in it (or one of another image isn't gone yet).
+const WARM_WAIT: Duration = Duration::from_secs(3600);
+/// Jobs waiting for their sandbox, and whether the pavilion stopped them meanwhile.
+fn warm_waiting() -> &'static std::sync::Mutex<HashMap<String, bool>> {
+    static W: std::sync::OnceLock<std::sync::Mutex<HashMap<String, bool>>> = std::sync::OnceLock::new();
+    W.get_or_init(Default::default)
+}
+/// Returns when the key's sandbox is free for this job, or there is none yet. Another project's is never waited for. The
+/// caller still takes it under the lock: of two that wait, the second fails there, and the Gate puts it back in line.
+async fn wait_turn(key: &str, project: &str, image: &str, job: &str, most: Duration, every: Duration) -> Result<()> {
+    struct Done<'a>(&'a str);
+    impl Drop for Done<'_> { fn drop(&mut self) { warm_waiting().lock().unwrap().remove(self.0); } }
+    warm_waiting().lock().unwrap().insert(job.into(), false);
+    let _done = Done(job);
+    let until = std::time::Instant::now() + most;
+    loop {
+        match warm_boxes().lock().await.get(key) {
+            None => return Ok(()),
+            Some(b) if b.project != project => return Err(anyhow!("the warm sandbox for this task belongs to another project")),
+            Some(b) if !b.busy && b.image == image => return Ok(()),
+            Some(_) => {}
+        }
+        if warm_waiting().lock().unwrap().get(job) == Some(&true) { return Err(anyhow!("stopped while it waited for another step of this task")); }
+        if std::time::Instant::now() >= until { return Err(anyhow!("the warm sandbox for this task is busy: another step of it was still running after {} minutes", most.as_secs() / 60)); }
+        tokio::time::sleep(every).await;
+    }
 }
 
 /// The same task's steps on this machine run in one sandbox kept warm between them (caches and build output stay).
@@ -327,49 +483,113 @@ async fn run_warm(spec: JobSpec, gate: &str, pavilion: &str, key: ed25519_dalek:
     #[cfg(windows)]
     let net = wsl::ensure_ready().await?;
     let w = spec.warm.as_ref().unwrap();
-    let (name, gw, sub, reused) = {
+    wait_turn(&w.key, &spec.project, &spec.image, &spec.job, WARM_WAIT, Duration::from_secs(2)).await?;
+    // One whose sandbox ended by itself (the VM ran out of memory, the runtime restarted) would fail every later step.
+    let idle = warm_boxes().lock().await.get(&w.key).filter(|b| !b.busy).map(|b| b.name.clone());
+    if let Some(n) = idle { if ended(&rt, &n).await { if take_if(&w.key, |b| !b.busy && b.name == n).await { remove(&rt, &n).await; } } }
+    let new = format!("pav-w{}", &spec.job.trim_start_matches("job_"));
+    let (name, at) = {
         let mut m = warm_boxes().lock().await;
         match m.get_mut(&w.key) {
-            Some(b) if b.project == spec.project && b.image == spec.image && !b.busy => { b.busy = true; b.job = spec.job.clone(); (b.name.clone(), b.gw.clone(), b.sub, true) }
+            Some(b) if b.project == spec.project && b.image == spec.image && !b.busy => { b.busy = true; b.job = spec.job.clone(); (b.name.clone(), Some((b.gw.clone(), b.sub))) }
             Some(_) => return Err(anyhow!("the warm sandbox for this task is busy or belongs to something else")),
             None => {
-                let name = format!("pav-w{}", &spec.job.trim_start_matches("job_"));
-                let label = format!("pavilion.job=warm-{}", spec.job);
-                let (gw, sub) = make_network(&rt, &name, &label).await?;
-                let mut args: Vec<String> = vec!["run".into(), "-d".into()];
-                if rt == Runtime::Apple { args.extend(["--progress".into(), "none".into()]); }
-                args.extend(sandbox_flags(&rt, &name, &spec));
-                for a in ["--label", &label, "--label", &format!("pavilion.project={}", spec.project), &spec.image, "sleep", "86400"] { args.push(a.to_string()); }
-                if let Err(e) = cli(&rt, &args.iter().map(|s| s.as_str()).collect::<Vec<_>>()).await { remove(&rt, &name).await; return Err(e); }
-                m.insert(w.key.clone(), WarmBox { name: name.clone(), project: spec.project.clone(), image: spec.image.clone(), gw: gw.clone(), sub,
-                    memory_mib: spec.memory_mib, last: std::time::Instant::now(), keep: Duration::from_secs(w.keep_s.clamp(30, 3600)), busy: true, job: spec.job.clone() });
-                (name, gw, sub, false)
+                m.insert(w.key.clone(), WarmBox { name: new.clone(), project: spec.project.clone(), image: spec.image.clone(), gw: String::new(), sub: (0, 0),
+                    memory_mib: spec.memory_mib, last: std::time::Instant::now(), keep: Duration::from_secs(w.keep_s.clamp(30, 3600)), busy: true, job: spec.job.clone(), ready: false });
+                (new, None)
             }
+        }
+    };
+    // However this is left from here (an error, the job's task cut short), the sandbox doesn't stay "busy" for good.
+    let mut held = Held { key: w.key.clone(), name: name.clone(), job: spec.job.clone(), done: false };
+    let reused = at.is_some();
+    let (gw, sub) = match at {
+        Some(x) => x,
+        None => {
+            let label = format!("pavilion.job=warm-{}", spec.job);
+            let (gw, sub) = make_network(&rt, &name, &label).await?;
+            let mut args: Vec<String> = vec!["run".into(), "-d".into()];
+            if rt == Runtime::Apple { args.extend(["--progress".into(), "none".into()]); }
+            args.extend(sandbox_flags(&rt, &name, &spec));
+            for a in ["--label", &label, "--label", &format!("pavilion.project={}", spec.project), &spec.image, "sleep", "86400"] { args.push(a.to_string()); }
+            cli(&rt, &args.iter().map(|s| s.as_str()).collect::<Vec<_>>()).await?;
+            let mut m = warm_boxes().lock().await;
+            match m.get_mut(&w.key).filter(|b| b.name == name && b.job == spec.job) {
+                Some(b) => { b.gw = gw.clone(); b.sub = sub; b.ready = true; }
+                None => return Err(anyhow!("stopped while its sandbox was starting")),
+            }
+            (gw, sub)
         }
     };
     #[cfg(windows)]
     let (job_sub, sub) = (sub, net.subnet);
+    let keep_key = key.clone();
     let broker = Arc::new(Broker { gate: gate.into(), pavilion: pavilion.into(), job: spec.job.clone(), key, grants: spec.grants.clone(), subnet: sub,
-        http: crate::tls::builder().redirect(reqwest::redirect::Policy::none()).build()?, role: None, work: None, slot: spec.slot.as_deref().and_then(|s| crate::accounts::door_for(s, &spec.job)).map(Arc::new), packages: spec.packages.clone() });
-    let (port, broker_task) = broker.serve().await?;
+        http: crate::tls::builder().redirect(reqwest::redirect::Policy::none()).build()?, role: None, work: None, slot: spec.slot.as_deref().and_then(|s| crate::accounts::door_for(s, &spec.job)).map(Arc::new), packages: spec.packages.clone(), private: spec.private.clone() });
+    // No broker: the sandbox is free again for the task's next step.
+    let (port, broker_task) = match broker.serve().await { Ok(x) => x, Err(e) => { held.free().await; return Err(e); } };
+    let broker_task = AbortOnDrop(broker_task);
     #[cfg(windows)]
     let _relay = match wsl::relay(&net, port, job_sub).await { Ok(r) => r, Err(e) => {
-        broker_task.abort(); if let Some(b) = warm_boxes().lock().await.get_mut(&w.key) { b.busy = false; } return Err(e); } };
+        drop(broker_task); held.free().await; return Err(e); } };
+    // A job without a repository: its work folder, and the files kept from its task's last run (keep.rs).
+    if let Err(e) = crate::keep::before(&spec.job, &name, reused, gate, pavilion, &keep_key).await {
+        drop(broker_task);
+        held.remove(&rt).await; // half set up: the next step starts a new one
+        return Err(anyhow!(e));
+    }
     let (broker_url, job_env) = (format!("PAVILION_BROKER=http://{gw}:{port}"), format!("PAVILION_JOB={}", spec.job));
-    let cmd = with_ssh_setup(&spec.cmd);
+    let cmd = crate::broker::with_private_setup(&with_ssh_setup(&spec.cmd));
     let mut args: Vec<String> = vec!["exec".into()];
     args.extend(env_args(&spec.env, &format!("http://{gw}:{port}")));
+    args.extend(private_env_args(&spec.private));
     for a in ["-e", &broker_url, "-e", &job_env, &name, "sh", "-c", &cmd] { args.push(a.to_string()); }
-    let (exit_code, output, note) = finish(runtime_command(rt.cli()).args(&args).output(), spec.timeout_s,
+    let (exit_code, output, note) = finish(job_output(&rt, &args, false), spec.timeout_s,
         format!("sandbox: {} · warm, {}", rt.describe(), if reused { "reused from this task's last step" } else { "new" })).await;
-    broker_task.abort();
-    {
-        let mut m = warm_boxes().lock().await;
-        // A step that ran out of time may have left the sandbox in a bad state: don't reuse it.
-        if note.starts_with("stopped after") { if let Some(b) = m.remove(&w.key) { remove(&rt, &b.name).await; } }
-        else if let Some(b) = m.get_mut(&w.key) { b.busy = false; b.last = std::time::Instant::now(); }
-    }
+    drop(broker_task);
+    crate::keep::collect(&spec.job, &name, Duration::from_secs(30)).await; // however it ended, and before anything else uses the sandbox
+    // A step that ran out of time may have left the sandbox in a bad state: don't reuse it.
+    if note.starts_with("stopped after") { held.remove(&rt).await; } else { held.free().await; }
     Ok(Outcome { exit_code, output: tail(output), note })
+}
+
+/// Takes a warm sandbox off the list when it is the one meant. The caller then removes it, outside the lock.
+async fn take_if(key: &str, which: impl Fn(&WarmBox) -> bool) -> bool {
+    let mut m = warm_boxes().lock().await;
+    let hit = m.get(key).is_some_and(which);
+    if hit { m.remove(key); }
+    hit
+}
+/// A job's hold on its task's warm sandbox: by the sandbox's name and the job, since after a stop the same key may
+/// already be another job's. Dropped without `free` or `remove`, it removes the sandbox.
+struct Held { key: String, name: String, job: String, done: bool }
+impl Held {
+    async fn free(&mut self) {
+        if let Some(b) = warm_boxes().lock().await.get_mut(&self.key).filter(|b| b.name == self.name && b.job == self.job) { b.busy = false; b.last = std::time::Instant::now(); }
+        self.done = true;
+    }
+    async fn remove(&mut self, rt: &Runtime) {
+        take_if(&self.key, |b| b.name == self.name && b.job == self.job).await;
+        self.done = true;
+        remove(rt, &self.name).await;
+    }
+}
+impl Drop for Held {
+    fn drop(&mut self) {
+        if self.done { return; }
+        let (key, name, job) = (self.key.clone(), self.name.clone(), self.job.clone());
+        if let Ok(h) = tokio::runtime::Handle::try_current() {
+            h.spawn(async move { take_if(&key, |b| b.name == name && b.job == job).await; if let Ok(rt) = detect() { remove(&rt, &name).await; } });
+        }
+    }
+}
+/// Whether the runtime says this sandbox isn't running any more. No answer is no reason to throw one away.
+async fn ended(rt: &Runtime, name: &str) -> bool {
+    match rt {
+        Runtime::Apple => cli(rt, &["list", "--all", "--format", "json"]).await.ok().and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok())
+            .is_some_and(|l| !l.iter().any(|c| c["configuration"]["id"] == name && apple_running(c))),
+        Runtime::Podman { .. } => match cli(rt, &["inspect", "--format", "{{.State.Running}}", name]).await { Ok(s) => s.trim() == "false", Err(e) => e.to_string().to_lowercase().contains("no such") },
+    }
 }
 
 /* ---------- long-lived sandboxes for hosted roles (roles.rs) ---------- */
@@ -382,7 +602,7 @@ pub async fn start_long(name: &str, label: &str, image: &str, memory_mib: u64, c
     return Err(anyhow!("hosted roles run on macOS and Linux for now"));
     let rt = detect()?;
     let (gw, sub) = make_network(&rt, name, label).await?;
-    let spec = JobSpec { job: String::new(), project: String::new(), image: image.into(), cmd: String::new(), cpus, memory_mib, timeout_s: 0, grants: HashMap::new(), env: vec![], warm: None, slot: None, packages: vec![], rosetta: false };
+    let spec = JobSpec { job: String::new(), project: String::new(), image: image.into(), cmd: String::new(), cpus, memory_mib, timeout_s: 0, grants: HashMap::new(), env: vec![], warm: None, slot: None, packages: vec![], rosetta: false, private: vec![] };
     let mut args: Vec<String> = vec!["run".into(), "-d".into()];
     if rt == Runtime::Apple { args.extend(["--progress".into(), "none".into()]); }
     args.extend(sandbox_flags(&rt, name, &spec));
@@ -411,7 +631,7 @@ pub async fn exec_in(name: &str, env: &[(String, String)], script: &str, timeout
     let mut args: Vec<String> = vec!["exec".into()];
     for (k, v) in env { args.push("-e".into()); args.push(format!("{k}={v}")); }
     for a in [name, "sh", "-c", script] { args.push(a.into()); }
-    let (code, out, note) = finish(runtime_command(rt.cli()).args(&args).kill_on_drop(true).output(), timeout_s, format!("sandbox: {}", rt.describe())).await;
+    let (code, out, note) = finish(job_output(&rt, &args, true), timeout_s, format!("sandbox: {}", rt.describe())).await;
     (code, tail(out), note)
 }
 
@@ -434,6 +654,32 @@ pub fn exec_stream(name: &str, script: &str, input: bool) -> Result<tokio::proce
     let mut c = runtime_command(rt.cli());
     if input { c.args(["exec", "-i", name, "sh", "-c", script]).stdin(std::process::Stdio::piped()); } else { c.args(["exec", name, "sh", "-c", script]).stdin(std::process::Stdio::null()); }
     c.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).kill_on_drop(true).spawn().context("running the sandbox's exec")
+}
+
+/// Runs one of the node's own scripts in a sandbox, with one argument and maybe some input; its output, never over `max`.
+pub async fn exec_bytes(name: &str, script: &str, arg: &str, input: Option<Vec<u8>>, max: usize, most: Duration) -> Result<Vec<u8>> {
+    let mut c = runtime_command(detect()?.cli());
+    c.arg("exec"); if input.is_some() { c.arg("-i"); }
+    c.args([name, "sh", "-c", script, "sh", arg]);
+    bytes_of(c, input, max, most).await
+}
+pub(crate) async fn bytes_of(mut c: tokio::process::Command, input: Option<Vec<u8>>, max: usize, most: Duration) -> Result<Vec<u8>> {
+    use std::process::Stdio;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut child = c.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn().context("running the sandbox's exec")?;
+    let (stdin, out, err) = (child.stdin.take(), child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    let work = async {
+        let feed = async { if let (Some(mut i), Some(b)) = (stdin, input) { let _ = i.write_all(&b).await; } };
+        // The rest of a long stderr is read and dropped, so it can't block the script.
+        let errs = async { let (mut e, mut s) = (vec![], err); let _ = (&mut s).take(4096).read_to_end(&mut e).await; let _ = tokio::io::copy(&mut s, &mut tokio::io::sink()).await; e };
+        let read = async move { let mut b = vec![]; let r = out.take(max as u64 + 1).read_to_end(&mut b).await; (r, b) }; // closed once it said too much
+        let ((r, b), _, e) = tokio::join!(read, feed, errs);
+        r?;
+        if b.len() > max { return Err(anyhow!("it says too much")); }
+        if !child.wait().await?.success() { return Err(anyhow!("{}", String::from_utf8_lossy(&e).trim().chars().take(160).collect::<String>())); }
+        Ok(b)
+    };
+    tokio::time::timeout(most, work).await.map_err(|_| anyhow!("it took over {} s", most.as_secs()))?
 }
 
 /// Writes an executable file into a long-lived sandbox through the runtime's `exec -i` (the guest program, stream.rs).
@@ -523,11 +769,10 @@ pub fn own_ips() -> Vec<std::net::IpAddr> {
 fn host_ipv4s() -> Vec<String> {
     #[cfg(windows)]
     return crate::platform::windows::host_ipv4s();
-    let Ok(out) = std::process::Command::new("ifconfig").output() else { return vec![] };
-    String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| {
-        let l = l.trim(); let ip = l.strip_prefix("inet ")?.split_whitespace().next()?;
-        if ip.starts_with("127.") || ip.starts_with("10.89.") { None } else { Some(ip.to_string()) }
-    }).collect()
+    // Asked of the system itself: many Linux computers have no `ifconfig`, and the probe then tried the gateway only.
+    let mut v: Vec<String> = own_ips().into_iter().filter(|ip| ip.is_ipv4() && !ip.is_loopback()).map(|ip| ip.to_string()).filter(|ip| !ip.starts_with("10.89.")).collect();
+    v.sort(); v.dedup();
+    v
 }
 
 /// This computer's IPv6 addresses on the interface that holds `gw` (a job network's gateway), written as a VM on that
@@ -576,6 +821,32 @@ static CONTAINED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 pub fn contained() -> bool { CONTAINED.load(std::sync::atomic::Ordering::SeqCst) }
 pub fn set_contained(v: bool) { CONTAINED.store(v, std::sync::atomic::Ordering::SeqCst) }
 
+fn now_ms() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64) }
+
+/// The last line a probe prints, once every attempt was made.
+pub(crate) const PROBE_DONE: &str = "PROBE DONE";
+/// What a probe found. One that didn't get to its end (no image, the runtime failed, no `nc` in it, out of processes)
+/// proves nothing, and is an error: jobs stay refused. Until 7 Dec 2026 it read as "nothing is reachable".
+pub(crate) fn probe_says(out: &str, err: &str) -> Result<Vec<String>> {
+    if !out.lines().any(|l| l.trim() == PROBE_DONE) {
+        let why: String = err.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or("it said nothing").chars().take(200).collect();
+        return Err(anyhow!("the exposure probe didn't run to its end ({why})"));
+    }
+    Ok(out.lines().filter_map(|l| l.trim().strip_prefix("OPEN ")).map(String::from).collect())
+}
+/// The probe, as its sandbox runs it. Many attempts at once, since with the firewall in place each waits out its time
+/// limit; but in rounds, so that a computer with many addresses doesn't run the small VM out of processes.
+/// IPv6 too: once its addresses settle, the VM asks who is on its link (this computer answers on its bridge) and tries
+/// them as well. Seen on 23 Nov 2026: Screen Sharing, Kerberos and DNS on this Mac answered a VM over link-local IPv6.
+fn probe_script(targets: &[String], ports: &[u16]) -> String {
+    let round = ((targets.len() + 2) * ports.len() / 40).max(150);
+    format!("for t in nc timeout ip awk; do command -v $t >/dev/null || {{ echo \"no $t in the probe's image\" >&2; exit 3; }}; done; \
+        sleep 3; ping -6 -c 2 -W 1 ff02::1%eth0 >/dev/null 2>&1; me=$(ip -6 addr show dev eth0 2>/dev/null | awk '/inet6/{{print $2}}' | cut -d/ -f1); \
+        v6=$(ip -6 neigh show dev eth0 2>/dev/null | awk '{{print $1}}' | while read a; do case \" $me \" in *\" $a \"*) ;; *) echo \"$a%eth0\";; esac; done); n=0; \
+        for h in {} $v6; do for p in {}; do (timeout 2 nc -w 1 $h $p </dev/null >/dev/null 2>&1 && echo OPEN $h:$p) & n=$((n+1)); [ $((n % {round})) -ne 0 ] || wait; done; done; wait; echo {PROBE_DONE}",
+        targets.join(" "), ports.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(" "))
+}
+
 /// Starts a throwaway sandbox on a job network and tries every exposed port, on the job gateway and on this machine's
 /// other addresses. Returns what it could reach (empty is the only safe answer).
 pub async fn probe_exposure() -> Result<Vec<String>> {
@@ -595,31 +866,24 @@ pub async fn probe_exposure() -> Result<Vec<String>> {
     ports.push(canary_port);
     if let Some(p) = canary6_port { ports.push(p); }
     let name = format!("pav-probe-{}", rand::random::<u32>());
-    let subnet = format!("10.89.{}.0/24", 251 + rand::random::<u8>() % 4);
-    cli(&rt, &["network", "create", "--internal", "--subnet", &subnet, "--label", "pavilion.job=probe", &name]).await?;
-    let inspect: Value = serde_json::from_str(&cli(&rt, &["network", "inspect", &name]).await?)?;
-    let (gw, _) = gateway_and_subnet(&rt, &inspect);
+    if rt == Runtime::Apple { sweep_networks(&rt, false, Some(&crate::accounts::iso(now_ms().saturating_sub(15 * 60_000)))).await; }
+    let (gw, _) = make_network_in(&rt, &name, "pavilion.job=probe", &free_subnet(&networks(&rt).await, true)?).await?;
     let mut targets = vec![gw.clone()]; targets.extend(host_ipv4s());
     #[cfg(unix)]
     targets.extend(host_ipv6_beside(&gw));
-    // All at once: with the firewall in place every attempt waits out its timeout, so one by one would take minutes.
-    // IPv6 too: once its addresses settle, the VM asks who is on its link (this computer answers on its bridge) and tries
-    // them as well. Seen on 23 Nov 2026: Screen Sharing, Kerberos and DNS on this Mac answered a VM over link-local IPv6.
-    let script = format!("sleep 3; ping -6 -c 2 -W 1 ff02::1%eth0 >/dev/null 2>&1; me=$(ip -6 addr show dev eth0 2>/dev/null | awk '/inet6/{{print $2}}' | cut -d/ -f1); \
-        v6=$(ip -6 neigh show dev eth0 2>/dev/null | awk '{{print $1}}' | while read a; do case \" $me \" in *\" $a \"*) ;; *) echo \"$a%eth0\";; esac; done); \
-        for h in {} $v6; do for p in {}; do (timeout 2 nc -w 1 $h $p </dev/null >/dev/null 2>&1 && echo OPEN $h:$p) & done; done; wait; true",
-        targets.join(" "), ports.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(" "));
+    let script = probe_script(&targets, &ports);
     let mut args: Vec<String> = match rt {
         Runtime::Apple => ["run", "--progress", "none", "--name", &name, "--network", &name, "--no-dns", "--arch", "arm64", "-m", "256M", "-c", "1"].iter().map(|s| s.to_string()).collect(),
         // NET_RAW only for this probe's own fixed script: its IPv6 neighbour ping.
         Runtime::Podman { oci } => ["run", "--name", &name, "--network", &name, "--dns", "none", "--runtime", oci, "--memory", "256m", "--cap-drop", "ALL", "--cap-add", "NET_RAW"].iter().map(|s| s.to_string()).collect(),
     };
     for a in ["--label", "pavilion.job=probe", "--label", &node_label(), "docker.io/library/alpine:3.22", "sh", "-c", &script] { args.push(a.into()); }
-    let out = tokio::time::timeout(Duration::from_secs(120), runtime_command(rt.cli()).args(&args).output()).await;
+    let mut c = runtime_command(rt.cli()); c.args(&args);
+    let out = output_tail(c, 4 << 20, Some(Duration::from_secs(180))).await;
     remove(&rt, &name).await;
-    let out = out.map_err(|_| anyhow!("the exposure probe timed out"))??;
+    let out = out.map_err(|e| if e.kind() == std::io::ErrorKind::TimedOut { anyhow!("the exposure probe timed out") } else { e.into() })?;
     #[allow(unused_mut)]
-    let mut open: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.strip_prefix("OPEN ")).map(String::from).collect();
+    let mut open = probe_says(&String::from_utf8_lossy(&out.stdout), &String::from_utf8_lossy(&out.stderr))?;
     // Windows: also from the distro itself, as its user (what a sandbox escape gets; the distro's egress table) and as
     // root (all of WSL; the Windows firewall rules).
     #[cfg(windows)]
@@ -657,7 +921,7 @@ mod sweep_tests {
     #[test]
     fn every_kind_of_sandbox_carries_the_node_label() {
         let spec = JobSpec { job: "job_x".into(), project: "p".into(), image: "alpine:3.22".into(), cmd: String::new(), cpus: 1, memory_mib: 512, timeout_s: 1,
-            grants: HashMap::new(), env: vec![], warm: None, slot: None, packages: vec![], rosetta: false };
+            grants: HashMap::new(), env: vec![], warm: None, slot: None, packages: vec![], rosetta: false, private: vec![] };
         for rt in [Runtime::Apple, Runtime::Podman { oci: "krun" }] {
             let f = sandbox_flags(&rt, "pav-job_x", &spec);
             assert!(f.windows(2).any(|w| w[0] == "--label" && w[1] == node_label()), "{f:?}");
@@ -670,7 +934,7 @@ mod sweep_tests {
     #[test]
     fn rosetta_only_when_asked_and_only_on_apple_container() {
         let mut spec = JobSpec { job: "job_x".into(), project: "p".into(), image: "pavilion-android:1".into(), cmd: String::new(), cpus: 2, memory_mib: 4096, timeout_s: 1,
-            grants: HashMap::new(), env: vec![], warm: None, slot: None, packages: vec![], rosetta: false };
+            grants: HashMap::new(), env: vec![], warm: None, slot: None, packages: vec![], rosetta: false, private: vec![] };
         for rt in [Runtime::Apple, Runtime::Podman { oci: "krun" }] { assert!(!sandbox_flags(&rt, "pav-job_x", &spec).contains(&"--rosetta".to_string())); }
         spec.rosetta = true;
         let apple = sandbox_flags(&Runtime::Apple, "pav-job_x", &spec);
@@ -690,5 +954,122 @@ mod running_tests {
         assert!(super::apple_running(&serde_json::json!({ "status": { "state": "running", "networks": [] } })));
         assert!(!super::apple_running(&serde_json::json!({ "status": { "state": "stopped" } })));
         assert!(!super::apple_running(&serde_json::json!({ "status": "stopped" })));
+    }
+}
+
+#[cfg(test)]
+mod warm_tests {
+    use super::*;
+    fn box_of(image: &str, busy: bool) -> WarmBox {
+        WarmBox { name: "pav-wt".into(), project: "shop".into(), image: image.into(), gw: String::new(), sub: (0, 0), memory_mib: 1, last: std::time::Instant::now(), keep: Duration::from_secs(60), busy, job: "job_first".into(), ready: true }
+    }
+    #[tokio::test]
+    async fn a_second_step_waits_for_its_sandbox_and_can_be_stopped() {
+        let (ms, long) = (Duration::from_millis(10), Duration::from_secs(20));
+        wait_turn("t/none", "shop", "a", "job_w0", long, ms).await.unwrap(); // no sandbox yet
+        warm_boxes().lock().await.insert("t/one".into(), box_of("a", true));
+        // Busy: it gives up only after its time, in words the Gate puts back in line.
+        let e = wait_turn("t/one", "shop", "a", "job_w1", ms * 3, ms).await.unwrap_err().to_string();
+        assert!(e.starts_with("the warm sandbox for this task is busy"), "{e}");
+        assert!(wait_turn("t/one", "other", "a", "job_w2", long, ms).await.is_err()); // never another project's
+        let waits = tokio::spawn(async move { wait_turn("t/one", "shop", "a", "job_w3", long, ms).await });
+        tokio::time::sleep(ms * 5).await;
+        assert!(!waits.is_finished());
+        warm_boxes().lock().await.get_mut("t/one").unwrap().busy = false;
+        waits.await.unwrap().unwrap();
+        // Stopped while it waits.
+        warm_boxes().lock().await.get_mut("t/one").unwrap().busy = true;
+        let waits = tokio::spawn(async move { wait_turn("t/one", "shop", "a", "job_w4", long, ms).await });
+        tokio::time::sleep(ms * 5).await;
+        *warm_waiting().lock().unwrap().get_mut("job_w4").unwrap() = true;
+        assert!(waits.await.unwrap().unwrap_err().to_string().starts_with("stopped while it waited"));
+        assert!(!warm_waiting().lock().unwrap().contains_key("job_w4"));
+        warm_boxes().lock().await.remove("t/one");
+    }
+}
+
+/// The checks of 7 Dec 2026 (docs/security-audit-2026-12-07-node.md).
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_probe_that_did_not_finish_proves_nothing() {
+        assert!(probe_says("", "Error: image not found\n").unwrap_err().to_string().contains("image not found"));
+        assert!(probe_says("OPEN 10.89.251.1:22\n", "").is_err(), "cut short");
+        assert_eq!(probe_says("PROBE DONE\n", "").unwrap(), Vec::<String>::new());
+        assert_eq!(probe_says("OPEN 10.89.251.1:22\r\nPROBE DONE\r\n", "").unwrap(), vec!["10.89.251.1:22"]);
+    }
+
+    /// The probe's own script under `sh`, with stand-ins for `nc` and `timeout`: nothing is dialled.
+    #[cfg(unix)]
+    #[test]
+    fn the_probe_tries_everything_and_says_when_it_cannot() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("pav-probe-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap();
+        let tool = |n: &str, body: &str| { let p = dir.join(n); std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap(); std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap(); };
+        for t in ["ip", "ping", "sleep"] { tool(t, ":"); }
+        tool("timeout", "shift; exec \"$@\"");
+        let path = format!("{}:/usr/bin:/bin", dir.display());
+        // A Mac's /bin/sh is bash 3.2, which can't read a `case` inside `$(…)`; dash is kin to the shell in the probe's image.
+        let sh = if std::path::Path::new("/bin/dash").exists() { "/bin/dash" } else { "/bin/sh" };
+        let run = |s: &str, path: &str| { let o = std::process::Command::new(sh).args(["-c", s]).env("PATH", path).output().unwrap(); probe_says(&String::from_utf8_lossy(&o.stdout), &String::from_utf8_lossy(&o.stderr)) };
+        let (targets, ports) = (vec!["10.0.0.1".to_string(), "10.0.0.2".to_string()], (1..=90).collect::<Vec<u16>>());
+        tool("nc", "[ \"$3:$4\" = 10.0.0.2:90 ] || [ \"$3:$4\" = 10.0.0.1:1 ]");
+        let mut open = run(&probe_script(&targets, &ports), &path).unwrap(); open.sort();
+        assert_eq!(open, vec!["10.0.0.1:1", "10.0.0.2:90"]); // 180 attempts: more than one round
+        let only = dir.join("bin"); std::fs::create_dir_all(&only).unwrap(); // a PATH with no nc at all
+        assert!(run(&probe_script(&targets, &ports), &only.to_string_lossy()).unwrap_err().to_string().contains("no nc in the probe's image"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leaked_networks_never_use_up_the_probes_subnets() {
+        // As found on a Mac on 7 Dec 2026: three of the four probe subnets held by networks left behind; here all four.
+        let leaked: Vec<Value> = (251..=254).map(|n| json!({ "configuration": { "creationDate": "2026-12-07T01:32:58Z", "labels": { "pavilion.job": "probe" }, "name": format!("pav-probe-{n}") },
+            "id": format!("pav-probe-{n}"), "status": { "ipv4Subnet": format!("10.89.{n}.0/24") } })).collect();
+        let s = free_subnet(&leaked, true).unwrap();
+        assert!(s.starts_with("10.89.") && !leaked.iter().any(|l| l["status"]["ipv4Subnet"] == s), "{s}");
+        assert!(["10.89.251.0/24", "10.89.252.0/24"].contains(&free_subnet(&leaked[2..], true).unwrap().as_str()));
+        let podman: Vec<Value> = (1..=250).map(|n| json!({ "name": "x", "subnets": [{ "subnet": format!("10.89.{n}.0/24") }] })).collect();
+        assert!(free_subnet(&podman, false).is_err() && free_subnet(&podman[1..], false).unwrap() == "10.89.1.0/24");
+        // Old ones from before the node label: the installed node's to clean, a test node's never.
+        assert_eq!(stale_networks(&leaked, "me", true, None).len(), 4);
+        assert!(stale_networks(&leaked, "me", false, None).is_empty());
+        let net = |name: &str, job: &str, node: &str, at: &str| json!({ "configuration": { "name": name, "creationDate": at, "labels": { "pavilion.job": job, "pavilion.node": node } } });
+        let l = [net("pav-probe-1", "probe", "me", "2026-12-07T01:00:00Z"), net("pav-probe-2", "probe", "me", "2026-12-07T09:00:00Z"), net("pav-job_1", "job_1", "me", "2026-12-07T01:00:00Z"),
+            net("pav-probe-3", "probe", "other", "2026-12-07T01:00:00Z"), json!({ "configuration": { "name": "default", "labels": {} } })];
+        assert_eq!(stale_networks(&l, "me", true, Some("2026-12-07T08:45")), vec!["pav-probe-1"]);
+        assert_eq!(stale_networks(&l, "me", true, None), vec!["pav-probe-1", "pav-probe-2", "pav-job_1"]);
+        assert_eq!(stale_networks(&[json!({ "name": "pav-x", "labels": { "pavilion.job": "x", "pavilion.node": "me" } })], "me", false, None), vec!["pav-x"]); // Podman's shape
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_the_end_of_a_jobs_output_is_held() {
+        let sh = |s: &str| { let mut c = Command::new("/bin/sh"); c.args(["-c", s]); c };
+        let o = output_tail(sh("head -c 5000000 /dev/zero | tr '\\0' a; echo END; echo bad >&2; exit 3"), 1000, None).await.unwrap();
+        assert_eq!((o.status.code(), o.stdout.len()), (Some(3), 1000));
+        assert!(o.stdout.ends_with(b"aEND\n") && o.stderr == b"bad\n");
+        let t = std::time::Instant::now();
+        let e = output_tail(sh("exec sleep 30"), 1000, Some(Duration::from_millis(200))).await.unwrap_err();
+        assert!(e.kind() == std::io::ErrorKind::TimedOut && t.elapsed() < Duration::from_secs(5));
+        assert!(cli_limit(&["run", "-d"]) > cli_limit(&["stop"]));
+    }
+
+    #[tokio::test]
+    async fn a_job_lets_go_of_its_own_sandbox_only() {
+        let mk = |name: &str, job: &str| WarmBox { name: name.into(), project: "shop".into(), image: "a".into(), gw: String::new(), sub: (0, 0), memory_mib: 1, last: std::time::Instant::now(),
+            keep: Duration::from_secs(60), busy: true, job: job.into(), ready: true };
+        // job_old was stopped; its key is already job_new's, in another sandbox. job_old winding down must not free it.
+        warm_boxes().lock().await.insert("t/held".into(), mk("pav-wnew", "job_new"));
+        Held { key: "t/held".into(), name: "pav-wold".into(), job: "job_old".into(), done: false }.free().await;
+        assert!(warm_boxes().lock().await["t/held"].busy);
+        assert!(!take_if("t/held", |b| b.name == "pav-wold").await);
+        Held { key: "t/held".into(), name: "pav-wnew".into(), job: "job_new".into(), done: false }.free().await;
+        assert!(!warm_boxes().lock().await["t/held"].busy);
+        assert!(take_if("t/held", |b| b.name == "pav-wnew").await);
     }
 }

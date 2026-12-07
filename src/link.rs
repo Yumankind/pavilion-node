@@ -17,26 +17,26 @@ struct Running { started_ms: u64, memory_mib: u64 }
 
 /// What a sandbox could reach on this machine at the last probe. Jobs are refused unless it's empty.
 #[derive(Clone, Default)]
-struct Exposure { ports: Vec<u16>, open: Vec<String>, checked: bool, error: Option<String> }
+struct Exposure { ports: Vec<u16>, open: Vec<String>, checked: bool, error: Option<String>, rule: Option<std::time::SystemTime> }
 
 /// The last reason the exposure probe couldn't run, so it is said once, and its recovery said too.
 static PROBE_SAID: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
 async fn check_exposure() -> Exposure {
-    let ports = sandbox::exposed_ports();
+    let (ports, rule) = (sandbox::exposed_ports(), crate::platform::firewall_stamp());
     match sandbox::probe_exposure().await {
         Ok(open) => {
             if !open.is_empty() { eprintln!("exposure: sandboxes can reach {}", open.join(", ")); }
             else if !std::mem::take(&mut *PROBE_SAID.lock().unwrap_or_else(|p| p.into_inner())).is_empty() { eprintln!("exposure probe runs again: a sandbox can reach nothing here, jobs can start"); }
             sandbox::set_contained(open.is_empty());
-            Exposure { ports, open, checked: true, error: None }
+            Exposure { ports, open, checked: true, error: None, rule }
         }
         Err(e) => {
             // Said once per different reason: while the probe can't run it is tried again every minute (below).
             let mut said = PROBE_SAID.lock().unwrap_or_else(|p| p.into_inner());
             if *said != e.to_string() { eprintln!("exposure probe: {e}"); *said = e.to_string(); }
             sandbox::set_contained(false);
-            Exposure { ports, open: vec![], checked: false, error: Some(e.to_string()) }
+            Exposure { ports, open: vec![], checked: false, error: Some(e.to_string()), rule }
         }
     }
 }
@@ -90,6 +90,7 @@ pub async fn run_forever() -> Result<()> {
     for p in guard::SwapRule::configured().problems { eprintln!("guard: config.json: {p}"); }
     // Jobs this node was running when it last stopped: their sandboxes go in the sweep below, so each is reported as
     // cut short, through the outbox (outbox.rs), never left "running" at the pavilion.
+    crate::keep::sweep();
     let cut = crate::outbox::recover();
     if !cut.is_empty() { eprintln!("{} job(s) were running when this node last stopped; reported as cut short: {}", cut.len(), cut.join(", ")); }
     let swept = sandbox::sweep().await;
@@ -163,7 +164,8 @@ async fn session(running: Arc<Mutex<HashMap<String, Running>>>) -> Result<End> {
     let ws_url = format!("{}{}", st.gate.replacen("https://", "wss://", 1).replacen("http://", "ws://", 1).trim_end_matches('/'), path);
     let mut req = ws_url.into_client_request()?;
     for (k, v) in signed_headers(&key, &host, "GET", &path, b"") { req.headers_mut().insert(k, v.parse()?); }
-    let (ws, _) = match tokio_tungstenite::connect_async(req).await {
+    let connected = tokio::time::timeout(SEND_WAIT, crate::proxy::connect_ws(req)).await.map_err(|_| anyhow!("connecting: no answer in {} s", SEND_WAIT.as_secs()))?;
+    let (ws, _) = match connected {
         Ok(x) => x,
         Err(tokio_tungstenite::tungstenite::Error::Http(r)) => {
             let body = r.body().as_deref().map(String::from_utf8_lossy).unwrap_or_default().to_string();
@@ -178,10 +180,11 @@ async fn session(running: Arc<Mutex<HashMap<String, Running>>>) -> Result<End> {
     crate::roles::nudge(); // renew host roles at once after a reconnect
 
     // `jobs`: the jobs running here now, so the Gate closes any it thinks run here that don't (job_list, WORK-ROUTING §4).
-    tx.send(Message::text(json!({ "t": "hello", "lastSeq": st.last_seq, "jobs": job_list(&running).await }).to_string())).await?;
-    let send_inventory = |x: &Exposure, jobs: Vec<String>| { let x = exposure_json(x); async move { let mut inv = crate::inventory::collect().await; inv["sandbox_exposure"] = x; json!({ "t": "inventory", "inventory": inv, "jobs": jobs }).to_string() } };
-    // Report what this machine is first, then check what its sandboxes can reach. No jobs until that check is clean.
-    tx.send(Message::text(send_inventory(&Exposure::default(), job_list(&running).await).await)).await?;
+    say(&mut tx, json!({ "t": "hello", "lastSeq": st.last_seq, "jobs": job_list(&running).await }).to_string()).await?;
+    // What this machine is, first; then what its sandboxes can reach. No jobs until that check is clean. Collected in its
+    // own task (`Collect`): a tool that hangs would otherwise stop this loop, its heartbeat and every stop with it.
+    let mut inventory = Collect::default();
+    inventory.ask();
     // The probe runs a container (~10 s): in its own task, so the Gate's messages (a stream opened now) are read meanwhile.
     // Until it answers, `exposure` is unchecked, so jobs are refused as before.
     let mut exposure = Exposure::default();
@@ -190,6 +193,7 @@ async fn session(running: Arc<Mutex<HashMap<String, Running>>>) -> Result<End> {
     // Media models change when one is verified, added or its drive comes and goes, and with the loaded model: checked
     // every 15 s, sent only when something changed.
     let mut media_check = tokio::time::interval(Duration::from_secs(15));
+    let mut net_fp = crate::private_net::fingerprint();
     crate::media::inventory_changed();
     let mut reap = tokio::time::interval(Duration::from_secs(30));
     // The full record again every 15 minutes (docs/WORK-ROUTING.md §4): power and simulators change without an event.
@@ -206,9 +210,14 @@ async fn session(running: Arc<Mutex<HashMap<String, Running>>>) -> Result<End> {
     // Job ends the Gate hasn't acknowledged (outbox.rs): sent again now, after `hello`, and on every reconnect.
     crate::outbox::socket_up(out_tx.clone());
     let mut ping = tokio::time::interval(Duration::from_secs(30));
+    // After a stall (a sleeping computer, a long step here) one ping goes, not a burst of them.
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut silence = Silence::default();
+    let mut reaping: Option<tokio::task::JoinHandle<()>> = None;
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     let mut watch = guard::Watch::default();
     let mut last_level = Level::Green;
+    let mut level_said = false; // said once on every connection: the Gate may still hold what was true before a crash
     // The software list (software.rs, docs/MACHINES.md §4b): on connect, whenever a package database changes (checked
     // every 15 minutes), and at least daily. Devices on the network (lan.rs): only when switched on here, every 15 minutes.
     let mut soft = tokio::time::interval(Duration::from_secs(900));
@@ -225,11 +234,19 @@ async fn session(running: Arc<Mutex<HashMap<String, Running>>>) -> Result<End> {
         tokio::select! {
             done = async { probing.as_mut().expect("checked by the guard").await }, if probing.is_some() => {
                 probing = None;
-                if let Ok(e) = done { exposure = e; tx.send(Message::text(send_inventory(&exposure, job_list(&running).await).await)).await?; }
+                if let Ok(e) = done { exposure = e; inventory.ask(); }
+            }
+            done = async { inventory.task.as_mut().expect("checked by the guard").await }, if inventory.task.is_some() => {
+                // What sandboxes reach and what runs here, as they are now, not as they were when the collecting began.
+                if let Some(mut inv) = inventory.done(done.ok().flatten()) {
+                    inv["sandbox_exposure"] = exposure_json(&exposure);
+                    say(&mut tx, json!({ "t": "inventory", "inventory": inv, "jobs": job_list(&running).await }).to_string()).await?;
+                }
             }
             m = rx.next() => {
                 let Some(m) = m else { return Ok(End::Again) };
                 let m = m?;
+                silence.heard();
                 let Message::Text(t) = m else {
                     if let Message::Close(f) = m {
                         if let Some(why) = f.as_ref().and_then(|f| close_removed(u16::from(f.code), &f.reason)) { return Ok(End::Removed(why)); }
@@ -275,7 +292,9 @@ async fn session(running: Arc<Mutex<HashMap<String, Running>>>) -> Result<End> {
                     if let Some(job) = v["job"].as_str().filter(|j| j.len() <= 40) {
                         if running.lock().await.contains_key(job) {
                             eprintln!("stopping {job}: {}", v["why"].as_str().unwrap_or("the pavilion asked").chars().take(120).collect::<String>());
-                            let j = job.to_string(); tokio::spawn(async move { sandbox::stop(&j).await });
+                            // `save`: the pavilion ends it at a budget, with the job still open there: its work is pushed first.
+                            let (j, save) = (job.to_string(), v["save"] == true);
+                            tokio::spawn(async move { if save { sandbox::stop_saved(&j, std::time::Duration::from_secs(45)).await } else { sandbox::stop(&j).await } });
                         }
                     }
                 } else if v["t"] == "job.ack" {
@@ -329,11 +348,14 @@ async fn session(running: Arc<Mutex<HashMap<String, Running>>>) -> Result<End> {
                     crate::relay::cancel(v["id"].as_str().unwrap_or_default(), v["reason"].as_str().map(|r| match r { "client-gone" => "the caller went away", "deadline" => "the call ran past its deadline", "stopped" => "the owner stopped it", _ => "cancelled" }).unwrap_or("cancelled"));
                 }
             }
-            Some(v) = out_rx.recv() => { tx.send(Message::text(v.to_string())).await?; }
-            _ = ping.tick() => { tx.send(Message::text(r#"{"t":"ping"}"#)).await?; }
-            _ = full.tick() => { tx.send(Message::text(send_inventory(&exposure, job_list(&running).await).await)).await?; }
+            Some(v) = out_rx.recv() => { say(&mut tx, v.to_string()).await?; }
+            _ = ping.tick() => {
+                if silence.ping() { return Err(anyhow!("the Gate answered none of the last {UNANSWERED} heartbeats: connecting again")); }
+                say(&mut tx, r#"{"t":"ping"}"#).await?; }
+            _ = full.tick() => { inventory.ask(); }
             _ = soft.tick() => {
-                let fp = tokio::task::spawn_blocking(crate::software::fingerprint).await.unwrap_or_default();
+                let Ok(fp) = tokio::time::timeout(Duration::from_secs(10), tokio::task::spawn_blocking(crate::software::fingerprint)).await else { continue };
+                let fp = fp.unwrap_or_default();
                 if fp != soft_fp || soft_at.map_or(true, |t| t.elapsed() > Duration::from_secs(86_400)) {
                     (soft_fp, soft_at) = (fp, Some(std::time::Instant::now()));
                     let out = out_tx.clone();
@@ -342,15 +364,23 @@ async fn session(running: Arc<Mutex<HashMap<String, Running>>>) -> Result<End> {
                 let out = out_tx.clone();
                 tokio::spawn(async move { if let Some(lan) = crate::lan::collect().await { let _ = out.send(json!({ "t": "lan", "lan": lan })); } });
             }
-            _ = reap.tick() => { let n = sandbox::reap_warm(false).await; if n > 0 { eprintln!("removed {n} warm sandbox(es) idle past their time"); } }
+            _ = reap.tick() => if reaping.as_ref().map_or(true, |h| h.is_finished()) {
+                reaping = Some(tokio::spawn(async { let n = sandbox::reap_warm(false).await; if n > 0 { eprintln!("removed {n} warm sandbox(es) idle past their time"); } }));
+            },
             _ = media_check.tick() => {
-                if crate::media::inventory_changed() { tx.send(Message::text(send_inventory(&exposure, job_list(&running).await).await)).await?; }
+                // The ceiling's private destinations changed (a line added or removed, docs/PRIVATE-NETWORKS.md): the
+                // inventory again at once, with a fresh reachability check, so the machine page and the scheduler follow.
+                let net = crate::private_net::fingerprint();
+                let net_changed = net != net_fp;
+                net_fp = net;
+                if crate::media::inventory_changed() | crate::inventory::loaded_changed() | net_changed { inventory.ask(); }
             }
             _ = recheck.tick() => {
-                // Probe again when the set of listening ports changes (a new dev server, Screen Sharing turned on…), and
+                // Probe again when the set of listening ports changes (a new dev server, Screen Sharing turned on…), when the
+                // firewall rule was loaded or removed since (else jobs stayed refused until the next start), and
                 // while the last probe couldn't run at all (Apple container not up yet after a restart): jobs stay
                 // refused until one succeeds, so without this a slow start would keep the machine idle until the next run.
-                if probing.is_none() && (sandbox::exposed_ports() != exposure.ports || !exposure.checked) && running.lock().await.is_empty() {
+                if probing.is_none() && (sandbox::exposed_ports() != exposure.ports || !exposure.checked || crate::platform::firewall_stamp() != exposure.rule) && running.lock().await.is_empty() {
                     probing = Some(tokio::spawn(check_exposure()));
                 }
             }
@@ -367,9 +397,10 @@ async fn session(running: Arc<Mutex<HashMap<String, Running>>>) -> Result<End> {
                 } else if paused && !now_paused { eprintln!("resumed by this computer's owner"); }
                 paused = now_paused;
                 let (lvl, why) = if paused { (Level::Critical, "paused by this computer's owner (pavilion-node resume, on it, starts it again)".to_string()) } else { guard::level(&s, &guard::Limits::configured(&s), growth) };
-                if lvl != last_level {
-                    eprintln!("guard: {:?} → {:?} ({why})", last_level, lvl);
-                    tx.send(Message::text(json!({ "t": "pressure", "level": lvl, "why": why, "sample": s }).to_string())).await?;
+                if lvl != last_level || !level_said {
+                    if lvl != last_level { eprintln!("guard: {:?} → {:?} ({why})", last_level, lvl); }
+                    level_said = true;
+                    say(&mut tx, json!({ "t": "pressure", "level": lvl, "why": why, "sample": s }).to_string()).await?;
                     last_level = lvl;
                 }
                 crate::monitor::guard_level(lvl, &why, growth);
@@ -383,9 +414,47 @@ async fn session(running: Arc<Mutex<HashMap<String, Running>>>) -> Result<End> {
                 let mut line = crate::live::line(&s, &guard::Limits::defaults(&s), lvl, n, used, crate::media::loaded_model(), sandbox::warm_keys().await, crate::accounts::current());
                 line["jobs"] = json!(sorted(jobs)); // which jobs run here: the Gate's reconcile (WORK-ROUTING §4)
                 line["live_agent"] = crate::live_agent::line_now(); // live sessions' lease: on, places free, the LiveKit server (LIVE.md §3)
-                if let Some(m) = crate::live::tick(line) { tx.send(Message::text(m.to_string())).await?; }
+                if let Some(m) = crate::live::tick(line) { say(&mut tx, m.to_string()).await?; }
             }
         }
+    }
+}
+
+/// How long connecting, or handing one message to the socket, may take before the link is taken for dead.
+const SEND_WAIT: Duration = Duration::from_secs(60);
+/// Sends one message, or ends the session: on a dead connection with a full buffer a send never returns, and the loop
+/// with it (audit 7 Dec 2026).
+async fn say<S: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin>(tx: &mut S, text: impl Into<String>) -> Result<()> { say_within(tx, text.into(), SEND_WAIT).await }
+async fn say_within<S: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin>(tx: &mut S, text: String, most: Duration) -> Result<()> {
+    Ok(tokio::time::timeout(most, tx.send(Message::text(text))).await.map_err(|_| anyhow!("the link took no message for {} s: connecting again", most.as_secs()))??)
+}
+
+/// Heartbeats the Gate left unanswered. Every Gate answers `{"t":"ping"}` (Cloudflare does it without waking the pavilion),
+/// so this many in a row, 30 s apart, with nothing else read either, is a dead connection: a cable pulled, a router's
+/// forgotten connection. Without it the machine looked connected to itself until TCP gave up, or for ever.
+const UNANSWERED: u8 = 3;
+#[derive(Default)]
+struct Silence(u8);
+impl Silence {
+    fn heard(&mut self) { self.0 = 0; }
+    /// Before each ping; true: the last `UNANSWERED` brought nothing.
+    fn ping(&mut self) -> bool { if self.0 >= UNANSWERED { return true; } self.0 += 1; false }
+}
+
+/// The inventory, collected beside the link's loop: one at a time, 2 minutes at most, and once more when asked meanwhile.
+#[derive(Default)]
+struct Collect { task: Option<tokio::task::JoinHandle<Option<Value>>>, again: bool }
+impl Collect {
+    fn ask(&mut self) { self.ask_with(crate::inventory::collect, Duration::from_secs(120)) }
+    fn ask_with<F: std::future::Future<Output = Value> + Send + 'static>(&mut self, collect: impl FnOnce() -> F, most: Duration) {
+        if self.task.is_some() { self.again = true; return; }
+        let f = collect();
+        self.task = Some(tokio::spawn(async move { tokio::time::timeout(most, f).await.map_err(|_| eprintln!("link: this machine's inventory took over {} s: not sent this time", most.as_secs())).ok() }));
+    }
+    fn done(&mut self, inv: Option<Value>) -> Option<Value> {
+        self.task = None;
+        if std::mem::take(&mut self.again) { self.ask(); }
+        inv
     }
 }
 
@@ -420,12 +489,24 @@ async fn shed(lvl: Level, why: &str, running: &Arc<Mutex<HashMap<String, Running
         v.sort_by_key(|(_, x)| std::cmp::Reverse((x.started_ms, x.memory_mib)));
         if lvl == Level::Critical { v.iter().map(|(k, _)| (*k).clone()).collect() } else { v.first().map(|(k, _)| vec![(*k).clone()]).unwrap_or_default() }
     };
+    // Red: one at a time, so while one is saving its work no other is stopped.
+    let saving: Vec<String> = running.lock().await.keys().filter(|j| crate::outbox::is_stopping(j)).cloned().collect();
+    if lvl == Level::Red && !saving.is_empty() { return; }
     for job in victims {
+        if saving.contains(&job) { tokio::spawn(async move { sandbox::stop_within(&job, std::time::Duration::from_secs(5)).await }); continue; } // it got worse meanwhile: no more time
         eprintln!("guard: stopping {job} ({why})");
-        sandbox::stop(&job).await;
-        // Its end goes through the outbox at once, in the guard's words: kept until the Gate has it, whatever the link
-        // does meanwhile. The exit that follows from the job's own task is a repeat, and the first end wins (outbox.rs).
-        crate::outbox::end(json!({ "t": "job", "job": job, "status": "failed", "note": format!("stopped by this machine's resource guard: {why}") }));
+        let note = format!("stopped by this machine's resource guard: {why}");
+        crate::outbox::stopping(&job, &note);
+        // An agent's job commits and pushes what it has first (sandbox.rs stop_saved), for 45 s, or 10 s when it is critical.
+        let wait = std::time::Duration::from_secs(if lvl == Level::Critical { 10 } else { 45 });
+        let running = running.clone();
+        tokio::spawn(async move {
+            sandbox::stop_saved(&job, wait).await;
+            // Its own task reports its end, with what it pushed. If it doesn't soon, the guard does: the first end wins (outbox.rs).
+            // A job whose files are on their way to the pavilion (keep.rs) gets a minute for that.
+            for n in 0..240 { if !running.lock().await.contains_key(&job) || (n >= 20 && !crate::keep::wanted(&job)) { break; } tokio::time::sleep(std::time::Duration::from_millis(250)).await; }
+            if crate::outbox::is_stopping(&job) { crate::outbox::end(json!({ "t": "job", "job": job, "status": "failed", "note": note })); }
+        });
     }
 }
 
@@ -482,7 +563,7 @@ async fn handle_job(st: &mut State, ev: &Value, running: &Arc<Mutex<HashMap<Stri
         if env["kind"] == "ios-build" { if let Err(why) = limits.as_ref().map_err(Clone::clone).and_then(|j| j.allows_image(env["image"].as_str().unwrap_or_default())) { report(&job, "refused", json!({ "note": why })); return; } }
         return handle_ios(st, env, &job, &kind, now, running, out, level).await;
     }
-    let agent = match env["kind"].as_str() {
+    let mut agent = match env["kind"].as_str() {
         Some("command") => None,
         Some("agent") => match crate::agent::validate(&env, now) { Ok(a) => Some(a), Err(why) => { report(&job, "refused", json!({ "note": why })); return; } },
         Some("cli") => match crate::cli::validate(&env, &crate::cli::configured_tools()) { Ok(c) => { cli_job = Some(c); None } Err(why) => { report(&job, "refused", json!({ "note": why })); return; } },
@@ -499,6 +580,13 @@ async fn handle_job(st: &mut State, ev: &Value, running: &Arc<Mutex<HashMap<Stri
         _ => env["image"].as_str().unwrap_or_default().to_string(),
     };
     if let Err(why) = limits.and_then(|j| j.allows_image(&image)) { report(&job, "refused", json!({ "note": why })); return; }
+    // Private destinations (docs/PRIVATE-NETWORKS.md): only those this computer's ceiling lists, for a Linux sandbox's
+    // broker. The broker checks the ceiling again at every connection; this says no before anything starts.
+    let private = match crate::private_net::job_dests(&env) { Ok(p) => p, Err(why) => { report(&job, "refused", json!({ "note": why })); return; } };
+    if !private.is_empty() {
+        if let Some(why) = private_refusal(&private, cli_job.is_some(), env["sandbox"] == "macos-vm") { report(&job, "refused", json!({ "note": why })); return; }
+        if let Some(a) = agent.as_mut() { a.private = private.clone(); }
+    }
 
     // A command or an agent job for a macOS VM (sandbox/macos_vm.rs, MACHINES.md §13c): its image is one of this Mac's
     // Xcode images, it has no network device (so the exposure probe, which is about job networks, doesn't apply), and it
@@ -532,15 +620,19 @@ async fn handle_job(st: &mut State, ev: &Value, running: &Arc<Mutex<HashMap<Stri
         report(&job, "refused", json!({ "note": why })); return;
     }
     let grants = crate::agent::grants_of(&env);
+    // The files of a job without a repository go back to the pavilion (keep.rs). A signed command runs as it was signed,
+    // in a fresh sandbox, and keeps nothing.
+    let keeps = env["keep"].is_object() && match &agent { Some(a) => a.scratch, None => cli_job.is_none() && !signed && env["warm"]["key"].is_string() };
+    let cmd = env["cmd"].as_str().unwrap_or_default();
     let spec = sandbox::JobSpec {
         job: job.clone(), project: env["project"].as_str().unwrap_or("default").into(), image,
-        cmd: env["cmd"].as_str().unwrap_or_default().into(), cpus: env["cpus"].as_u64().unwrap_or(2) as u32, memory_mib, timeout_s: env["timeoutS"].as_u64().unwrap_or(600), grants,
+        cmd: if keeps && agent.is_none() { crate::keep::in_work_folder(cmd) } else { cmd.into() }, cpus: env["cpus"].as_u64().unwrap_or(2) as u32, memory_mib, timeout_s: env["timeoutS"].as_u64().unwrap_or(600), grants,
         // A command job's package door (docs/MACHINES.md §5f): its clients pointed at the broker, for the registries the envelope names.
         env: crate::agent::package_env(&crate::agent::packages_of(&env)),
         // A signed command runs in a fresh sandbox: the signature doesn't cover a warm one, which something else may have
         // left behind (review of 30 Nov 2026).
         warm: if signed { None } else { env["warm"]["key"].as_str().filter(|k| k.len() <= 200).map(|k| sandbox::Warm { key: k.to_string(), keep_s: env["warm"]["keepS"].as_u64().unwrap_or(600) }) },
-        slot: None, packages: crate::agent::packages_of(&env), rosetta: false,
+        slot: None, packages: crate::agent::packages_of(&env), rosetta: false, private,
     };
     // An agent job on one of this machine's account slots takes the slot now: one job per slot at a time, whatever the
     // pavilion's lease says (accounts.rs). It is given back when the job ends, however it ends.
@@ -563,15 +655,19 @@ async fn handle_job(st: &mut State, ev: &Value, running: &Arc<Mutex<HashMap<Stri
         });
         return;
     }
+    if keeps { crate::keep::want(&job, if agent.is_some() { "/work/scratch" } else { "" }, env["keep"]["back"].as_u64().unwrap_or(0) > 0); }
     tokio::spawn(async move {
+        let keep_key = key.clone();
         // An agent job also reports its result lines, parsed (summary, branch, diff stat, pushed), beside the output.
         let r = match agent {
             Some(a) => crate::agent::run(a, &gate, &pavilion, key).await.map(|(o, r)| (o, Some(r.to_json()))),
             None => sandbox::run(spec, &gate, &pavilion, key).await.map(|o| (o, None)),
         };
         if let Some(s) = &slot { crate::accounts::release(s, &job); }
+        // Work that isn't saved isn't done: the files first, then the job's end.
+        let unsaved = if keeps { crate::keep::deliver(&job, &gate, &pavilion, &keep_key).await.err() } else { None };
         running.lock().await.remove(&job);
-        let msg = match r {
+        let mut msg = match r {
             Ok((o, result)) => {
                 let mut m = json!({ "t": "job", "job": job, "status": if o.exit_code == 0 { "done" } else { "failed" }, "exitCode": o.exit_code, "output": o.output, "note": o.note });
                 if let Some(r) = result { m["result"] = r; }
@@ -579,6 +675,7 @@ async fn handle_job(st: &mut State, ev: &Value, running: &Arc<Mutex<HashMap<Stri
             }
             Err(e) => json!({ "t": "job", "job": job, "status": "failed", "note": e.to_string() }),
         };
+        if let Some(why) = unsaved { msg["status"] = json!("failed"); msg["note"] = json!(why); }
         crate::monitor::end(&kind, &job, msg["status"].as_str().unwrap_or("done"), msg["note"].as_str().unwrap_or(""));
         crate::outbox::end(msg);
     });
@@ -644,6 +741,16 @@ async fn handle_ios(st: &State, env: Value, job: &str, kind: &str, now: u64, run
     }
 }
 
+/// Why this computer won't take a job's private destinations now, in words; None when it will: a Linux sandbox's job
+/// (CLI jobs have no network; macOS VMs have no private route yet) and every destination listed in the ceiling.
+fn private_refusal(private: &[crate::private_net::Dest], cli: bool, macos: bool) -> Option<String> {
+    if cli { return Some("CLI connector jobs have no network, so they can't reach private destinations".into()); }
+    if macos { return Some("private destinations are reached from Linux sandboxes only for now, not from macOS VMs".into()); }
+    let (net, problem) = crate::ceiling::load_network();
+    if let Some(p) = problem { return Some(p); }
+    private.iter().find_map(|d| crate::private_net::refusal(&net.private, d))
+}
+
 /// A `command` or `agent` job for a macOS VM: refused with the reason when this Mac can't take it now, else run in a
 /// fresh VM. An agent job runs Claude Code there with the same placeholders and broker as in the Linux sandbox
 /// (agent.rs `macos_spec`); its account slot is taken for the job and given back however it ends.
@@ -677,7 +784,7 @@ async fn handle_macos_command(st: &State, env: Value, agent: Option<crate::agent
         if let Err(why) = guard::admit(&s, &guard::Limits::defaults(&s), level, used, ms.memory_mib, 0) { report("refused", json!({ "note": why })); return; }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
         let spec = sandbox::JobSpec { job: job.to_string(), project: env["project"].as_str().unwrap_or("default").into(), image: image.clone(), cmd: env["cmd"].as_str().unwrap_or_default().into(),
-            cpus: ms.cpus, memory_mib: ms.memory_mib, timeout_s: env["timeoutS"].as_u64().unwrap_or(1800).clamp(5, 4 * 3600), grants: crate::agent::grants_of(&env), env: vec![], warm: None, slot: None, packages: vec![], rosetta: false };
+            cpus: ms.cpus, memory_mib: ms.memory_mib, timeout_s: env["timeoutS"].as_u64().unwrap_or(1800).clamp(5, 4 * 3600), grants: crate::agent::grants_of(&env), env: vec![], warm: None, slot: None, packages: vec![], rosetta: false, private: vec![] };
         // An agent job on one of this machine's account slots takes the slot now, as in the Linux sandbox (accounts.rs).
         let slot = agent.as_ref().and_then(|a| a.slot.clone());
         if let (Some(sl), Some(a)) = (&slot, &agent) { if let Err(why) = crate::accounts::take(sl, job, a.harness, &crate::accounts::askers(&env), &st.owner_key_id) { report("refused", json!({ "note": why })); return; } }
@@ -751,6 +858,31 @@ async fn handle_remote(st: &State, r: crate::remote::RemoteJob, askers: Vec<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn three_unanswered_heartbeats_are_a_dead_link() {
+        let mut s = Silence::default();
+        assert!(!s.ping() && !s.ping());
+        s.heard(); // a pong, or any message
+        assert!(!s.ping() && !s.ping() && !s.ping(), "90 s of silence is still waited for");
+        assert!(s.ping());
+    }
+    #[tokio::test]
+    async fn a_send_into_a_dead_connection_gives_up() {
+        // A peer that reads nothing: the pipe fills, and the next message can't go.
+        let (near, _far) = tokio::io::duplex(64);
+        let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(near, tokio_tungstenite::tungstenite::protocol::Role::Client, None).await;
+        say_within(&mut ws, "x".into(), Duration::from_millis(200)).await.unwrap();
+        assert!(say_within(&mut ws, "x".repeat(10_000), Duration::from_millis(200)).await.unwrap_err().to_string().contains("took no message"));
+    }
+    #[tokio::test]
+    async fn a_hung_inventory_ends_by_itself_and_only_one_runs() {
+        let mut c = Collect::default();
+        c.ask_with(std::future::pending::<Value>, Duration::from_millis(50));
+        c.ask_with(|| async { json!(1) }, Duration::from_millis(50));
+        assert!(c.again, "asked meanwhile: once more after, not beside it");
+        assert_eq!(c.task.as_mut().unwrap().await.unwrap(), None);
+    }
 
     #[test]
     fn a_removed_machine_is_told_apart_from_a_dropped_link() {

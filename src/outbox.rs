@@ -104,7 +104,8 @@ impl Outbox {
     pub fn recover(&mut self, now: u64) -> Vec<String> {
         let cut: Vec<String> = std::mem::take(&mut self.book.running).into_keys().collect();
         for job in &cut {
-            self.book.ends.entry(job.clone()).or_insert(End { at: now, msg: json!({ "t": "job", "job": job, "status": "failed", "note": RESTART_NOTE }) });
+            let note = crate::keep::left_note(job).map_or(RESTART_NOTE.to_string(), |l| format!("{RESTART_NOTE}; {l}"));
+            self.book.ends.entry(job.clone()).or_insert(End { at: now, msg: json!({ "t": "job", "job": job, "status": "failed", "note": note }) });
         }
         if !cut.is_empty() { self.prune(now); self.save(); }
         cut
@@ -142,7 +143,16 @@ fn send(msg: Value) {
 /// A job started on this node.
 pub fn started(job: &str) { with(|o| o.started(job, now_ms())); }
 /// A job ended (any way it ended): kept, and sent now if the link is up.
-pub fn end(msg: Value) { if let Some(m) = with(|o| o.end(msg, now_ms())) { send(m); } }
+pub fn end(msg: Value) { let msg = told(msg, &mut STOPPED.lock().unwrap_or_else(|p| p.into_inner())); if let Some(m) = with(|o| o.end(msg, now_ms())) { send(m); } }
+/// Jobs this node is stopping, and why: whatever the agent answers to being ended, the job failed, in these words. What
+/// its script pushed meanwhile stays in the message (`result`, `output`).
+static STOPPED: Mutex<std::collections::BTreeMap<String, String>> = Mutex::new(std::collections::BTreeMap::new());
+pub fn stopping(job: &str, why: &str) { STOPPED.lock().unwrap_or_else(|p| p.into_inner()).insert(job.into(), why.into()); }
+pub fn is_stopping(job: &str) -> bool { STOPPED.lock().unwrap_or_else(|p| p.into_inner()).contains_key(job) }
+fn told(mut msg: Value, stopped: &mut std::collections::BTreeMap<String, String>) -> Value {
+    if let Some(why) = msg["job"].as_str().and_then(|j| stopped.remove(j)) { msg["status"] = "failed".into(); msg["note"] = why.into(); }
+    msg
+}
 /// The Gate's `job.ack`.
 pub fn ack(job: &str) { with(|o| { o.ack(job); }); }
 /// At start-up, before the sweep removes this node's sandboxes: the jobs it was running are reported as cut short.
@@ -164,6 +174,13 @@ mod tests {
         let d = std::env::temp_dir().join(format!("pavilion-outbox-{tag}-{}-{}", std::process::id(), rand::random::<u32>()));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+    #[test]
+    fn a_job_being_stopped_failed_whatever_it_says_and_keeps_what_it_pushed() {
+        let mut s = std::collections::BTreeMap::from([("job_a".to_string(), "stopped by the guard".to_string())]);
+        let m = told(json!({ "t": "job", "job": "job_a", "status": "done", "result": { "pushed": "yes" } }), &mut s);
+        assert_eq!((m["status"].as_str(), m["note"].as_str(), m["result"]["pushed"].as_str()), (Some("failed"), Some("stopped by the guard"), Some("yes")));
+        assert_eq!(told(done("job_b"), &mut s), done("job_b")); assert!(s.is_empty());
     }
     fn done(job: &str) -> Value { json!({ "t": "job", "job": job, "status": "done", "exitCode": 0, "output": "ok", "note": "" }) }
 

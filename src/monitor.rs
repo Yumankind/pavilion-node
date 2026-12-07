@@ -195,7 +195,11 @@ pub fn spawn_writer() {
     let started = now_ms();
     tokio::spawn(async move {
         let mut said = false;
-        loop {
+        for turn in 0u64.. {
+            #[cfg(unix)]
+            if turn % 1800 == 0 { crate::platform::service::trim_log(); } // about once an hour
+            #[cfg(not(unix))]
+            let _ = turn;
             if let Err(e) = write_live(&live_now(started)) { if !said { eprintln!("monitor: writing {}: {e}", live_file().display()); said = true; } }
             tokio::time::sleep(EVERY).await;
         }
@@ -427,7 +431,7 @@ pub struct Prev { at_ms: u64, cpu: Option<(u64, u64)>, net: Option<(u64, u64)>, 
 fn rate(now: u64, then: u64, ms: u64) -> Option<u64> { (ms > 0 && now >= then).then(|| (now - then) * 1000 / ms) }
 
 /// The live part `run` wrote, if it is fresh and written by the run that holds this computer's lock.
-fn read_live(holder: Option<u32>) -> Option<Value> { read_live_from(&live_file(), holder) }
+pub(crate) fn read_live(holder: Option<u32>) -> Option<Value> { read_live_from(&live_file(), holder) }
 fn read_live_from(path: &std::path::Path, holder: Option<u32>) -> Option<Value> {
     let v: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
     let fresh = now_ms().saturating_sub(v["at_ms"].as_u64()?) < STALE_MS;

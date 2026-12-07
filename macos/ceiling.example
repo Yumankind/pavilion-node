@@ -40,11 +40,34 @@ devices:
 #  watch: on
 #  control: off
 
+# Who may see screens here (docs/STREAMS.md §2c). signed: every screen of this computer (its own, its sandboxes', VMs' and
+# emulators') is shown only live, encrypted end to end, to a person whose own device signed for it (Settings › Signed
+# commands). No small stills, no list of open windows, and nobody on a phone app or a client's page until those can sign.
+#screens: signed
+
+# Supervised or not (docs/MACHINE-ACCESS.md §14). With this line when the node joins, this computer shares everything it
+# can do with the whole pavilion, and nobody can change that from the cloud. It counts only at the join: changing it
+# later means installing the node again. Personal plan logins are never shared.
+#supervised: no
+
 # H.264 for this Mac's sandbox streams (docs/STREAMS.md step 7): Cisco's openh264, downloaded from Cisco only when its
 # owner switches it on. Without this line its owner may also switch it on from the machine's page in the console (after
 # accepting Cisco's licence there, with their passkey). local-only: only `pavilion-node h264 on`, here, switches it on;
 # switching it off works from both.
 #h264: local-only
+
+# Private destinations (docs/PRIVATE-NETWORKS.md). Hosts inside this Mac's own network (its office LAN, its VPN) that
+# jobs here may reach, each named host:port. Nothing is open unless listed; a job reaches one only when the pavilion
+# grants it (operators and up, never customers' agents), and every connection is in the machine's activity (where, how
+# many bytes, how long; never what was sent). Address ranges (10.2.0.0/28:5432) work but open many hosts: name each one.
+# A mistake in this section opens nothing. `pavilion-node ceiling network <host:port>…` prints lines to paste.
+# proxy / no_proxy: how this node reaches the pavilion through a company web proxy, for a service with no environment
+# (else HTTPS_PROXY); extra_ca: the root certificate of a proxy that inspects TLS, in a root-owned PEM file.
+#network:
+#  private:
+#    - git.corp.example:443
+#    - 10.2.0.15:5432
+#  relay_from_cloud: off
 
 # Work from members' own agents (docs/MACHINES.md §5e). Off unless written here; the pavilion can't set any of it.
 # unattended: on says nobody operates this computer: a request to its owner that nobody answers is then approved by

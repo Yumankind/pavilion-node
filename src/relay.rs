@@ -511,7 +511,7 @@ pub(crate) mod standin {
             ("POST", "/api/show") if ollama => {
                 let caps = match j["model"].as_str() { Some("qwen3:8b") => json!(["completion", "tools", "thinking"]), Some("llava:7b") => json!(["completion", "vision"]), _ => json!(["embedding"]) };
                 // The real answer carries the whole tokenizer and the model file; the node keeps none of it.
-                full(200, "application/json", json!({ "capabilities": caps, "modelfile": "FROM x\n".repeat(200), "template": "{{ .Prompt }}", "license": "L".repeat(5000),
+                full(200, "application/json", json!({ "parameters": if j["model"] == "qwen3:8b" { "stop \"x\"\nnum_ctx 65536" } else { "" }, "capabilities": caps, "modelfile": "FROM x\n".repeat(200), "template": "{{ .Prompt }}", "license": "L".repeat(5000),
                     "details": { "family": "qwen3" }, "model_info": { "general.architecture": "qwen3", "qwen3.context_length": 40960, "tokenizer.ggml.tokens": vec!["tok"; 5000] } }).to_string())
             }
             ("GET", "/api/ps") if ollama => full(200, "application/json", json!({ "models": [{ "name": "qwen3:8b", "model": "qwen3:8b", "size_vram": 5_000_000_000u64, "context_length": 4096 }] }).to_string()),

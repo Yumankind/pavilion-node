@@ -105,10 +105,15 @@ pub fn stun_mapped(b: &[u8], tid: &[u8; 12]) -> Option<SocketAddr> {
 /// WireGuard, ZeroTier, PPP): a viewer would otherwise make this machine probe a private network for it (review #13).
 const NOT_OFFERED: [&str; 18] = ["bridge", "docker", "br-", "veth", "virbr", "vmnet", "vboxnet", "lxc", "lxd", "cni", "podman", "utun", "tailscale", "wg", "zt", "ppp", "ipsec", "tun"];
 
+#[cfg(unix)]
+fn offered(interface: &str) -> bool { !NOT_OFFERED.iter().any(|n| interface.starts_with(n)) }
+
 /// This machine's IPv4 addresses a browser might reach: the one the default route leaves from first, then the others
 /// that are up. Never loopback, link-local, or a container's bridge; at most `MAX_ADDRS`.
 pub fn local_ipv4s() -> Vec<Ipv4Addr> {
     let mut out: Vec<Ipv4Addr> = vec![];
+    #[cfg(unix)]
+    let mut hidden: Vec<Ipv4Addr> = vec![]; // addresses of interfaces in NOT_OFFERED: the default route may be a VPN's
     // Connecting a UDP socket sends nothing: it only picks the route (to a documentation address, RFC 5737).
     if let Ok(s) = std::net::UdpSocket::bind("0.0.0.0:0") {
         if s.connect("192.0.2.1:9").is_ok() { if let Ok(SocketAddr::V4(a)) = s.local_addr() { out.push(*a.ip()); } }
@@ -121,15 +126,18 @@ pub fn local_ipv4s() -> Vec<Ipv4Addr> {
             while !p.is_null() {
                 let a = (*p).ifa_addr;
                 let name = if (*p).ifa_name.is_null() { String::new() } else { std::ffi::CStr::from_ptr((*p).ifa_name).to_string_lossy().into_owned() };
-                if !a.is_null() && (*a).sa_family as i32 == libc::AF_INET && (*p).ifa_flags & libc::IFF_UP as libc::c_uint != 0 && !NOT_OFFERED.iter().any(|n| name.starts_with(n)) {
+                if !a.is_null() && (*a).sa_family as i32 == libc::AF_INET && (*p).ifa_flags & libc::IFF_UP as libc::c_uint != 0 {
                     let sin = &*(a as *const libc::sockaddr_in);
-                    out.push(Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)));
+                    let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                    if offered(&name) { out.push(ip) } else { hidden.push(ip) }
                 }
                 p = (*p).ifa_next;
             }
             libc::freeifaddrs(list);
         }
     }
+    #[cfg(unix)]
+    out.retain(|ip| !hidden.contains(ip));
     let mut seen = vec![];
     for ip in out {
         if ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() || seen.contains(&ip) { continue; }
@@ -147,6 +155,17 @@ pub fn usable(c: &Candidate, loopback: bool) -> bool {
         IpAddr::V4(ip) => !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast() && (loopback || !ip.is_loopback()),
         IpAddr::V6(_) => false,
     }
+}
+
+/// A viewer's candidate line, when it is one we send to.
+fn checked(s: &str, loopback: bool) -> Option<Candidate> {
+    if s.is_empty() || s.len() > MAX_TEXT { return None; }
+    Candidate::from_sdp_string(s.trim().trim_start_matches("a=")).ok().filter(|c| usable(c, loopback))
+}
+/// An offer without its `a=candidate` lines, and those lines.
+fn without_candidates(sdp: &str) -> (String, Vec<String>) {
+    let (cands, rest): (Vec<&str>, Vec<&str>) = sdp.lines().partition(|l| l.trim_start().starts_with("a=candidate"));
+    (rest.iter().map(|l| format!("{}\r\n", l.trim_end())).collect(), cands.iter().map(|l| l.trim().to_string()).collect())
 }
 
 /// What a viewer's peer tells the stream.
@@ -214,7 +233,10 @@ impl Peers {
         let mid = sdp.lines().find_map(|l| l.trim_end().strip_prefix("a=mid:"))
             .filter(|m| (1..=32).contains(&m.len()) && m.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
             .ok_or_else(|| anyhow!("the offer names no mid"))?.to_string();
-        let offer = SdpOffer::from_sdp_string(sdp).map_err(|e| anyhow!("the offer isn't one: {e}"))?;
+        // Candidates inside the offer get the same checks and limit as trickled ones (audit 7 Dec 2026): given to str0m
+        // with the offer, they'd make this machine send packets to any address a viewer wrote there, its own included.
+        let (sdp, inside) = without_candidates(sdp);
+        let offer = SdpOffer::from_sdp_string(&sdp).map_err(|e| anyhow!("the offer isn't one: {e}"))?;
         let ips = if self.opts.loopback { vec![Ipv4Addr::LOCALHOST] } else { local_ipv4s() };
         let mut socks = vec![];
         for ip in ips {
@@ -235,6 +257,8 @@ impl Peers {
             drain(&mut rtc, &socks, &local, &mut events).map_err(|e| anyhow!(e))?;
         }
         let answer = rtc.sdp_api().accept_offer(offer).map_err(|e| anyhow!("the offer can't be answered: {e}"))?;
+        let mut remotes = 0;
+        for c in inside.iter().filter_map(|c| checked(c, self.opts.loopback)).take(MAX_REMOTE) { rtc.add_remote_candidate(c); remotes += 1; }
         drain(&mut rtc, &socks, &local, &mut events).map_err(|e| anyhow!(e))?;
 
         self.gen += 1;
@@ -243,7 +267,7 @@ impl Peers {
         let say = move |u: Up| { let _ = up.send((seat, gen, u)); };
         for c in ours { say(Up::Candidate(json!({ "candidate": c, "sdpMid": mid, "sdpMLineIndex": 0 }))); }
         let task = tokio::spawn(run(Run { rtc, socks, local, events, mid, stun: self.opts.stun.clone() }, rx, say));
-        self.peers.insert(seat, Peer { gen, tx, open: false, remotes: 0, task });
+        self.peers.insert(seat, Peer { gen, tx, open: false, remotes, task });
         Ok(answer.to_sdp_string())
     }
 
@@ -251,9 +275,8 @@ impl Peers {
     pub fn remote(&mut self, seat: u8, c: &Value) {
         let Some(p) = self.peers.get_mut(&seat) else { return };
         let Some(s) = c["candidate"].as_str() else { return };
-        if s.is_empty() || s.len() > MAX_TEXT || p.remotes >= MAX_REMOTE { return; }
-        let Ok(cand) = Candidate::from_sdp_string(s.trim().trim_start_matches("a=")) else { return };
-        if !usable(&cand, self.opts.loopback) { return; }
+        if p.remotes >= MAX_REMOTE { return; }
+        let Some(cand) = checked(s, self.opts.loopback) else { return };
         p.remotes += 1;
         let _ = p.tx.try_send(Cmd::Remote(cand));
     }
@@ -554,6 +577,26 @@ mod tests {
         match peers.next().await { (3, Event::Candidate(c)) => { assert_eq!(c["sdpMid"], "0"); assert_eq!(c["sdpMLineIndex"], 0); assert!(c["candidate"].as_str().unwrap().contains("127.0.0.1")); } other => panic!("{other:?}") }
         assert!(peers.offer(4, &sdp.replace("a=mid:0", "a=mid:0 1")).unwrap().is_err(), "a mid that isn't one");
         assert!(peers.offer(5, &"x".repeat(5000)).is_none(), "too big");
+    }
+
+    /// Audit 7 Dec 2026: candidates written into the offer skipped the checks trickled ones get.
+    #[tokio::test]
+    async fn candidates_inside_an_offer_are_checked_like_trickled_ones() {
+        let line = |ip: &str, port: u16| format!("a=candidate:1 1 udp 2113937151 {ip} {port} typ host\r\n");
+        let sdp = chrome_offer() + &line("127.0.0.1", 50000) + &line("224.0.0.1", 50000) + &line("192.168.77.20", 50001);
+        let (rest, inside) = without_candidates(&sdp);
+        assert!(!rest.contains("a=candidate") && rest == chrome_offer() && inside.len() == 3);
+        // A machine's own rules (no loopback), so only the LAN address counts.
+        let mut peers = Peers::new(Opts { stun: None, loopback: false });
+        match peers.offer(1, &sdp).expect("taken") {
+            Ok(_) => assert_eq!(peers.peers[&1].remotes, 1),
+            Err(why) => assert!(why.contains("no UDP socket"), "{why}"), // a computer with no network
+        }
+        // And no more than MAX_REMOTE of them.
+        let many = chrome_offer() + &(0..40).map(|i| line("127.0.0.1", 50000 + i)).collect::<String>();
+        let mut peers = Peers::new(Opts { stun: None, loopback: true });
+        peers.offer(1, &many).expect("taken").expect("answered");
+        assert_eq!(peers.peers[&1].remotes, MAX_REMOTE);
     }
 
     /// Plays the browser: an offerer with the `pav` channel on its own socket, until the channel is open, then hands

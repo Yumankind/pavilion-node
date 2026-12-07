@@ -24,6 +24,7 @@ install -d -m 0755 /etc/pavilion-node
 install -m 0644 -o root -g root "$HERE/pavilion.nft" "$RULES"
 nft delete table inet pavilion 2>/dev/null || true
 nft -f "$RULES"
+touch "$RULES" # loaded now: pavilion-node checks its sandboxes again when this time changes
 if command -v systemctl >/dev/null && [ -d /etc/systemd/system ]; then
   cat > "$UNIT" <<EOF
 [Unit]
