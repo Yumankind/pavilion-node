@@ -302,7 +302,13 @@ pub fn put(src: &Path, dest: &Path, mine: Version, good: &dyn Fn(&Path) -> Resul
     if !parent.exists() { std::fs::create_dir_all(parent).map_err(|e| format!("Couldn't make {} ({e}).", parent.display()))?; }
     // One install at a time in this folder (two windows, or the same app opened twice).
     let lock = std::fs::File::open(parent).map_err(|e| e.to_string())?;
-    if unsafe { libc::flock(std::os::unix::io::AsRawFd::as_raw_fd(&lock), libc::LOCK_EX | libc::LOCK_NB) } != 0 { return Err("Pavilion Node is being installed in another window.".into()); }
+    // A program this process starts holds a copy of every open file between its fork and exec, this lock too: wait a
+    // moment for that before saying another install has it (11 Dec 2026: two CI runs failed on it, macOS only).
+    let (fd, until) = (std::os::unix::io::AsRawFd::as_raw_fd(&lock), std::time::Instant::now() + Duration::from_millis(1500));
+    while unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        if std::time::Instant::now() >= until { return Err("Pavilion Node is being installed in another window.".into()); }
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let total = size_of(src);
     let free = crate::platform::disk(parent).0 << 20;
     if free < total + (50 << 20) { return Err(format!("This disk is too full: it needs {} MB.", (total >> 20) + 50)); }
