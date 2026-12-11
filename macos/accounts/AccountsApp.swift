@@ -53,9 +53,11 @@ struct Row: Equatable {
     var meters: [Meter]
     var detail: String
     var unseen: Bool
+    /// A general key's model (OpenRouter, Overblast, a custom service), shown beside the service.
+    var model: String = ""
     var title: String { "\(provider) · \(label)" }
     var kindLine: String {
-        let kind = auth == "api-key" ? "\(vendor) API key" : "Plan"
+        let kind = auth == "api-key" ? "\(vendor) API key\(model.isEmpty ? "" : " · \(model)")" : "Plan"
         let at = (here ? ["this computer"] : []) + elsewhere
         return at.isEmpty ? kind : "\(kind) · \(Words.and(at))"
     }
@@ -84,12 +86,15 @@ struct AView {
     var ordered: Bool
     var orderSet: Bool
     var summary: String
-    var installed: [String: Bool]
+    /// The plans this node can sign in.
+    var plans: [String]
     var terms: String
     /// Pavilion credits for your own work on this computer: off unless turned on here (WORK-ROUTING §21e).
     var creditsHere: Bool
     /// Your other machines where they're on, by name.
     var creditsElsewhere: [String]
+    /// Service keys (Prson): added to your own work's calls to that service only; not in the order.
+    var services: [Row] = []
     var creditsIn: Bool { places.contains { if case .credits = $0 { return true }; return false } }
     /// What the credits row says, for this computer (node/desktop/src/model.rs `credits_words`).
     var creditsWords: String {
@@ -104,10 +109,10 @@ struct AView {
 }
 
 enum Words {
-    static let providers = ["claude-code", "codex", "gemini-cli"]
-    static func provider(_ h: String) -> String { h == "codex" ? "Codex" : h == "gemini-cli" ? "Gemini" : "Claude" }
-    static func vendor(_ h: String) -> String { h == "codex" ? "OpenAI" : h == "gemini-cli" ? "Google" : "Anthropic" }
-    static func providerArg(_ h: String) -> String { h == "codex" ? "codex" : h == "gemini-cli" ? "gemini" : "claude" }
+    static let providers = ["claude-code", "codex", "gemini-cli", "grok", "pi"]
+    static func provider(_ h: String) -> String { h == "codex" ? "Codex" : h == "gemini-cli" ? "Gemini" : h == "grok" ? "Grok" : h == "pi" ? "Pi" : h == "prson" ? "Prson" : "Claude" }
+    static func vendor(_ h: String) -> String { h == "codex" ? "OpenAI" : h == "gemini-cli" ? "Google" : h == "grok" ? "xAI" : h == "pi" ? "Your" : "Anthropic" }
+    static func providerArg(_ h: String) -> String { h == "codex" ? "codex" : h == "gemini-cli" ? "gemini" : h == "grok" ? "grok" : h == "pi" ? "pi" : h == "prson" ? "prson" : "claude" }
     static func vendorArg(_ h: String) -> String { h == "codex" ? "openai" : h == "gemini-cli" ? "google" : "anthropic" }
     static func and(_ xs: [String]) -> String { xs.count < 2 ? (xs.first ?? "") : xs.dropLast().joined(separator: ", ") + " and " + xs.last! }
 
@@ -198,12 +203,14 @@ func buildView(local: J, order: J?, now: Double, tz: TimeZone) -> AView {
     let here = local["node"]["machine"].str ?? ""
     let whereLine = node == .notJoined ? "Not joined to a pavilion yet" : "\(local["node"]["name"].str ?? "this computer") · \(local["node"]["pavilion"].str ?? "")"
     let person = local["person"].isNil ? nil : (name: local["person"]["member"].str ?? "", role: local["person"]["role"].str ?? "")
-    let slots = local["slots"].arr
+    // Service keys (Prson) aren't model accounts: listed on their own, never in the order.
+    let services = local["slots"].arr.filter { $0["auth"].str == "service-key" }
+    let slots = local["slots"].arr.filter { $0["auth"].str != "service-key" }
     func localRow(_ s: J) -> Row {
         let h = s["harness"].str ?? "claude-code", auth = s["auth"].str ?? "plan", st = s["state"].str ?? "signed-out"
-        return Row(harness: h, label: s["label"].str ?? "", provider: Words.provider(h), vendor: Words.vendor(h), auth: auth, state: st,
+        return Row(harness: h, label: s["label"].str ?? "", provider: Words.provider(h), vendor: s["vendor"].str ?? Words.vendor(h), auth: auth, state: st,
                    words: Words.state(st, until: Words.ms(s["limited_until"]), auth: auth, now: now, tz: tz), here: true, elsewhere: [], tone: Words.tone(st),
-                   meters: Words.meters(s["plan"], now: now, tz: tz), detail: Words.detail(s["plan"], used: Int(s["used_today"].num ?? 0), now: now), unseen: false)
+                   meters: Words.meters(s["plan"], now: now, tz: tz), detail: Words.detail(s["plan"], used: Int(s["used_today"].num ?? 0), now: now), unseen: false, model: s["model"].str ?? "")
     }
     var places: [Place] = [], ordered = false, orderSet = false
     let o = order?["order"]
@@ -245,11 +252,14 @@ func buildView(local: J, order: J?, now: Double, tz: TimeZone) -> AView {
     var summary = rows.isEmpty ? "No accounts yet" : rows.count == 1 ? "1 account" : "\(rows.count) accounts"
     if out > 0 { summary += " · \(out) out" }
     if near > 0 { summary += " · \(near) near \(near == 1 ? "its limit" : "their limits")" }
-    var installed: [String: Bool] = [:]
-    for p in Words.providers { installed[p] = local["installed"][p].bool }
     return AView(node: node, whereLine: whereLine, person: person, places: places, ordered: ordered, orderSet: orderSet, summary: summary,
-                 installed: installed, terms: local["terms"].str ?? "Use your own accounts, within each plan's terms.",
-                 creditsHere: local["credits"].bool, creditsElsewhere: (order?["order"]["credits_on"].arr ?? []).compactMap(\.str))
+                 plans: local["plans"].arr.compactMap(\.str), terms: local["terms"].str ?? "Use your own accounts, within each plan's terms.",
+                 creditsHere: local["credits"].bool, creditsElsewhere: (order?["order"]["credits_on"].arr ?? []).compactMap(\.str),
+                 services: services.map { s in
+                     let st = s["state"].str ?? "signed-out"
+                     return Row(harness: s["harness"].str ?? "", label: s["label"].str ?? "", provider: s["provider"].str ?? "Service", vendor: s["vendor"].str ?? "", auth: "service-key", state: st,
+                                words: st == "disabled" ? "Off" : "Added to your own work's calls to its service", here: true, elsewhere: [], tone: Words.tone(st), meters: [], detail: "", unseen: false)
+                 })
 }
 
 func labelOK(_ l: String) -> Bool {
@@ -350,6 +360,9 @@ final class Flow {
 @MainActor
 final class Store: ObservableObject {
     @Published var local: J?
+    /// Signed in on this computer, by their own tools, and not added here yet.
+    @Published var found: [String] = []
+    @Published var ticked: Set<String> = []
     @Published var order: J?
     @Published var view: AView?
     @Published var places: [Place] = []
@@ -374,7 +387,7 @@ final class Store: ObservableObject {
         if !saving { places = v.places }
     }
     func start() {
-        refresh(); refreshOrder()
+        refresh(); refreshOrder(); look()
         timers = [Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in Task { @MainActor in self?.refresh() } },
                   Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in Task { @MainActor in self?.refreshOrder() } }]
     }
@@ -389,6 +402,15 @@ final class Store: ObservableObject {
             switch r { case .success(let v): self.local = v; self.problem = nil; self.rebuild()
             case .failure(.said(let s)): self.problem = s }
         }
+    }
+    func look() {
+        background(["found", "--json"]) { r in
+            if case .success(let v) = r { self.found = v["found"].arr.filter { $0["signed_in"].bool && !$0["added"].bool }.compactMap { $0["harness"].str } }
+        }
+    }
+    func moveFound(_ h: String, onto t: String) {
+        guard h != t, let from = found.firstIndex(of: h), let to = found.firstIndex(of: t) else { return }
+        found.remove(at: from); found.insert(h, at: to)
     }
     func refreshOrder() {
         guard let l = local, !l["person"].isNil else { return }
@@ -445,12 +467,37 @@ final class Store: ObservableObject {
             self.refresh(); self.refreshOrder()
         }
     }
-    func addKey(harness: String, label: String, key: inout String, done: @escaping @MainActor (String?) -> Void) {
+    /// `kind`: anthropic, openai, google, openrouter, overblast, custom or prson; `options`: `--harness=…`, `--model=…`,
+    /// `--api=…`, `--base=…` for a general key (none of them secret: the key alone goes on stdin).
+    func addKey(kind: String, label: String, options: [String] = [], title: String, key: inout String, done: @escaping @MainActor (String?) -> Void) {
         let secret = Node.Secret(key.trimmingCharacters(in: .whitespacesAndNewlines) + "\n")
         key = ""
-        background(["key", Words.vendorArg(harness), label], secret: secret) { r in
-            switch r { case .success: done(nil); self.say("Added \(Words.provider(harness)) · \(label)"); self.refresh(); self.refreshOrder()
+        background(["key", kind, label] + options, secret: secret) { r in
+            switch r { case .success: done(nil); self.say("Added \(title) · \(label)"); self.refresh(); self.refreshOrder()
             case .failure(.said(let s)): done(s) }
+        }
+    }
+    /// Whether Pi is on this computer (`accounts kinds`): the sheet offers it only then.
+    func askPi(_ done: @escaping @MainActor (Bool) -> Void) {
+        background(["kinds"]) { r in if case .success(let v) = r { done(v["key_kinds"].arr.contains { $0["harnesses"].arr.contains { $0.str == "pi" } }) } }
+    }
+    /// The models a general key's service offers (`accounts models <kind>`, the key on stdin when there is one): the
+    /// picker's choices. OpenRouter's list is public; the others answer their own keys only.
+    func listModels(kind: String, base: String, key: String, done: @escaping @MainActor ([Pick]?, String?) -> Void) {
+        let secret = Node.Secret(key.trimmingCharacters(in: .whitespacesAndNewlines) + "\n")
+        background(["models", kind] + (kind == "custom" ? ["--base=\(base.trimmingCharacters(in: .whitespaces))"] : []), secret: secret) { r in
+            switch r {
+            case .success(let v):
+                let money = { (x: Double?) in x.map { $0 == 0 ? "free" : $0.formatted(.currency(code: "USD")) } }
+                done(v["models"].arr.compactMap { m in
+                    guard let id = m["id"].str else { return nil }
+                    var bits: [String] = []
+                    if let c = m["context"].num { bits.append("reads \(Int(c).formatted(.number.notation(.compactName))) tokens") }
+                    if let i = money(m["in_per_m"].num), let o = money(m["out_per_m"].num) { bits.append(i == "free" && o == "free" ? "free" : "\(i) in, \(o) out per million tokens") }
+                    return Pick(id: id, title: m["name"].str ?? id, detail: ([id] + bits).joined(separator: " · "))
+                }, nil)
+            case .failure(.said(let s)): done(nil, s)
+            }
         }
     }
     func signOut() {
@@ -681,6 +728,7 @@ struct Page: View {
             if let v = store.view {
                 personLine(v)
                 Hairline()
+                if !store.found.isEmpty && v.node != .notJoined { FoundRows(store: store, sheet: $sheet); Hairline() }
                 summary(v)
                 list(v)
                 footer(v)
@@ -759,7 +807,7 @@ struct Page: View {
                 if v.orderSet {
                     LinkButton(title: "Back to the usual order") { confirmReset = true }.font(.system(size: 12))
                         .confirmationDialog("Back to the usual order?", isPresented: $confirmReset) { Button("Use the usual order") { store.saveOrder(nil) } }
-                        message: { Text("Your accounts by provider (Claude, Codex, Gemini), and no pavilion credits.") }
+                        message: { Text("Your accounts by provider, and no pavilion credits.") }
                 }
             }
         }
@@ -771,7 +819,7 @@ struct Page: View {
             if places.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("No accounts on this computer yet.").font(.system(size: 13))
-                    Text("Add your Claude, Codex or Gemini plan, or your own API key. The sign-in stays on this computer.").font(.system(size: 12)).foregroundStyle(.secondary)
+                    Text("Add your Claude or Codex plan, or your own API key.").font(.system(size: 12)).foregroundStyle(.secondary)
                 }.padding(.vertical, 16)
             }
             ForEach(Array(places.enumerated()), id: \.element.id) { i, p in
@@ -787,6 +835,23 @@ struct Page: View {
             }
             if !v.creditsIn { Hairline(); CreditsRow(on: v.creditsHere, words: v.creditsWords, index: nil, ordered: v.ordered, store: store) }
             Hairline()
+            if !v.services.isEmpty {
+                Text("Service keys").font(.system(size: 13, weight: .semibold)).frame(maxWidth: .infinity, alignment: .leading).padding(.top, 18).padding(.bottom, 6)
+                ForEach(v.services, id: \.title) { r in
+                    Hairline()
+                    HStack(spacing: 10) {
+                        Circle().fill(r.tone.color).frame(width: 8, height: 8)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(r.title).font(.system(size: 13, weight: .medium))
+                            Text(r.words).font(.system(size: 12)).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button(r.state == "disabled" ? "Turn on" : "Turn off") { store.change(r.state == "disabled" ? "enable" : "disable", r) }.buttonStyle(.link)
+                        Button("Remove", role: .destructive) { store.change("remove", r) }.buttonStyle(.link)
+                    }.padding(.vertical, 10)
+                }
+                Hairline()
+            }
         }
     }
     func footer(_ v: AView) -> some View {
@@ -795,6 +860,53 @@ struct Page: View {
             Text("Sign-ins and keys stay on this computer. The pavilion sees labels, states and usage only.").font(.system(size: 11)).foregroundStyle(.tertiary)
         }
         .padding(.top, 14)
+    }
+}
+
+/// "Found on this computer": tick the plans to use, drag them into order, sign in to each.
+struct FoundRows: View {
+    @ObservedObject var store: Store
+    @Binding var sheet: SheetKind?
+    @State private var dragging: String? = nil
+    @Environment(\.snapshot) private var snapshot
+    var body: some View {
+        let picked = store.found.filter(store.ticked.contains)
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Found on this computer").font(.system(size: 13, weight: .medium))
+            ForEach(store.found, id: \.self) { h in
+                HStack(spacing: 8) {
+                    Toggle(Words.provider(h), isOn: Binding(get: { store.ticked.contains(h) }, set: { on in if on { store.ticked.insert(h) } else { store.ticked.remove(h) } })).toggleStyle(.checkbox).font(.system(size: 13))
+                    Spacer()
+                    if store.found.count > 1 { Image(systemName: "line.3.horizontal").foregroundStyle(.tertiary).accessibilityHidden(true) }
+                }
+                .frame(minHeight: 24).contentShape(Rectangle())
+                .accessibilityAction(named: "Move up") { if let i = store.found.firstIndex(of: h), i > 0 { store.moveFound(h, onto: store.found[i - 1]) } }
+                .modifier(FoundDrag(on: store.found.count > 1 && !snapshot, h: h, dragging: $dragging, store: store))
+            }
+            HStack {
+                Text(store.found.count > 1 ? "Your work uses them from the top. You sign in again for agents." : "You sign in again for agents.").font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                Button("Sign in") { store.ticked = []; sheet = .found(picked) }.disabled(picked.isEmpty)
+            }
+        }
+        .padding(.vertical, 14)
+    }
+}
+struct FoundDrag: ViewModifier {
+    let on: Bool
+    let h: String
+    @Binding var dragging: String?
+    let store: Store
+    func body(content: Content) -> some View {
+        if on { content.onDrag { dragging = h; return NSItemProvider(object: h as NSString) }.onDrop(of: [UTType.text], delegate: Drop(h: h, dragging: $dragging, store: store)) } else { content }
+    }
+    struct Drop: DropDelegate {
+        let h: String
+        @Binding var dragging: String?
+        let store: Store
+        func dropEntered(info: DropInfo) { if let d = dragging { withAnimation(.easeOut(duration: 0.15)) { store.moveFound(d, onto: h) } } }
+        func dropUpdated(info: DropInfo) -> DropProposal? { DropProposal(operation: .move) }
+        func performDrop(info: DropInfo) -> Bool { dragging = nil; return true }
     }
 }
 
@@ -815,7 +927,7 @@ struct Draggable: ViewModifier {
 
 // MARK: - Sheets
 
-enum SheetKind: String, Identifiable { case plan, key, signIn; var id: String { rawValue } }
+enum SheetKind: Identifiable, Equatable { case plan, key, signIn, found([String]); var id: String { "\(self)" } }
 
 struct SheetFrame<C: View>: View {
     let title: String
@@ -833,6 +945,9 @@ struct SheetFrame<C: View>: View {
 struct AddPlanSheet: View {
     @ObservedObject var store: Store
     let close: () -> Void
+    /// Ticked in setup or under "Found on this computer": signed in one after the other, in this order.
+    var queue: [String] = []
+    @State var at = 0
     @State var harness = "claude-code"
     @State var label = ""
     @State var lines: [String] = []
@@ -841,26 +956,20 @@ struct AddPlanSheet: View {
     @State var state: Phase = .ask
     @State var flow: Flow? = nil
     enum Phase: Equatable { case ask, running, done(String), failed(String) }
-    var installed: Bool { store.view?.installed[harness] ?? false }
-    var hint: String {
-        switch harness {
-        case "codex": return "Codex's own sign-in opens in your browser and finishes by itself."
-        case "gemini-cli": return "The Gemini CLI starts below: choose Login with Google, sign in in your browser, ask it one short question so it finishes setting up, then type /quit."
-        default: return "Claude Code's own sign-in opens in your browser. Paste the code it shows back here."
-        }
-    }
+    var more: Bool { at + 1 < queue.count }
+    var hint: String { harness == "claude-code" ? "Open Claude’s sign-in page, then paste the code it shows back here." : "Open the sign-in page and type the code shown here." }
     var body: some View {
-        SheetFrame(title: "Add a plan") {
-            Picker("", selection: $harness) { Text("Claude").tag("claude-code"); Text("Codex").tag("codex"); Text("Gemini").tag("gemini-cli") }
-                .pickerStyle(.segmented).labelsHidden().disabled(state != .ask)
+        SheetFrame(title: queue.isEmpty ? "Add a plan" : queue.count == 1 ? "Sign in to \(Words.provider(harness))" : "Sign in to \(Words.provider(harness)) · \(at + 1) of \(queue.count)") {
+            if queue.isEmpty {
+                Picker("", selection: $harness) { ForEach(store.view?.plans ?? ["claude-code", "codex"], id: \.self) { Text(Words.provider($0)).tag($0) } }
+                    .pickerStyle(.segmented).labelsHidden().disabled(state != .ask)
+            }
             if state == .ask {
                 TextField("Label, like work or personal", text: $label).textFieldStyle(.roundedBorder)
                     .onChange(of: label) { _, v in let l = v.lowercased(); if l != v { label = l } }
-                Text(installed ? hint : "\(Words.provider(harness))'s CLI isn't installed on this computer. Install it first: \(harness == "codex" ? "npm install -g @openai/codex" : harness == "gemini-cli" ? "npm install -g @google/gemini-cli" : "claude.com/claude-code").")
-                    .font(.system(size: 12)).foregroundStyle(installed ? Color.secondary : Tone.warn.color).fixedSize(horizontal: false, vertical: true)
                 if !label.isEmpty && !labelOK(label) { Text("A label is a short lower-case name: letters, digits, - and _.").font(.system(size: 12)).foregroundStyle(Tone.bad.color) }
             } else {
-                Text("\(Words.provider(harness)) · \(label)").font(.system(size: 13, weight: .medium))
+                if state == .running { Text(hint).font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
                 ScrollViewReader { sv in
                     ScrollView {
                         Text(lines.suffix(300).joined()).font(.system(size: 11, design: .monospaced)).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled).id("end")
@@ -868,39 +977,49 @@ struct AddPlanSheet: View {
                     .frame(height: 170).padding(8).background(Color.primary.opacity(0.04))
                     .onChange(of: lines.count) { _, _ in sv.scrollTo("end", anchor: .bottom) }
                 }
-                ForEach(links, id: \.self) { u in
-                    LinkButton(title: "Open the sign-in page", systemImage: "arrow.up.right.square") { if u.hasPrefix("https://"), let url = URL(string: u) { NSWorkspace.shared.open(url) } }
-                }
                 if state == .running {
-                    HStack {
-                        TextField(harness == "claude-code" ? "Paste the code here" : "Type here", text: $typed).textFieldStyle(.roundedBorder).onSubmit(send)
-                        Button("Send", action: send).disabled(typed.isEmpty)
+                    ForEach(links, id: \.self) { u in
+                        LinkButton(title: "Open the sign-in page", systemImage: "arrow.up.right.square") { if u.hasPrefix("https://"), let url = URL(string: u) { NSWorkspace.shared.open(url) } }
+                    }
+                    if harness == "claude-code" {
+                        HStack {
+                            TextField("Paste the code here", text: $typed).textFieldStyle(.roundedBorder).onSubmit(send)
+                            Button("Send", action: send).disabled(typed.isEmpty)
+                        }
                     }
                 }
                 if case .done(let s) = state { Label(s, systemImage: "checkmark.circle.fill").foregroundStyle(Tone.ok.color).font(.system(size: 13)) }
                 if case .failed(let s) = state { Text(s).foregroundStyle(Tone.bad.color).font(.system(size: 12)).fixedSize(horizontal: false, vertical: true) }
             }
-            Text(store.view?.terms ?? "Use your own accounts, within each plan's terms.").font(.system(size: 11)).foregroundStyle(.secondary)
+            Text("\(Words.vendor(harness))’s own sign-in, in a sandbox of its own on this computer. \(store.view?.terms ?? "Use your own accounts, within each plan's terms.")").font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             HStack {
                 Spacer()
                 switch state {
-                case .ask: Button("Cancel", action: close).keyboardShortcut(.cancelAction); Button("Sign in", action: start).keyboardShortcut(.defaultAction).disabled(!labelOK(label) || !installed)
+                case .ask: Button("Cancel", action: close).keyboardShortcut(.cancelAction); Button("Sign in", action: start).keyboardShortcut(.defaultAction).disabled(!labelOK(label))
                 case .running: Button("Cancel") { flow?.cancel(); flow = nil; close() }.keyboardShortcut(.cancelAction)
-                case .done: Button("Done", action: close).keyboardShortcut(.defaultAction)
-                case .failed: Button("Close", action: close).keyboardShortcut(.cancelAction); Button("Try again") { state = .ask; lines = []; links = [] }
+                case .done:
+                    if more { Button("Stop here", action: close).keyboardShortcut(.cancelAction); Button("Next: \(Words.provider(queue[at + 1]))", action: next).keyboardShortcut(.defaultAction) }
+                    else { Button("Done", action: close).keyboardShortcut(.defaultAction) }
+                case .failed:
+                    Button("Close", action: close).keyboardShortcut(.cancelAction)
+                    if more { Button("Skip to \(Words.provider(queue[at + 1]))", action: next) }
+                    Button("Try again") { if queue.isEmpty { state = .ask; lines = []; links = [] } else { start() } }
                 }
             }
         }
+        .onAppear { if !queue.isEmpty && state == .ask { harness = queue[at]; start() } }
     }
+    func next() { at += 1; harness = queue[at]; start() }
     func send() { guard !typed.isEmpty else { return }; flow?.send(typed); typed = "" }
     func start() {
-        guard let f = Flow(["add", Words.providerArg(harness), label, "--app"]) else { state = .failed("Couldn't start the node."); return }
+        guard let f = Flow(["add", Words.providerArg(harness)] + (queue.isEmpty ? [label] : []) + ["--app"]) else { state = .failed("Couldn't start the node."); return }
         lines = []; links = []; state = .running
         f.onEvent = { e in
             switch e["t"].str {
+            case "started": if let l = e["label"].str { label = l }
             case "text": if let t = e["text"].str { lines.append(t) }
             case "url": if let u = e["url"].str, !links.contains(u) { links.append(u) }
-            case "done": state = .done("Signed in: \(Words.provider(harness)) · \(label)"); flow = nil; store.refresh(); store.refreshOrder()
+            case "done": state = .done("Signed in: \(Words.provider(harness)) · \(label)"); flow = nil; store.refresh(); store.refreshOrder(); store.look()
             case "failed": state = .failed(e["error"].str ?? "The sign-in stopped."); flow = nil
             case "ended": if state == .running { state = .failed("The sign-in stopped.") }
             default: break
@@ -910,32 +1029,178 @@ struct AddPlanSheet: View {
     }
 }
 
+/// One choice in a searchable dropdown.
+struct Pick: Identifiable, Equatable { let id, title, detail: String }
+
+/// A dropdown with a search box: the choice is always one of `items` (nothing typed is ever taken as a value).
+struct SearchPicker: View {
+    let placeholder: String
+    let items: [Pick]
+    @Binding var selection: String
+    var note: String? = nil
+    @State private var open = false
+    @State private var query = ""
+    var shown: [Pick] {
+        let q = query.lowercased().split(separator: " ").map(String.init)
+        return items.filter { p in q.allSatisfy { p.title.lowercased().contains($0) || p.id.lowercased().contains($0) } }
+    }
+    var body: some View {
+        Button { if !items.isEmpty { open.toggle() } } label: {
+            HStack(spacing: 6) {
+                Text(items.first { $0.id == selection }?.title ?? (selection.isEmpty ? (note ?? placeholder) : selection))
+                    .foregroundStyle(selection.isEmpty ? Color.secondary : Color.primary).lineLimit(1)
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.up.chevron.down").font(.system(size: 10)).foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 8).padding(.vertical, 5)
+            .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.05)))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).disabled(items.isEmpty)
+        .popover(isPresented: $open, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 6) {
+                TextField("Search \(items.count) models", text: $query).textFieldStyle(.roundedBorder)
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(shown.prefix(400)) { p in
+                            Button { selection = p.id; open = false; query = "" } label: {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(p.title).font(.system(size: 12, weight: p.id == selection ? .semibold : .regular)).lineLimit(1)
+                                    Text(p.detail).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 4).padding(.horizontal, 6)
+                                .background(p.id == selection ? Color.accentColor.opacity(0.12) : .clear).contentShape(Rectangle())
+                            }.buttonStyle(.plain)
+                        }
+                        if shown.isEmpty { Text("Nothing matches.").font(.system(size: 12)).foregroundStyle(.secondary).padding(6) }
+                    }
+                }.frame(height: 300)
+            }
+            .padding(10).frame(width: 400)
+        }
+    }
+}
+
+/// One kind of key the sheet offers (the node's `key_kinds`, accounts_app.rs), in the menu's order.
+struct KeyKind: Identifiable, Equatable {
+    let id, name, hint: String
+    var general = false, service = false, chatOnly = false, custom = false, harness = ""
+    static let all: [KeyKind] = [
+        KeyKind(id: "anthropic", name: "Anthropic", hint: "sk-ant-…", harness: "claude-code"),
+        KeyKind(id: "openai", name: "OpenAI", hint: "sk-…", harness: "codex"),
+        KeyKind(id: "google", name: "Google AI Studio", hint: "AIza…", harness: "gemini-cli"),
+        KeyKind(id: "openrouter", name: "OpenRouter", hint: "sk-or-…", general: true),
+        KeyKind(id: "overblast", name: "Overblast", hint: "ob_live_…", general: true),
+        KeyKind(id: "custom", name: "Another service (OpenAI- or Anthropic-compatible)", hint: "Its API key", general: true, custom: true),
+        KeyKind(id: "prson", name: "Prson", hint: "prs_live_…", service: true),
+        KeyKind(id: "sponsoredtokens", name: "Sponsored Tokens", hint: "", chatOnly: true),
+    ]
+}
+
 struct AddKeySheet: View {
     @ObservedObject var store: Store
     let close: () -> Void
-    @State var harness = "claude-code"
+    @State var kind = "anthropic"
+    @State var runsOn = "claude-code"
+    @State var pi = false
+    @State var api = "chat"
+    @State var model = ""
+    @State var base = ""
     @State var label = ""
     @State var key = ""
     @State var problem: String? = nil
     @State var busy = false
+    /// The service's own models, loaded from it; nil until asked, `listing` while asking.
+    @State var models: [Pick]? = nil
+    @State var listing = false
+    /// A snapshot draws `models` as given and asks nothing.
+    var snapshotList = false
+    @State var listProblem: String? = nil
+    var k: KeyKind { KeyKind.all.first { $0.id == kind } ?? KeyKind.all[0] }
+    /// Asks the service for its models: OpenRouter at once, Overblast once the key is in, a custom address only on Return or
+    /// the button, since the key goes to whatever address is there.
+    func loadModels() {
+        guard k.general, !listing else { return }
+        let hasKey = key.trimmingCharacters(in: .whitespaces).count >= 8
+        if kind != "openrouter" && !hasKey { return }
+        if k.custom && !base.lowercased().hasPrefix("https://") { return }
+        listing = true; listProblem = nil
+        let asked = (kind, base)
+        store.listModels(kind: kind, base: base, key: kind == "openrouter" ? "" : key) { list, err in
+            listing = false
+            // Another service or address meanwhile: this answer isn't its.
+            guard asked == (kind, base) else { if kind == "openrouter" { loadModels() }; return }
+            models = list; listProblem = err
+            if let list, !list.contains(where: { $0.id == model }) { model = "" }
+        }
+    }
+    static let harnessName = ["pi": "Pi", "claude-code": "Claude Code", "codex": "Codex"]
+    var usedBy: String {
+        if k.service { return "Added only to your own work's calls to api.prson.net (PRSON_API_URL and PRSON_API_KEY). Agents see a stand-in, never the key." }
+        if k.chatOnly { return "For chat only: its answers carry a sponsor's line that agent work would drop. Add it in your pavilion's vault on the web." }
+        if k.general { return "\(Self.harnessName[runsOn] ?? "Pi") runs your own work on it, in your order, with the model you choose. Each use is billed to your key." }
+        return "Used by \(k.harness == "codex" ? "Codex" : k.harness == "gemini-cli" ? "the Gemini CLI" : "Claude Code") for your own work, in your order. Each use is billed to your key."
+    }
+    var ready: Bool {
+        guard !busy, !k.chatOnly, labelOK(label), key.trimmingCharacters(in: .whitespaces).count >= (k.general ? 8 : 16) else { return false }
+        if k.general && !(models ?? []).contains(where: { $0.id == model }) { return false }
+        if k.custom && !base.lowercased().hasPrefix("https://") { return false }
+        return true
+    }
     var body: some View {
         SheetFrame(title: "Add an API key") {
-            Picker("", selection: $harness) { Text("Anthropic").tag("claude-code"); Text("OpenAI").tag("codex"); Text("Google").tag("gemini-cli") }.pickerStyle(.segmented).labelsHidden()
-            Text("Used by \(harness == "codex" ? "Codex" : harness == "gemini-cli" ? "the Gemini CLI" : "Claude Code") for your own work, in your order. Each use is billed to your key.")
-                .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            TextField("Label, like my-key", text: $label).textFieldStyle(.roundedBorder).onChange(of: label) { _, v in let l = v.lowercased(); if l != v { label = l } }
-            SecureField(harness == "codex" ? "sk-…" : harness == "gemini-cli" ? "AIza…" : "sk-ant-…", text: $key).textFieldStyle(.roundedBorder)
-            Text("Kept on this computer only. The pavilion never sees it.").font(.system(size: 11)).foregroundStyle(.secondary)
+            Picker("Service", selection: $kind) { ForEach(KeyKind.all) { Text($0.name).tag($0.id) } }.pickerStyle(.menu)
+            if k.general {
+                Picker("Runs on", selection: $runsOn) { if pi { Text("Pi").tag("pi") }; Text("Claude Code").tag("claude-code"); Text("Codex").tag("codex") }.pickerStyle(.segmented)
+                if runsOn == "pi" {
+                    Picker("API", selection: $api) { Text("Chat Completions").tag("chat"); Text("Messages").tag("messages"); Text("Responses").tag("responses") }.pickerStyle(.segmented)
+                }
+                if k.custom { TextField("Address", text: $base, prompt: Text(verbatim: "Address, like https://api.example.com/v1")).labelsHidden().textFieldStyle(.roundedBorder).onSubmit(loadModels).onChange(of: base) { _, _ in models = nil; model = "" } }
+            }
+            Text(usedBy).font(.system(size: 12)).foregroundStyle(k.chatOnly ? Tone.warn.color : .secondary).fixedSize(horizontal: false, vertical: true)
+            if !k.chatOnly {
+                TextField("Label, like my-key", text: $label).textFieldStyle(.roundedBorder).onChange(of: label) { _, v in let l = v.lowercased(); if l != v { label = l } }
+                SecureField(k.hint, text: $key).textFieldStyle(.roundedBorder).onSubmit(loadModels)
+                Text("Kept on this computer only. The pavilion never sees it.").font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+            if k.general {
+                HStack(spacing: 8) {
+                    Text("Model").font(.system(size: 13))
+                    SearchPicker(placeholder: "Choose a model", items: models ?? [], selection: $model,
+                                 note: listing ? "Asking \(k.custom ? "the service" : k.name) for its models…" : models == nil ? (kind == "openrouter" ? "Loading…" : k.custom ? "Press Return to see its models" : "Paste the key to see its models") : models!.isEmpty ? "The service lists no models for agents" : nil)
+                    if models == nil && !listing && kind != "openrouter" { Button("Show models", action: loadModels).controlSize(.small).disabled(key.trimmingCharacters(in: .whitespaces).count < 8) }
+                }
+                if let listProblem { Text(listProblem).font(.system(size: 11)).foregroundStyle(Tone.bad.color).fixedSize(horizontal: false, vertical: true) }
+            }
             if let problem { Text(problem).font(.system(size: 12)).foregroundStyle(Tone.bad.color).fixedSize(horizontal: false, vertical: true) }
             HStack {
                 Spacer()
-                Button("Cancel") { key = ""; close() }.keyboardShortcut(.cancelAction)
-                Button("Add") {
-                    busy = true; problem = nil
-                    store.addKey(harness: harness, label: label, key: &key) { err in busy = false; if let err { problem = err } else { close() } }
+                Button(k.chatOnly ? "Close" : "Cancel") { key = ""; close() }.keyboardShortcut(.cancelAction)
+                if !k.chatOnly {
+                    Button("Add") {
+                        busy = true; problem = nil
+                        var opts: [String] = []
+                        if k.general {
+                            opts = ["--harness=\(runsOn)", "--model=\(model.trimmingCharacters(in: .whitespaces))"]
+                            if runsOn == "pi" { opts.append("--api=\(api)") }
+                            if k.custom { opts.append("--base=\(base.trimmingCharacters(in: .whitespaces))") }
+                        }
+                        let title = k.general ? "\(Self.harnessName[runsOn] ?? "Pi") on \(k.custom ? "your service" : k.name)" : k.name
+                        store.addKey(kind: kind, label: label, options: opts, title: title, key: &key) { err in busy = false; if let err { problem = err } else { close() } }
+                    }
+                    .keyboardShortcut(.defaultAction).disabled(!ready)
                 }
-                .keyboardShortcut(.defaultAction).disabled(busy || !labelOK(label) || key.trimmingCharacters(in: .whitespaces).count < 20)
             }
+        }
+        .onChange(of: kind) { _, _ in key = ""; problem = nil; models = nil; model = ""; listProblem = nil; if !k.custom { loadModels() } }
+        .onChange(of: key) { old, new in
+            // A pasted key (a jump of several characters) asks for the list at once; typing waits for Return or the button.
+            if kind != "openrouter" && !k.custom && models == nil && new.count - old.count > 6 { loadModels() }
+        }
+        .onAppear {
+            guard !snapshotList else { return }
+            store.askPi { if $0 && !pi { pi = true; if models == nil { runsOn = "pi" } } }
+            if models == nil && !k.custom { loadModels() }
         }
         .onDisappear { key = "" }
     }
@@ -985,9 +1250,15 @@ struct AccountsWindow: View {
         }
         .frame(minWidth: 380, idealWidth: 560, minHeight: 460, idealHeight: 800)
         .background(Color(nsColor: .windowBackgroundColor))
+        // Setup's ticks: `--add claude-code,codex`, only providers this app knows.
+        .onAppear {
+            let a = CommandLine.arguments
+            if let i = a.firstIndex(of: "--add"), i + 1 < a.count { let q = a[i + 1].split(separator: ",").map(String.init).filter(Words.providers.contains); if !q.isEmpty { sheet = .found(q) } }
+        }
         .sheet(item: $sheet) { k in
             switch k {
             case .plan: AddPlanSheet(store: store) { sheet = nil }
+            case .found(let q): AddPlanSheet(store: store, close: { sheet = nil }, queue: q)
             case .key: AddKeySheet(store: store) { sheet = nil }
             case .signIn: SignInSheet(store: store) { sheet = nil }
             }
@@ -1034,14 +1305,17 @@ enum Snapshot {
         _ = NSApplication.shared
         let store = Store(local: local, order: order, fixed: (1_796_133_600_000, TimeZone(identifier: "UTC")!))
         if let n = arg("--note") { store.note = n }
+        if let f = arg("--found") { store.found = f.split(separator: ",").map(String.init); store.ticked = Set(store.found.prefix(1)) }
         let page: AnyView
         switch arg("--sheet") {
         case "plan":
-            let s = AddPlanSheet(store: store, close: {}, harness: "claude-code", label: "work",
-                                 lines: ["Opening your browser to sign in to Claude…\n", "Browser didn't open? Use the url below to sign in:\n\n", "https://claude.ai/oauth/authorize?code=true&client_id=…\n\n", "Paste code here if prompted > "],
+            let s = AddPlanSheet(store: store, close: {}, queue: ["claude-code", "codex"], harness: "claude-code", label: "work",
+                                 lines: ["Opening browser to sign in…\n", "If the browser didn't open, visit: https://claude.com/cai/oauth/authorize?code=true&client_id=…\n\n", "Paste code here if prompted > "],
                                  links: ["https://claude.ai/oauth/authorize?code=true"], state: .running)
             page = AnyView(s)
-        case "key": page = AnyView(AddKeySheet(store: store, close: {}, harness: "codex", label: "team-key", key: "sk-proj-hidden-in-the-picture"))
+        case "key": page = AnyView(AddKeySheet(store: store, close: {}, kind: arg("--kind") ?? "openrouter", runsOn: "pi", pi: true, model: "anthropic/claude-sonnet-4.5", label: "team-key", key: "sk-or-hidden-in-the-picture",
+                                                models: [Pick(id: "anthropic/claude-sonnet-4.5", title: "Anthropic: Claude Sonnet 4.5", detail: "anthropic/claude-sonnet-4.5 · reads 1M tokens"),
+                                                         Pick(id: "z-ai/glm-4.6", title: "Z.AI: GLM 4.6", detail: "z-ai/glm-4.6 · reads 200K tokens")], snapshotList: true))
         case "signin": page = AnyView(SignInSheet(store: store, close: {}, link: "https://cloudpavilion.net/oauth/authorize"))
         default: page = AnyView(Page(store: store, width: width, sheet: .constant(nil)).frame(width: width, alignment: .top))
         }

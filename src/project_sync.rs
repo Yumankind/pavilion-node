@@ -526,7 +526,7 @@ mod tests {
         #[cfg(unix)]
         if unsafe { libc::getuid() } != 0 {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(d.join("sub"), std::fs::Permissions::from_mode(0)).unwrap();
+            std::fs::set_permissions(d.join("sub"), std::fs::Permissions::from_mode(0o0)).unwrap();
             assert!(!is_gone(&d.join("sub/closed")));
             std::fs::set_permissions(d.join("sub"), std::fs::Permissions::from_mode(0o700)).unwrap();
         }

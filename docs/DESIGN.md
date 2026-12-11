@@ -83,7 +83,7 @@ Sharing, AirPlay, Kerberos…
 - **The rule.** `pf/pavilion.conf` (macOS) lets job networks reach **only the broker ports on their own gateway**, and
   blocks everything else from `10.89.0.0/16`. `pf/install.sh` loads it under Apple's `com.apple/*` anchor (without
   editing `/etc/pf.conf`) and keeps it after restarts.
-- **The check.** `pavilion-node exposure` (also run at start, and whenever listening ports change):
+- **The check.** `pavilion-node exposure` (also run at start, whenever listening ports change, and every 4 hours while no job runs):
   1. opens a **canary port**;
   2. starts a throwaway sandbox that tries common ports, the canary and whatever `netstat` shows, on the gateway, the
      LAN and link-local addresses, all in parallel;
@@ -134,10 +134,22 @@ How it works:
 
 ## Limits to know
 
-- **Not end to end against the pavilion itself yet.** A compromised pavilion can send any job your machine allows.
-  Commands signed by a member's own browser key, which the node checks, are planned.
-- **Keys live in a 0600 file** for now.
+- **What a compromised pavilion could do.** A machine joined since 3 Dec 2026 runs a command only when a person's own
+  key signed it, and only the sandboxed kinds of job unless its ceiling lists more. Agent jobs need a signature only where
+  the key list asks for one. Machines joined before keep their old mode until an owner changes it. `pavilion-node status`
+  says which.
+- **The machine's key** is in the Keychain on a Mac; on Linux and Windows, in a file only its user can read.
 - **Host attacks:** a VM or gVisor escape is out of scope. Keep Apple `container`, Podman, krun and runsc updated.
-- **Linux firewall:** the nftables equivalent of `pf/pavilion.conf` isn't written yet.
-- **IPv6:** the pf IPv6 line covers the addresses the host has when the rule loads.
+- **The firewall rule is loaded by a person** (pf on a Mac, nftables on Linux and in the WSL distro). The check that it
+  works runs at start, when the listening ports or the rule's file change, and every 4 hours while no job runs. A busy
+  machine waits for a quiet moment.
+- **Linux:** run `firewall.sh` again after an update that changes `pavilion.nft`. Podman as an ordinary user hasn't been
+  tried on a real server: sandboxes may not reach their broker.
+- **Windows:** never run on a real PC. The broker listens where all of WSL can reach it; the rule lets only the node's
+  own user in its distro connect, and the broker answers only that distro's address. Root in another WSL distro shares
+  that address and could still reach it.
+- **Media models run on the computer itself**, as the node's user, not in a sandbox. Their tools are installed by hash.
+- **A CLI connector's arguments are on its command line** (it runs without a shell), so other users of the same computer
+  can read them with `ps`. Prompts and jobs' commands aren't there.
+- **A full disk:** a job whose number can't be saved is refused.
 - **The inventory is a claim.** The pavilion uses it to pick machines, never to trust them.

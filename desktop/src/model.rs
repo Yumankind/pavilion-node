@@ -161,8 +161,8 @@ pub struct View {
     pub order_set: bool,
     /// "4 accounts · 1 out · 1 near its limit"
     pub summary: String,
-    /// Which providers' CLIs are installed here, for Add a plan: claude-code, codex, gemini-cli.
-    pub installed: [bool; 3],
+    /// Which providers' plans this node can sign in, for Add a plan: claude-code, codex, gemini-cli (an API key only).
+    pub plans: [bool; 3],
     pub terms: String,
     /// Pavilion credits for your own work on this computer: off unless turned on here (WORK-ROUTING §21e).
     pub credits_here: bool,
@@ -310,13 +310,14 @@ pub fn build(local: &Value, order: Option<&Value>, now: u64, offset_s: i64) -> V
     };
     let person = local["person"].as_object().map(|p| (p.get("member").and_then(Value::as_str).unwrap_or("").to_string(), p.get("role").and_then(Value::as_str).unwrap_or("").to_string()));
     let empty = vec![];
-    let slots = local["slots"].as_array().unwrap_or(&empty);
+    // A service key (Prson's) isn't an account work runs on: never a row in the order. The terminal lists and removes it.
+    let slots: &Vec<Value> = &local["slots"].as_array().unwrap_or(&empty).iter().filter(|s| s["auth"] != "service-key").cloned().collect();
     let local_row = |s: &Value| -> Row {
         let h = s["harness"].as_str().unwrap_or("claude-code").to_string();
         let auth = s["auth"].as_str().unwrap_or("plan").to_string();
         let state = s["state"].as_str().unwrap_or("signed-out").to_string();
         Row {
-            provider: provider_name(&h).into(), vendor: vendor_name(&h).into(), label: s["label"].as_str().unwrap_or("").into(), here: true, elsewhere: vec![],
+            provider: provider_name(&h).into(), vendor: s["vendor"].as_str().unwrap_or(vendor_name(&h)).into(), label: s["label"].as_str().unwrap_or("").into(), here: true, elsewhere: vec![],
             words: state_words(&state, time_ms(&s["limited_until"]), &auth, now, offset_s), tone: state_tone(&state),
             meters: meters(&s["plan"], now, offset_s), detail: detail(&s["plan"], s["used_today"].as_u64().unwrap_or(0), now),
             state, auth, harness: h, unseen: false,
@@ -369,9 +370,9 @@ pub fn build(local: &Value, order: Option<&Value>, now: u64, offset_s: i64) -> V
     let mut summary = match accounts.len() { 0 => "No accounts yet".to_string(), 1 => "1 account".into(), n => format!("{n} accounts") };
     if out_n > 0 { summary.push_str(&format!(" · {out_n} out")); }
     if near > 0 { summary.push_str(&format!(" · {near} near {}", if near == 1 { "its limit" } else { "their limits" })); }
-    let inst = |k: &str| local["installed"][k] == true;
+    let plan = |k: &str| local["plans"].as_array().is_some_and(|a| a.iter().any(|p| p == k));
     let credits_elsewhere = order.and_then(|o| o["order"]["credits_on"].as_array()).map(|a| a.iter().filter_map(|n| n.as_str().map(String::from)).collect()).unwrap_or_default();
-    View { node, paused: local["node"]["paused"] == true, where_line, person, places, ordered, order_set, summary, installed: [inst("claude-code"), inst("codex"), inst("gemini-cli")],
+    View { node, paused: local["node"]["paused"] == true, where_line, person, places, ordered, order_set, summary, plans: [plan("claude-code"), plan("codex"), plan("gemini-cli")],
         terms: local["terms"].as_str().unwrap_or("Use your own accounts, within each plan's terms.").into(), credits_here: local["credits"] == true, credits_elsewhere }
 }
 
@@ -446,7 +447,7 @@ mod tests {
         assert_eq!(key.kind_line(), "OpenAI API key · this computer");
         assert!(key.meters.is_empty());
         assert_eq!(v.summary, "4 accounts · 1 out · 1 near its limit");
-        assert_eq!(v.installed, [true, true, false]);
+        assert_eq!(v.plans, [true, true, false]);
     }
 
     #[test]
@@ -551,7 +552,7 @@ mod tests {
 
     #[test]
     fn not_joined_and_empty() {
-        let v = build(&json!({ "v": 1, "node": null, "person": null, "slots": [], "installed": {} }), None, NOW, 0);
+        let v = build(&json!({ "v": 1, "node": null, "person": null, "slots": [], "plans": [] }), None, NOW, 0);
         assert_eq!(v.node, Node::NotJoined);
         assert_eq!(v.where_line, "Not joined to a pavilion yet");
         assert_eq!(v.summary, "No accounts yet");

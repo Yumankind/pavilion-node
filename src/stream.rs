@@ -71,8 +71,9 @@ static OPEN: AtomicUsize = AtomicUsize::new(0);
 static LOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// What `stream.open` asks, checked.
+fn stream_id(s: &str) -> bool { s.len() == 24 && s.starts_with("str_") && s[4..].bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) }
 pub fn read_open(v: &Value) -> Option<(String, String, Option<String>, u64)> {
-    let stream = v["stream"].as_str().filter(|s| s.len() == 24 && s.starts_with("str_") && s[4..].bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))?;
+    let stream = v["stream"].as_str().filter(|s| stream_id(s))?;
     let agent = v["agent"].as_str().filter(|s| (1..=80).contains(&s.len()))?;
     let turn = v["turn"].as_str().filter(|s| (1..=80).contains(&s.len())).map(String::from);
     if v["source"]["kind"] != "display" { return None; }
@@ -82,7 +83,7 @@ pub fn read_open(v: &Value) -> Option<(String, String, Option<String>, u64)> {
 /// A stream of an iOS build's simulator (docs/MACHINES.md §13c): `source: {kind: "macos-vm", job}`. Watch only.
 pub fn read_vm_open(v: &Value) -> Option<(String, String, u64)> {
     if v["source"]["kind"] != "macos-vm" { return None; }
-    let stream = v["stream"].as_str().filter(|s| s.len() == 24 && s.starts_with("str_") && s[4..].bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))?;
+    let stream = v["stream"].as_str().filter(|s| stream_id(s))?;
     let job = v["source"]["job"].as_str().filter(|j| (5..=64).contains(&j.len()) && j.starts_with("job_") && j.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))?;
     Some((stream.into(), job.into(), v["until"].as_u64().unwrap_or(0)))
 }
@@ -148,16 +149,20 @@ pub fn clean_sources(r: &Value) -> Value {
 pub async fn sources(v: &Value) -> Option<Value> {
     let id = read_sources_ask(v)?;
     let none = |why: String| Some(json!({ "t": "screen.sources", "id": id, "none": why.chars().take(300).collect::<String>() }));
-    let (sc, problem) = crate::ceiling::load_screen();
-    if !sc.watch {
-        return none(problem.unwrap_or_else(|| format!("this computer's own screen is off: someone at it switches it on in {} (screen: watch: on)", crate::ceiling::path().display())));
-    }
-    if !cfg!(target_os = "macos") { return none("only a Mac's own screen can be watched for now".into()); }
-    if crate::viewer::signed_only() { return none(crate::viewer::NOT_SEALED.into()); } // windows' titles pass through the Gate
-    match helper_sources().await {
-        Ok(r) => Some(json!({ "t": "screen.sources", "id": id, "sources": clean_sources(&r) })),
+    if crate::viewer::own_signed() { return none(crate::viewer::OWN_NOT_SEALED.into()); } // windows' titles pass through the Gate
+    match own_sources().await {
+        Ok(r) => Some(json!({ "t": "screen.sources", "id": id, "sources": r })),
         Err(e) => none(e),
     }
+}
+/// This computer's displays and windows, where its ceiling lets its screen be watched; else why not.
+pub async fn own_sources() -> std::result::Result<Value, String> {
+    let (sc, problem) = crate::ceiling::load_screen();
+    if !sc.watch {
+        return Err(problem.unwrap_or_else(|| format!("this computer's own screen is off: someone at it switches it on in {} (screen: watch: on)", crate::ceiling::path().display())));
+    }
+    if !cfg!(target_os = "macos") { return Err("only a Mac's own screen can be watched for now".into()); }
+    Ok(clean_sources(&helper_sources().await?))
 }
 #[cfg(target_os = "macos")]
 async fn helper_sources() -> std::result::Result<Value, String> { crate::devices::helper::call(json!({ "op": "screen_sources" }), Duration::from_secs(15)).await }
@@ -320,6 +325,11 @@ pub fn seat_of(v: &Value, seats: bool) -> Option<u8> {
 }
 
 /// Agrees a key with a viewer's `hello`: their seat's keys, and our public key with its signature (the key message).
+/// One message sealed to one viewer (one_shot.rs): this machine's one-time key, its signature, and the sealed bytes, b64url.
+pub fn seal_once(id: &str, viewer_pub: &str, plain: Vec<u8>) -> Result<(String, String, String)> {
+    let (seat, my_pub, sig) = agree(id, viewer_pub)?;
+    Ok((my_pub, sig, crate::signing::b64(&seal(&seat.key, id, 1, plain)?)))
+}
 fn agree(stream: &str, viewer_pub: &str) -> Result<(Seat, String, String)> {
     let vp = crate::signing::unb64(viewer_pub).context("the viewer's key")?;
     if vp.len() != 65 || vp[0] != 4 { bail!("the viewer's key isn't an uncompressed P-256 point"); }
@@ -359,6 +369,10 @@ pub fn framed(seats_on: bool, seat: u8, sealed: Vec<u8>) -> Vec<u8> {
     let mut out = Vec::with_capacity(sealed.len() + 1); out.push(seat); out.extend_from_slice(&sealed); out
 }
 
+/// A `stream.open` refused before it was read (link_sign.rs): its viewer is told why.
+pub async fn refuse_open(v: &Value, why: &str) {
+    if let Some(stream) = v["stream"].as_str().filter(|s| stream_id(s)) { if let Err(e) = refuse(stream, why).await { eprintln!("stream {stream}: {e}"); } }
+}
 /// Joins the relay only to tell the viewer why there is no stream.
 async fn refuse(stream: &str, why: &str) -> Result<()> {
     let mut ws = connect(stream).await?;
@@ -567,7 +581,7 @@ async fn serve(stream: &str, until: u64, input: bool, start: Start) -> Result<St
                     // Paused by the owner at this computer (M6): every stream ends, whatever it shows.
                     if crate::state::paused() { return Ok("this computer's owner paused pavilion-node".into()); }
                     // `screens: signed` written since: a stream with a viewer who proved nothing ends (they may open it again, signed).
-                    if is_screen && crate::viewer::signed_only() && seats.keys().any(|n| !names.contains_key(n)) { return Ok("this computer now shows its screens only to signed devices".into()); }
+                    if is_screen && (if is_host { crate::viewer::own_signed() } else { crate::viewer::signed_only() }) && seats.keys().any(|n| !names.contains_key(n)) { return Ok("this computer now shows this screen only to signed devices".into()); }
                     if !is_host { continue; }
                     let (sc, _) = crate::ceiling::load_screen();
                     if !sc.watch { return Ok("its screen was switched off at the computer".into()); }

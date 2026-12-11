@@ -5,25 +5,55 @@
 //! viewer's one-time key. Checked against the keys this machine believes; it covers that one key, so a copy of it is
 //! worth nothing to anyone else.
 //!
-//! Older consoles and the phone apps send none and watch as before, unless the root-owned ceiling says
-//! `screens: signed`. Then every screen here is shown only to a viewer who proved it, live and sealed: no stills and no
-//! list of open windows either, since those pass through the Gate readable.
+//! Older consoles and phone apps send none and watch as before, except where this computer's `Rule` asks for one: its own
+//! screen on a machine joined since 7 Dec 2026 (`Own`), every screen under the ceiling's `screens: signed` (`All`). Where
+//! a proof is needed, the unsealed still or window list that passes through the Gate readable is refused too; the sealed
+//! ones (one_shot.rs) work with the same proof.
 use crate::orders::{self, Policy};
 use crate::state::State;
 use serde_json::Value;
 
-/// The ceiling's `screens:` line: `signed` shows screens only to proved viewers; no line or `any`, as before. A mistake
-/// counts as `signed`: whoever wrote the line meant something other than the default.
-pub fn parse_signed_only(text: &str) -> bool { !matches!(orders::ceiling_line(text, "screens").as_deref(), None | Some("any")) }
-/// This computer's rule now. It can only refuse more, so it is read even from a file the node wouldn't otherwise trust
-/// (as `commands: signed`).
-/// No file: no rule. A file that is there but can't be read as text: refused, since it may hold the line.
-pub fn signed_only() -> bool {
-    match crate::ceiling::read(&crate::ceiling::path()) { Ok(t) => parse_signed_only(&t), Err(e) => e.kind() != std::io::ErrorKind::NotFound }
+/// Who this computer shows its screens to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Rule { Any, Own, All }
+impl Rule {
+    /// The ceiling's word for it, and the inventory's.
+    pub fn word(self) -> &'static str { match self { Rule::Any => "any", Rule::Own => "own-signed", Rule::All => "signed" } }
 }
+/// The ceiling's `screens:` line: `signed`, every screen only to proved viewers; `own-signed`, this computer's own one; `any`,
+/// whoever the pavilion lets watch. A mistake counts as `signed`: whoever wrote the line meant to limit something. (A node
+/// from before `own-signed` reads it as `signed`.)
+pub fn parse_rule(text: &str) -> Option<Rule> { orders::ceiling_line(text, "screens").map(|l| match l.as_str() { "any" => Rule::Any, "own-signed" => Rule::Own, _ => Rule::All }) }
 
-/// Why there are no stills and no window list under `screens: signed`.
-pub const NOT_SEALED: &str = "this machine shows its screens only live, encrypted to a person's signed device (screens: signed in its ceiling)";
+/// A machine joined by this version or later (`viewers.json`, written at join): its own screen, the list of its windows
+/// and its control are for proved viewers, without its owner writing anything. Machines joined before keep what they had;
+/// nothing else writes the file, and one that can't be read counts. The ceiling's line always wins.
+fn default_file() -> std::path::PathBuf { crate::state::dir().join("viewers.json") }
+pub fn set_new_machine() -> anyhow::Result<()> { crate::state::write_private(&default_file(), br#"{"own_screen":"signed"}"#) }
+fn default_at(f: &std::path::Path) -> Rule { match std::fs::symlink_metadata(f) { Err(e) if e.kind() == std::io::ErrorKind::NotFound => Rule::Any, _ => Rule::Own } }
+
+/// The line, when there is one, against what the machine has by itself. A line can tighten from a file the node wouldn't
+/// otherwise trust (as `commands: signed`), and loosen only from the root-owned one.
+fn decide(line: Option<Rule>, by_default: Rule, trusted: impl Fn() -> bool) -> Rule {
+    match line { None => by_default, Some(Rule::Any) if by_default != Rule::Any && !trusted() => by_default, Some(r) => r }
+}
+/// This computer's rule now. A ceiling that is there but can't be read as text may hold the line: `signed`.
+pub fn rule() -> Rule {
+    // Tests never read this computer's own node folder.
+    let by_default = if cfg!(test) { Rule::Any } else { default_at(&default_file()) };
+    let p = crate::ceiling::path();
+    match crate::ceiling::read(&p) {
+        Ok(t) => decide(parse_rule(&t), by_default, || crate::ceiling::trusted(&p).is_ok()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => by_default,
+        Err(_) => Rule::All,
+    }
+}
+pub fn signed_only() -> bool { rule() == Rule::All }
+pub fn own_signed() -> bool { rule() != Rule::Any }
+
+/// Why there are no unsealed stills and no unsealed window list.
+pub const NOT_SEALED: &str = "this machine shows its screens only encrypted to a person's signed device (screens: signed in its ceiling)";
+pub const OWN_NOT_SEALED: &str = "this computer lists its windows only to an owner's signed device, encrypted. Open it in an up-to-date console, or write screens: any in its ceiling";
 
 /// Checks a viewer's `hello`. Ok(Some(name)): a device this machine knows signed for exactly this key. Ok(None): no proof
 /// it can use, and none needed. Err: refused, in words for the viewer.
@@ -34,13 +64,14 @@ pub fn check(policy: &Policy, st: &State, own_screen: bool, stream: &str, hello:
     match (v.by(), only) {
         (Some(name), _) => Ok(Some(name)),
         (None, false) => Ok(None),
-        (None, true) => Err(format!("this machine shows its screens only to a person's signed device{}. Open it in the console, on a device in Settings › Signed commands", if own_screen { ", an owner's for its own screen" } else { "" })),
+        (None, true) => Err(format!("this machine shows its screens only to a person's signed device{}. Open it in the console, on a device in Settings › Signed commands{}", if own_screen { ", an owner's for its own screen" } else { "" },
+            if own_screen { ". Or someone at this computer writes screens: any in its ceiling" } else { "" })),
     }
 }
-/// `check` with what this machine holds now. Without its state nobody can be checked: refused only under `screens: signed`.
+/// `check` with what this machine holds now. Without its state nobody can be checked: refused only where a proof is needed.
 /// `emulator`: where simulator actions need a member's signature, so does watching an emulator.
 pub fn check_now(own_screen: bool, emulator: bool, stream: &str, hello: &Value) -> Result<Option<String>, String> {
-    let only = signed_only();
+    let only = if own_screen { own_signed() } else { signed_only() };
     match crate::state::load() {
         Ok(st) => { let p = Policy::now(&st); let only = only || (emulator && p.required("sim")); check(&p, &st, own_screen, stream, hello, only, orders::now_ms()) }
         Err(_) if only || emulator => Err("this machine couldn't read its own state".into()),
@@ -50,8 +81,11 @@ pub fn check_now(own_screen: bool, emulator: bool, stream: &str, hello: &Value) 
 
 /// For `pavilion-node status`.
 pub fn status_line() -> &'static str {
-    if signed_only() { "screens: shown only live, encrypted, to a person's signed device (ceiling: screens: signed)" }
-    else { "screens: live ones are encrypted to whoever the pavilion lets watch; small stills pass through the pavilion (screens: signed in the ceiling stops both)" }
+    match rule() {
+        Rule::All => "screens: shown only encrypted to a person's signed device (ceiling: screens: signed)",
+        Rule::Own => "screens: this computer's own screen, its window list and its control only for an owner's signed device (screens: any in the ceiling changes that); sandboxes for whoever the pavilion lets watch",
+        Rule::Any => "screens: live ones are encrypted to whoever the pavilion lets watch; older consoles' small stills pass through the pavilion (screens: own-signed or signed in the ceiling limits that)",
+    }
 }
 
 #[cfg(test)]
@@ -101,9 +135,21 @@ mod tests {
 
     #[test]
     fn the_ceilings_screens_line_only_tightens() {
-        for (t, only) in [("", false), ("screen:\n  watch: on\n", false), ("screens: any\n", false), ("#screens: signed\n", false), ("jobs:\n  screens: signed\n", false), ("screens: signed   # mine\n", true), ("screens: singed\n", true), ("screens:\n", true), ("\u{feff}screens: signed\n", true)] {
-            assert_eq!(parse_signed_only(t), only, "{t:?}");
+        use Rule::*;
+        for (t, r) in [("", None), ("screen:\n  watch: on\n", None), ("screens: any\n", Some(Any)), ("#screens: signed\n", None), ("jobs:\n  screens: signed\n", None), ("screens: own-signed # x\n", Some(Own)),
+            ("screens: signed   # mine\n", Some(All)), ("screens: singed\n", Some(All)), ("screens:\n", Some(All)), ("\u{feff}screens: signed\n", Some(All))] {
+            assert_eq!(parse_rule(t), r, "{t:?}");
         }
+        // A new machine's own screen is signed by default; an old one's isn't; a line wins, but `any` only from a trusted file.
+        for (line, by_default, trusted, want) in [(None, Own, true, Own), (None, Any, true, Any), (Some(Any), Own, true, Any), (Some(Any), Own, false, Own), (Some(Any), Any, false, Any),
+            (Some(All), Own, false, All), (Some(All), Any, true, All), (Some(Own), Any, false, Own)] {
+            assert_eq!(decide(line, by_default, || trusted), want, "{line:?} {by_default:?} {trusted}");
+        }
+        let f = std::env::temp_dir().join(format!("viewers-{}", crate::signing::random_b64(9)));
+        assert_eq!(default_at(&f), Any);
+        std::fs::write(&f, "not json").unwrap();
+        assert_eq!(default_at(&f), Own, "one that can't be read counts");
+        let _ = std::fs::remove_file(&f);
         // The line leaves every other section as it was.
         let text = "screen:\n  watch: on\nscreens: signed\njobs: none\n";
         assert_eq!(crate::ceiling::parse_screen(text), crate::ceiling::parse_screen("screen:\n  watch: on\njobs: none\n"));

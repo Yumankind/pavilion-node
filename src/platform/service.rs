@@ -188,6 +188,30 @@ fn loaded() -> bool {
     if cfg!(target_os = "macos") { quiet(Command::new("launchctl").args(["print", &target()])) }
     else { quiet(Command::new("systemctl").args(["--user", "is-active", "--quiet", &unit()])) }
 }
+/// The same, for the monitor: installed (starts by itself), loaded, and the running node's process id.
+pub fn state() -> serde_json::Value {
+    serde_json::json!({ "installed": installed().unwrap_or(false), "loaded": loaded(), "run_pid": crate::state::run_holder() })
+}
+
+/// What decides whether the node is back after this Mac restarts, for the Settings page: the node starts at login (the
+/// LaunchAgent), so it needs someone logged in. With automatic login macOS logs in by itself, which it allows only with
+/// FileVault off; with FileVault on, someone unlocks the disk after each restart. `autorestart`: whether the Mac starts
+/// again by itself after a power failure (`pmset`; null where this Mac doesn't have the setting). Read only, no prompts.
+pub fn startup() -> serde_json::Value {
+    if !cfg!(target_os = "macos") { return serde_json::Value::Null; }
+    let out = |c: &mut Command| c.stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).to_string());
+    let filevault = out(Command::new("/usr/bin/fdesetup").arg("status")).map(|s| s.contains("FileVault is On"));
+    let auto_login = out(Command::new("/usr/bin/defaults").args(["read", "/Library/Preferences/com.apple.loginwindow", "autoLoginUser"]))
+        .map(|s| s.trim().chars().filter(|c| !c.is_control()).take(64).collect::<String>()).filter(|s| !s.is_empty());
+    let autorestart = out(Command::new("/usr/bin/pmset").arg("-g")).and_then(|s| pmset_value(&s, "autorestart")).map(|v| v != 0);
+    let me = std::env::var("USER").unwrap_or_default();
+    serde_json::json!({ "filevault": filevault, "auto_login": auto_login.as_deref().map(|u| u == me), "auto_login_other": auto_login.as_deref().is_some_and(|u| u != me),
+        "autorestart": autorestart })
+}
+/// A numeric setting from `pmset -g` (lines like ` autorestart          0`).
+pub fn pmset_value(text: &str, key: &str) -> Option<i64> {
+    text.lines().find_map(|l| { let mut w = l.split_whitespace(); (w.next() == Some(key)).then(|| w.next()?.parse().ok()).flatten() })
+}
 
 pub fn status() -> Result<String> {
     let (installed, running) = (installed()?, loaded());
@@ -345,6 +369,10 @@ mod tests {
         assert!(p.contains("<array><string>/Users/a&amp;b/Applications/Pavilion Node.app/Contents/MacOS/pavilion-node</string><string>run</string></array>"));
         assert!(p.contains("<key>AssociatedBundleIdentifiers</key><string>com.cloudpavilion.node</string>"));
         assert!(p.contains("<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>"));
+        let g = "System-wide power settings:\nCurrently in use:\n standby              1\n autorestart          1\n womp                 0\n";
+        assert_eq!(pmset_value(g, "autorestart"), Some(1));
+        assert_eq!(pmset_value(g, "womp"), Some(0));
+        assert_eq!(pmset_value(g, "restart"), None, "whole words only");
         assert!(!p.contains("a&b"));
         assert!(p.contains("<key>PATH</key><string>/opt/homebrew/bin:/usr/bin</string>"));
         let bare = launch_agent(Path::new("/usr/local/bin/pavilion-node"), Path::new("/tmp/l"), "/usr/bin", None);

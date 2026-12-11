@@ -35,6 +35,8 @@ pub const MAX_BYTES: usize = 160_000;
 pub const MAX_SIDE: u32 = 1280;
 /// The largest screen file read: 4096 × 4096 at 4 bytes, plus a header. Anything bigger is refused unread.
 const MAX_FILE: usize = 4096 * 4096 * 4 + 64 * 1024;
+/// A sealed still's largest size, the one the Gate asks of the others.
+const STILL: (u32, u32) = (640, 400);
 const MIN_EVERY: Duration = Duration::from_millis(2000);
 
 
@@ -61,6 +63,50 @@ struct Boxes {
     sent: HashMap<String, Instant>,
     /// Sandboxes being captured right now.
     busy: Vec<String>,
+    /// Sandbox → its last still of the usual size, whoever it was taken for: when, its time for the viewer, the JPEG.
+    last: HashMap<String, (Instant, u64, Vec<u8>)>,
+    /// Sandbox → the last still that went out in answer to a lease: when, and its time.
+    plain: HashMap<String, (Instant, u64)>,
+}
+
+/// What somebody who asks for a still gets: a new picture, the one just taken for somebody else, or nothing yet.
+#[derive(Debug, PartialEq)]
+enum Turn { Take, Have(u64, Vec<u8>), Wait }
+
+impl Boxes {
+    /// At most one new picture of a sandbox every 2 s, whoever asks.
+    fn take(&mut self, name: &str, every: Duration) -> bool {
+        if self.busy.iter().any(|x| x == name) || self.sent.get(name).is_some_and(|t| t.elapsed() < every) { return false; }
+        self.busy.push(name.to_string());
+        self.sent.retain(|_, t| t.elapsed() < Duration::from_secs(600));
+        self.sent.insert(name.to_string(), Instant::now());
+        true
+    }
+    fn fresh(&self, name: &str) -> Option<(u64, Vec<u8>)> { self.last.get(name).filter(|(t, _, _)| t.elapsed() < MIN_EVERY * 2).map(|(_, at, j)| (*at, j.clone())) }
+    /// A lease's turn. One that finds the slot taken by a sealed still gets that picture, once: otherwise a console
+    /// asking for sealed stills would leave a phone beside it with none. `usual`: it takes the usual size.
+    fn lease_turn(&mut self, name: &str, every: Duration, usual: bool) -> Turn {
+        if self.plain.get(name).is_some_and(|(t, _)| t.elapsed() < every) { return Turn::Wait; }
+        if self.take(name, every) { return Turn::Take; }
+        if !usual || self.busy.iter().any(|x| x == name) { return Turn::Wait; }
+        match self.fresh(name) {
+            Some((at, j)) if self.plain.get(name).map_or(true, |(_, seen)| *seen != at) => { self.gave(name, at); Turn::Have(at, j) }
+            _ => Turn::Wait,
+        }
+    }
+    fn sealed_turn(&mut self, name: &str) -> Turn {
+        if self.take(name, MIN_EVERY) { return Turn::Take; }
+        if self.busy.iter().any(|x| x == name) { return Turn::Wait; }
+        self.fresh(name).map_or(Turn::Wait, |(at, j)| Turn::Have(at, j))
+    }
+    fn gave(&mut self, name: &str, at: u64) {
+        self.plain.retain(|_, (t, _)| t.elapsed() < Duration::from_secs(600));
+        self.plain.insert(name.to_string(), (Instant::now(), at));
+    }
+    fn keep(&mut self, name: &str, at: u64, jpg: &[u8]) {
+        self.last.retain(|_, (t, _, _)| t.elapsed() < Duration::from_secs(20));
+        self.last.insert(name.to_string(), (Instant::now(), at, jpg.to_vec()));
+    }
 }
 static BOXES: Mutex<Option<Boxes>> = Mutex::new(None);
 fn with<T>(f: impl FnOnce(&mut Boxes) -> T) -> T { f(BOXES.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(Default::default)) }
@@ -105,23 +151,45 @@ pub async fn answer(v: &Value) -> Option<Value> {
     let Some(turn) = turn else { return Some(none(&lease, &agent, "the request names no turn, so this machine can't tell which sandbox to show")) };
     let Some((name, display)) = box_for(&turn) else { return Some(none(&lease, &agent, "that turn didn't run in a sandbox on this machine")) };
     if !display { return Some(none(&lease, &agent, "this sandbox's image has no display (Xvfb): only the agent's terminal text exists")); }
-    let go = with(|b| {
-        if b.busy.contains(&name) || b.sent.get(&name).is_some_and(|t| t.elapsed() < every) { return false; }
-        b.busy.push(name.clone());
-        b.sent.retain(|_, t| t.elapsed() < Duration::from_secs(600));
-        b.sent.insert(name.clone(), Instant::now());
-        true
-    });
-    if !go { return None; }
+    let frame = |at: u64, jpg: &[u8]| {
+        let (w, h) = jpeg_size(jpg).unwrap_or((0, 0));
+        json!({ "t": "still.frame", "lease": lease, "agent": agent, "at": at, "mime": "image/jpeg", "w": w, "h": h, "b64": STANDARD.encode(jpg) })
+    };
+    match with(|b| b.lease_turn(&name, every, mw >= STILL.0 && mh >= STILL.1)) {
+        Turn::Wait => return None,
+        Turn::Have(at, jpg) => return Some(frame(at, &jpg)),
+        Turn::Take => {}
+    }
     let r = capture(&name, mw, mh).await;
-    with(|b| b.busy.retain(|x| x != &name));
+    let at = now_ms();
+    with(|b| {
+        b.busy.retain(|x| x != &name);
+        if let Ok(j) = &r { b.gave(&name, at); if (mw, mh) == STILL { b.keep(&name, at, j); } }
+    });
     Some(match r {
-        Ok(jpg) => {
-            let (w, h) = jpeg_size(&jpg).unwrap_or((0, 0));
-            json!({ "t": "still.frame", "lease": lease, "agent": agent, "at": now_ms(), "mime": "image/jpeg", "w": w, "h": h, "b64": STANDARD.encode(&jpg) })
-        }
+        Ok(jpg) => frame(at, &jpg),
         Err(e) => none(&lease, &agent, &format!("the sandbox's screen couldn't be read: {}", e.to_string().chars().take(140).collect::<String>())),
     })
+}
+
+/// The still for a viewer it is sealed to (one_shot.rs): the same small picture for everyone who asks, and on the same
+/// clock as `answer`'s, so asking both ways, or many times, never gives more than one new picture every 2 s.
+pub async fn shared_still(turn: &str) -> std::result::Result<(u64, Vec<u8>), String> {
+    let Some((name, display)) = box_for(turn) else { return Err("that turn didn't run in a sandbox on this machine".into()) };
+    if !display { return Err("this sandbox's image has no display (Xvfb): only the agent's terminal text exists".into()); }
+    for _ in 0..25 {
+        match with(|b| b.sealed_turn(&name)) {
+            Turn::Have(at, j) => return Ok((at, j)),
+            Turn::Wait => tokio::time::sleep(Duration::from_millis(200)).await,
+            Turn::Take => {
+                let r = capture(&name, STILL.0, STILL.1).await;
+                let at = now_ms();
+                with(|b| { b.busy.retain(|x| x != &name); if let Ok(j) = &r { b.keep(&name, at, j); } });
+                return r.map(|j| (at, j)).map_err(|e| format!("the sandbox's screen couldn't be read: {}", e.to_string().chars().take(140).collect::<String>()));
+            }
+        }
+    }
+    Err("its picture is being taken for somebody else; try again".into())
 }
 
 fn now_ms() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64) }
@@ -189,6 +257,25 @@ mod tests {
         assert!(answer(&lease("turn_aaaaaaaaaaaa")).await.unwrap()["why"].as_str().unwrap().contains("didn't run"), "only the last 8 turns are kept");
         forget_box("steward-test");
         assert!(answer(&lease("turn_000000000011")).await.unwrap()["why"].as_str().unwrap().contains("didn't run"));
+    }
+
+    #[test]
+    fn a_console_and_a_phone_share_one_picture_every_two_seconds() {
+        let mut b = Boxes::default();
+        assert_eq!(b.sealed_turn("x"), Turn::Take);
+        assert_eq!(b.lease_turn("x", MIN_EVERY, true), Turn::Wait, "being taken");
+        b.busy.clear();
+        b.keep("x", 7, b"jpg");
+        assert_eq!(b.lease_turn("x", MIN_EVERY, false), Turn::Wait, "a lease for a smaller picture doesn't get the usual one");
+        assert_eq!(b.lease_turn("x", MIN_EVERY, true), Turn::Have(7, b"jpg".to_vec()), "the phone isn't starved");
+        assert_eq!(b.lease_turn("x", MIN_EVERY, true), Turn::Wait, "the same picture goes out once");
+        assert_eq!(b.sealed_turn("x"), Turn::Have(7, b"jpg".to_vec()), "a second console: the same picture, no new one");
+        // And the other way: taken for the phone, shared with the console.
+        assert_eq!(b.lease_turn("y", MIN_EVERY, true), Turn::Take);
+        b.busy.clear();
+        b.gave("y", 9);
+        b.keep("y", 9, b"two");
+        assert_eq!(b.sealed_turn("y"), Turn::Have(9, b"two".to_vec()));
     }
 
     #[test]

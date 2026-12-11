@@ -8,6 +8,6 @@
   "gated": false,
   "negative_prompt": false,
   "variants": [
-    {"platform": {"os": "macos", "arch": "arm64", "accel": "mlx"}, "runner": "mlx-audio:qwen3-tts", "runtime": "mlx", "backends": ["mps"], "memory_gb": 5.5, "min_ram_gb": 8, "size_gb": 1.9, "timeout_s": 900, "speed": null, "weights": {"hf": "mlx-community/Qwen3-TTS-12Hz-0.6B-Base-8bit", "revision": "50f45ef0047cde7e84c2ef04326acb8ada2436a7"}, "install": [{"kind": "uv_tool", "package": "mlx-audio"}, {"kind": "hf", "repo": "mlx-community/Qwen3-TTS-12Hz-0.6B-Base-8bit", "revision": "50f45ef0047cde7e84c2ef04326acb8ada2436a7"}], "verified_on": "Apple M4, 16 GB (2026-11-13)"}
+    {"platform": {"os": "macos", "arch": "arm64", "accel": "mlx"}, "runner": "mlx-audio:qwen3-tts", "runtime": "mlx", "backends": ["mps"], "memory_gb": 5.5, "min_ram_gb": 8, "size_gb": 1.9, "timeout_s": 900, "speed": null, "weights": {"hf": "mlx-community/Qwen3-TTS-12Hz-0.6B-Base-8bit", "revision": "50f45ef0047cde7e84c2ef04326acb8ada2436a7"}, "install": [{"kind": "uv_tool", "lock": "mlx-audio"}, {"kind": "hf", "repo": "mlx-community/Qwen3-TTS-12Hz-0.6B-Base-8bit", "revision": "50f45ef0047cde7e84c2ef04326acb8ada2436a7"}], "verified_on": "Apple M4, 16 GB (2026-11-13)"}
   ]
 }

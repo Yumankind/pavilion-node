@@ -568,6 +568,7 @@ pub async fn cli(args: &[String]) -> anyhow::Result<()> {
     let a: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     match a.as_slice() {
         ["status"] | [] => status().await,
+        ["status", "--json"] => { println!("{}", status_json().await); Ok(()) }
         // Only the device side (inbox polling and the ceiling mirror), without jobs: for trying devices on a computer.
         ["run"] => { run_loop().await; Ok(()) }
         ["history"] => history(20),
@@ -587,7 +588,7 @@ pub async fn cli(args: &[String]) -> anyhow::Result<()> {
             if helper::delegate_to_app(args)? { return Ok(()); }
             test(tool, rest.first().copied()).await
         }
-        _ => anyhow::bail!("usage: pavilion-node devices status | history [n] | scan ble|lan|obd|home|cast|printers|cameras [seconds] [--no-send] [--no-ble] | scan modbus <host[:port]> | test <tool>|ask|preview ['{{json args}}'] | run"),
+        _ => anyhow::bail!("usage: pavilion-node devices status [--json] | history [n] | scan ble|lan|obd|home|cast|printers|cameras [seconds] [--no-send] [--no-ble] | scan modbus <host[:port]> | test <tool>|ask|preview ['{{json args}}'] | run"),
     }
 }
 
@@ -613,6 +614,23 @@ async fn status() -> anyhow::Result<()> {
     #[cfg(windows)]
     println!("{}", windows::status());
     Ok(())
+}
+
+/// The same as `status`, for Pavilion Monitor's Devices page: what the ceiling allows, this Mac's permissions for the
+/// app (read without asking), the last 20 device actions. No keys, no payloads.
+async fn status_json() -> Value {
+    let c = ceiling::load();
+    #[cfg(target_os = "macos")]
+    let permissions = match helper::permissions().await { Ok(p) => p, Err(e) => json!({ "error": e }) };
+    #[cfg(not(target_os = "macos"))]
+    let permissions = Value::Null;
+    let history: Vec<Value> = History::at(&dir()).read(20).into_iter().map(|e| json!({
+        "at": e["at"], "status": e["status"], "tool": e["tool"], "agent": e["agentName"].as_str().filter(|s| !s.is_empty()).or(e["agent"].as_str()),
+        "text": e["text"], "error": e["error"] })).collect();
+    json!({ "ceiling": { "source": c.source, "problem": c.problem, "capabilities": c.devices.capabilities, "agents": c.devices.agents,
+            "unattended": c.devices.unattended, "quiet": c.devices.quiet.map(|(a, b)| format!("{:02}:{:02}-{:02}:{:02}", a / 60, a % 60, b / 60, b % 60)) },
+        "permissions": permissions, "history": history,
+        "joined": crate::state::load().is_ok(), "scans": ["ble", "lan", "home", "cast", "printers", "cameras", "obd"] })
 }
 
 fn history(n: usize) -> anyhow::Result<()> {

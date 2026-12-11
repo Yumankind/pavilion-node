@@ -1290,7 +1290,7 @@ struct Dlg {
     pal: Pal,
     fonts: Fonts,
     choice: usize,
-    installed: [bool; 3],
+    plans: [bool; 3],
     terms: String,
     seg: [HWND; 3],
     label: HWND,
@@ -1444,9 +1444,9 @@ impl Dlg {
             g.text(F::Small, p.dim, x, s(68), cw, if plan { "Provider" } else { "From" });
             g.hline(x, s(ge.seg + 34) - 1, cw);
             if plan {
-                let missing: Vec<&str> = (0..3).filter(|i| !self.installed[*i]).map(|i| model::provider_name(model::PROVIDERS[i])).collect();
+                let missing: Vec<&str> = (0..3).filter(|i| !self.plans[*i]).map(|i| model::provider_name(model::PROVIDERS[i])).collect();
                 if !missing.is_empty() {
-                    let t = format!("{}: install {} first", missing.join(", "), if missing.len() == 1 { "it" } else { "them" });
+                    let t = format!("{}: API key only", missing.join(", "));
                     g.text(F::Small, p.dim, x, s(ge.note), cw, &t);
                 }
             }
@@ -1554,13 +1554,13 @@ impl Dlg {
         }
     }
     fn choose(&mut self, i: usize) {
-        if self.phase != Phase::Edit || i > 2 || (self.kind == DlgKind::Plan && !self.installed[i]) { return; }
+        if self.phase != Phase::Edit || i > 2 || (self.kind == DlgKind::Plan && !self.plans[i]) { return; }
         self.choice = i;
         self.redraw_buttons();
     }
     fn open_link(&self) { if let Some(u) = self.url.clone() { std::thread::spawn(move || node::open_link(&u)); } }
     fn editing(&mut self, on: bool) {
-        for i in 0..3 { self.fx.push(DFx::Enable(self.seg[i], on && (self.kind == DlgKind::Key || self.installed[i]))); }
+        for i in 0..3 { self.fx.push(DFx::Enable(self.seg[i], on && (self.kind == DlgKind::Key || self.plans[i]))); }
         self.fx.push(DFx::Enable(self.label, on));
         if !self.key.is_null() { self.fx.push(DFx::Enable(self.key, on)); }
         self.fx.push(DFx::Enable(self.ok, on));
@@ -1580,7 +1580,7 @@ impl Dlg {
         self.error = None;
         match self.kind {
             DlgKind::Plan => {
-                if !self.installed[self.choice] { self.error = Some(format!("Install {} on this computer first.", model::provider_name(harness))); self.redraw(); return; }
+                if !self.plans[self.choice] { self.error = Some(format!("{} takes an API key here.", model::provider_name(harness))); self.redraw(); return; }
                 self.phase = Phase::Starting;
                 self.flow_id = next_id();
                 self.url = None;
@@ -1718,9 +1718,9 @@ unsafe fn theme_children(out: HWND, dark: bool) {
 
 unsafe fn open_dialog(owner: HWND, kind: DlgKind) {
     if DLG_HWND.with(Cell::get) != 0 { return; }
-    let Some((dark, installed, terms, dpi)) = APP.with(|c| c.try_borrow().ok().and_then(|b| b.as_ref().map(|a| (
+    let Some((dark, plans, terms, dpi)) = APP.with(|c| c.try_borrow().ok().and_then(|b| b.as_ref().map(|a| (
         a.dark,
-        a.view.as_ref().map(|v| v.installed).unwrap_or([true; 3]),
+        a.view.as_ref().map(|v| v.plans).unwrap_or([true, true, false]),
         a.view.as_ref().map(|v| v.terms.clone()).unwrap_or_else(|| "Use your own accounts, within each plan's terms.".into()),
         a.dpi,
     )))) else { return };
@@ -1762,12 +1762,12 @@ unsafe fn open_dialog(owner: HWND, kind: DlgKind) {
     set_ctl(&pal, out);
     theme_children(out, dark);
     if !out.is_null() { let t = wide("What the sign-in says shows here."); SetWindowTextW(out, t.as_ptr()); }
-    let choice = if plan { (0..3).find(|i| installed[*i]).unwrap_or(0) } else { 0 };
-    for (i, h) in seg.iter().enumerate() { if plan && !installed[i] { EnableWindow(*h, 0); } }
-    if plan && !installed.iter().any(|b| *b) { EnableWindow(ok, 0); EnableWindow(label, 0); }
+    let choice = if plan { (0..3).find(|i| plans[*i]).unwrap_or(0) } else { 0 };
+    for (i, h) in seg.iter().enumerate() { if plan && !plans[i] { EnableWindow(*h, 0); } }
+    if plan && !plans.iter().any(|b| *b) { EnableWindow(ok, 0); EnableWindow(label, 0); }
     let real_dpi = GetDpiForWindow(hwnd).max(96);
     let d = Dlg {
-        hwnd, owner, kind, dpi: real_dpi, dark, pal, fonts: Fonts::new(real_dpi), choice, installed, terms, seg, label, key, out, link, code, send, ok, cancel,
+        hwnd, owner, kind, dpi: real_dpi, dark, pal, fonts: Fonts::new(real_dpi), choice, plans, terms, seg, label, key, out, link, code, send, ok, cancel,
         phase: Phase::Edit, flow: None, flow_id: 0, url: None, started: String::new(), error: None, label_bad: false, retry: false, focus_edit: null_mut(), fx: vec![],
     };
     DLG.with(|c| *c.borrow_mut() = Some(d));

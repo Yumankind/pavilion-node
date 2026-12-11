@@ -121,11 +121,10 @@
    }
   }
  ],
- "installed": {
-  "claude-code": true,
-  "codex": true,
-  "gemini-cli": false
- },
+ "plans": [
+  "claude-code",
+  "codex"
+ ],
  "terms": "Use your own accounts, within each plan's terms.",
  "max_slots": 12,
  "credits": false

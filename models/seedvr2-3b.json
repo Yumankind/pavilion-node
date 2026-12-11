@@ -8,6 +8,6 @@
   "gated": false,
   "negative_prompt": false,
   "variants": [
-    {"platform": {"os": "macos", "arch": "arm64", "accel": "mlx"}, "runner": "mflux:seedvr2", "runtime": "mlx", "backends": ["mps"], "memory_gb": 9, "min_ram_gb": 16, "size_gb": 6.8, "timeout_s": 1200, "speed": null, "weights": {"hf": "numz/SeedVR2_comfyUI", "revision": "09ced71023636e9bc8cdf9cdecfb2625d1e691e8", "file": "seedvr2_ema_3b_fp16.safetensors"}, "install": [{"kind": "uv_tool", "package": "mflux==0.24.0"}, {"kind": "hf", "repo": "numz/SeedVR2_comfyUI", "revision": "09ced71023636e9bc8cdf9cdecfb2625d1e691e8", "include": ["seedvr2_ema_3b_fp16.safetensors", "ema_vae_fp16.safetensors"]}], "verified_on": "Apple M4, 16 GB (2026-11-13)"}
+    {"platform": {"os": "macos", "arch": "arm64", "accel": "mlx"}, "runner": "mflux:seedvr2", "runtime": "mlx", "backends": ["mps"], "memory_gb": 9, "min_ram_gb": 16, "size_gb": 6.8, "timeout_s": 1200, "speed": null, "weights": {"hf": "numz/SeedVR2_comfyUI", "revision": "09ced71023636e9bc8cdf9cdecfb2625d1e691e8", "file": "seedvr2_ema_3b_fp16.safetensors"}, "install": [{"kind": "uv_tool", "lock": "mflux"}, {"kind": "hf", "repo": "numz/SeedVR2_comfyUI", "revision": "09ced71023636e9bc8cdf9cdecfb2625d1e691e8", "include": ["seedvr2_ema_3b_fp16.safetensors", "ema_vae_fp16.safetensors"]}], "verified_on": "Apple M4, 16 GB (2026-11-13)"}
   ]
 }

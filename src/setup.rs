@@ -469,6 +469,7 @@ pub async fn cli(args: &[String]) -> Result<()> {
         }
         Some("window") => return become_window(&args[1..]),
         Some("status") => { say(status()); Ok(()) }
+        Some("found") => { say(json!({ "found": crate::accounts_app::found().await })); Ok(()) }
         Some("install") => install(now),
         Some("settle") => settle(now),
         Some("terminal") => crate::terminal::cli(args.get(1).map(String::as_str) == Some("add")).map(say),

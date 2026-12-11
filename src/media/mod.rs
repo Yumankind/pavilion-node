@@ -11,7 +11,9 @@
 //!   5. Outputs: typed from their bytes, a provenance note added, uploaded with a JSON sidecar, then `/done`.
 pub mod adapters;
 pub mod catalog;
+pub mod library;
 pub mod provenance;
+pub mod quiet;
 pub mod resident;
 pub mod warm;
 pub mod warmvm;
@@ -114,11 +116,15 @@ impl Gate {
             base: st.gate.trim_end_matches('/').to_string(), host, pav: st.pavilion, key: crate::state::key()? })
     }
     fn path(&self, p: &str) -> String { format!("/p/{}/node/media{p}", self.pav) }
-    async fn send(&self, method: &str, path: &str, ctype: &str, body: Vec<u8>) -> Result<reqwest::Response, String> {
+    async fn send(&self, method: &str, path: &str, ctype: &str, body: Vec<u8>) -> Result<reqwest::Response, String> { Ok(self.send_as(method, path, ctype, body).await?.0) }
+    /// The answer, and the nonce this call was signed with (the pavilion's signature on its answer names it, link_sign.rs).
+    async fn send_as(&self, method: &str, path: &str, ctype: &str, body: Vec<u8>) -> Result<(reqwest::Response, String), String> {
         let mut rb = self.http.request(method.parse().unwrap(), format!("{}{path}", self.base));
-        for (k, v) in signed_headers(&self.key, &self.host, method, path, &body) { rb = rb.header(k, v); }
+        let headers = signed_headers(&self.key, &self.host, method, path, &body);
+        let nonce = crate::link_sign::nonce_of(&headers);
+        for (k, v) in headers { rb = rb.header(k, v); }
         if !body.is_empty() { rb = rb.header("content-type", ctype).body(body); }
-        rb.send().await.map_err(|e| format!("the Gate: {e}"))
+        Ok((rb.send().await.map_err(|e| format!("the Gate: {e}"))?, nonce))
     }
     async fn post(&self, p: &str, body: &Value) -> Result<Value, String> {
         let r = self.send("POST", &self.path(p), "application/json", serde_json::to_vec(body).unwrap()).await?;
@@ -127,21 +133,36 @@ impl Gate {
         if !status.is_success() || v.get("error").is_some() { return Err(v["error"].as_str().unwrap_or(status.as_str()).to_string()); }
         Ok(v)
     }
-    /// Fetches one input into `dest`, at most `cap` bytes. Returns its media type.
-    async fn fetch(&self, job: &str, asset: &str, dest: &Path, cap: u64) -> Result<String, String> {
+    /// The same for an answer the pavilion signs when it `matters` (a job given, a job stopped). The second half is why
+    /// such an answer wasn't believed, with what it said outside its signature.
+    async fn post_signed(&self, p: &str, body: &Value, kind: &str, matters: impl Fn(&Value) -> bool) -> Result<Result<Value, (Value, String)>, String> {
+        let (r, nonce) = self.send_as("POST", &self.path(p), "application/json", serde_json::to_vec(body).unwrap()).await?;
+        let status = r.status();
+        let raw: Value = r.json().await.unwrap_or(json!({}));
+        let v = if matters(&raw) || !raw["signed"].is_null() {
+            let st = crate::state::load().map_err(|e| e.to_string())?;
+            match crate::link_sign::answer(raw.clone(), kind, &st, &nonce) { Ok(v) => v, Err(why) => return Ok(Err((raw, why))) }
+        } else { raw };
+        if !status.is_success() || v.get("error").is_some() { return Err(v["error"].as_str().unwrap_or(status.as_str()).to_string()); }
+        Ok(Ok(v))
+    }
+    /// Fetches one input into `dest`, at most `cap` bytes. `sha`: the hash the signed job gives for it. Returns its media type.
+    async fn fetch(&self, job: &str, asset: &str, sha: Option<&str>, dest: &Path, cap: u64) -> Result<String, String> {
         use futures_util::StreamExt;
         let r = self.send("GET", &self.path(&format!("/jobs/{job}/inputs/{asset}")), "", vec![]).await?;
         if !r.status().is_success() { return Err(format!("the Gate didn't give {asset}: {}", r.status())); }
         let ctype = r.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_lowercase();
         if r.content_length().map_or(false, |l| l > cap) { return Err(format!("{asset} is over {} MB", cap >> 20)); }
         let mut f = std::fs::File::create(dest).map_err(|e| e.to_string())?;
-        let (mut n, mut s) = (0u64, r.bytes_stream());
+        let (mut n, mut s, mut h) = (0u64, r.bytes_stream(), <sha2::Sha256 as sha2::Digest>::new());
         while let Some(chunk) = s.next().await {
             let c = chunk.map_err(|e| format!("reading {asset}: {e}"))?;
             n += c.len() as u64;
             if n > cap { return Err(format!("{asset} is over {} MB", cap >> 20)); }
+            sha2::Digest::update(&mut h, &c);
             std::io::Write::write_all(&mut f, &c).map_err(|e| e.to_string())?;
         }
+        same_file(asset, sha, &sha2::Digest::finalize(h))?;
         Ok(ctype)
     }
     async fn upload(&self, job: &str, name: &str, ctype: &str, bytes: Vec<u8>) -> Result<String, String> {
@@ -151,6 +172,12 @@ impl Gate {
         if !status.is_success() || v.get("error").is_some() { return Err(format!("uploading {name}: {}", v["error"].as_str().unwrap_or(status.as_str()))); }
         Ok(v["asset"].as_str().unwrap_or("").to_string())
     }
+}
+
+/// The file fetched is the one the job names (its SHA-256 in hex). An older Gate gives none.
+fn same_file(asset: &str, want: Option<&str>, got: &[u8]) -> Result<(), String> {
+    let got: String = got.iter().map(|b| format!("{b:02x}")).collect();
+    match want { Some(w) if !w.eq_ignore_ascii_case(&got) => Err(format!("{asset} isn't the file this job was signed for: refused")), _ => Ok(()) }
 }
 
 /* ---------- progress and stopping, shared by the runner and the reporter ---------- */
@@ -198,6 +225,9 @@ fn watch(ctl: &Ctl, p: &Plan, deadline: Instant) -> bool {
 }
 
 /// Reports progress every 2 s (and at once when the stage changes); the answer may say stop.
+/// A progress answer that stops the job: cancelled, or no longer open there.
+fn stops(v: &Value) -> bool { v["cancel"] == true || v["error"].as_str().is_some_and(closed) }
+fn closed(e: &str) -> bool { e.starts_with("the job is") || e == "not your job" }
 async fn reporter(gate: Arc<Gate>, job: String, ctl: Arc<Ctl>) {
     let mut last: Option<(u64, u64, String)> = None;
     let mut sent_at = Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(Instant::now);
@@ -206,9 +236,10 @@ async fn reporter(gate: Arc<Gate>, job: String, ctl: Arc<Ctl>) {
         if last.as_ref() != Some(&p) || sent_at.elapsed() > Duration::from_secs(10) {
             let mut body = json!({ "stage": p.2 });
             if p.1 > 0 { body["step"] = json!(p.0); body["total"] = json!(p.1); }
-            match gate.post(&format!("/jobs/{job}/progress"), &json!({ "progress": body })).await {
-                Ok(v) if v["cancel"] == true => { eprintln!("media: {job} cancelled"); ctl.stop(None); }
-                Err(e) if e.starts_with("the job is") || e == "not your job" => { ctl.stop(Some(format!("the pavilion closed the job ({e})"))); }
+            match gate.post_signed(&format!("/jobs/{job}/progress"), &json!({ "progress": body }), "media.stop", stops).await {
+                Ok(Ok(v)) if v["cancel"] == true => { eprintln!("media: {job} cancelled"); ctl.stop(None); }
+                Ok(Err((_, why))) => eprintln!("media: {job}: a stop was {why}"),
+                Err(e) if closed(&e) => { ctl.stop(Some(format!("the pavilion closed the job ({e})"))); }
                 _ => {}
             }
             last = Some(p); sent_at = Instant::now();
@@ -219,8 +250,8 @@ async fn reporter(gate: Arc<Gate>, job: String, ctl: Arc<Ctl>) {
 
 /* ---------- machine checks before a model run ---------- */
 
-/// (available GB, total GB, swap used GB) from vm_stat and sysctl.
 /// (available GB, total GB, swap used GB, under pressure now) from vm_stat and sysctl.
+#[cfg(target_os = "macos")]
 fn memory() -> Option<(f64, f64, f64, bool)> {
     let out = String::from_utf8_lossy(&std::process::Command::new("vm_stat").output().ok()?.stdout).to_string();
     let page = out.lines().next().and_then(|l| l.split("page size of ").nth(1)).and_then(|s| s.split_whitespace().next()).and_then(|s| s.parse::<f64>().ok()).unwrap_or(16384.0);
@@ -233,8 +264,36 @@ fn memory() -> Option<(f64, f64, f64, bool)> {
     let kernel = total * s.mem_free_pct as f64 / 100.0;
     Some((counted.max(kernel), total, s.swap_used_mib as f64 / 1024.0, s.pressure >= 2))
 }
-/// macOS keeps this much for itself.
-const OS_RESERVE_GB: f64 = 4.0;
+/// The same on Linux, from /proc/meminfo (guard.rs): what the kernel says can be had without swapping.
+#[cfg(target_os = "linux")]
+fn memory() -> Option<(f64, f64, f64, bool)> {
+    let s = guard::sample();
+    if s.mem_total_mib == 0 { return None; }
+    let total = s.mem_total_mib as f64 / 1024.0;
+    Some((total * s.mem_free_pct as f64 / 100.0, total, s.swap_used_mib as f64 / 1024.0, s.pressure >= 2))
+}
+/// Windows: models run in the WSL distro, whose VM has a limit of its own and grows into Windows' free memory.
+#[cfg(windows)]
+fn memory() -> Option<(f64, f64, f64, bool)> {
+    let mut c = std::process::Command::new("/bin/cat");
+    c.arg("/proc/meminfo");
+    let o = crate::platform::linux_cmd(c).output().ok().filter(|o| o.status.success())?;
+    let s = guard::sample();
+    let (avail, total) = wsl_room(&String::from_utf8_lossy(&o.stdout), s.mem_total_mib as f64 * s.mem_free_pct as f64 / 100.0 / 1024.0)?;
+    Some((avail, total, s.swap_used_mib as f64 / 1024.0, s.pressure >= 2))
+}
+/// What a model in the distro can have (GB), and the distro's limit: what its kernel can give, but no more than the cache
+/// it can drop plus what Windows still has free for the VM to grow into.
+#[cfg(any(windows, test))]
+fn wsl_room(meminfo: &str, windows_free_gb: f64) -> Option<(f64, f64)> {
+    let gb = |k: &str| meminfo.lines().find(|l| l.starts_with(k)).and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse::<f64>().ok()).map(|kb| kb / (1u64 << 20) as f64);
+    let (total, free, avail) = (gb("MemTotal:")?, gb("MemFree:")?, gb("MemAvailable:")?);
+    Some((avail.min(windows_free_gb + (avail - free).max(0.0)), total))
+}
+/// What the system keeps for itself: 4 GB for macOS and its desktop, 2 GB elsewhere (in the WSL distro nothing else runs;
+/// a Linux machine is often a server).
+const OS_RESERVE_GB: f64 = if cfg!(target_os = "macos") { 4.0 } else { 2.0 };
+const OS_NAME: &str = if cfg!(target_os = "macos") { "macOS" } else if cfg!(windows) { "the WSL distro" } else { "Linux" };
 /// Room for a model of `need_gb`: headroom after the OS reserve covers it, and three times over when the machine has
 /// swapped heavily and is under memory pressure now. (macOS never gives swap back, so swap alone, with the kernel
 /// reporting plenty free, would refuse mid-size models until a reboot.)
@@ -242,7 +301,7 @@ pub fn headroom_ok(avail_gb: f64, total_gb: f64, swap_gb: f64, pressure: bool, n
     let headroom = avail_gb - OS_RESERVE_GB;
     let swap_heavy = swap_gb > total_gb / 8.0 && pressure;
     if headroom < need_gb || (swap_heavy && headroom < need_gb * 3.0) {
-        return Err(format!("not enough free memory: {avail_gb:.1} GB of {total_gb:.0} GB is available{}, and this model needs about {need_gb:.1} GB plus {OS_RESERVE_GB:.0} GB for macOS",
+        return Err(format!("not enough free memory: {avail_gb:.1} GB of {total_gb:.0} GB is available{}, and this model needs about {need_gb:.1} GB plus {OS_RESERVE_GB:.0} GB for {OS_NAME}",
             if swap_gb >= 0.1 { format!(" and {swap_gb:.1} GB is already swapped to disk") } else { String::new() }));
     }
     Ok(())
@@ -340,6 +399,7 @@ pub async fn run_plan(a: &dyn Adapter, p: &Plan, hub: Option<&Path>, timeout: Du
     let n = steps.len() as u64;
     let mut last_err = String::new();
     for (i, argv) in steps.iter().enumerate() {
+        let argv = &quiet::argv(argv, &p.work, i).map_err(Stop::Failed)?;
         let mut c = std::process::Command::new(&argv[0]);
         c.args(&argv[1..]).current_dir(&p.work).env_clear().envs(env.iter().cloned());
         // Its own process group; on Windows, the same in the WSL distro (platform/mod.rs).
@@ -423,6 +483,12 @@ pub fn check_job(e: &catalog::Entry, task: &str, inputs: &Value, ram: u64) -> Re
 /// A member's agent's media work (MACHINES.md §5e, review M-C): it runs a model on this computer's host, so it needs this
 /// computer's own consent (`remote: media_on_host: on` in its ceiling) beside its owner's in the console; a job that names
 /// a member's work must say it is one; an auto-approval holds only by this machine's own time since it heard of it.
+/// Paused at the machine by the person there (access.rs): a member's agent's media job isn't started, also one this
+/// machine was already given. It goes back to the queue.
+pub fn held_here(job: &Value, here: Option<&crate::access::HerePause>) -> Option<String> {
+    (here.is_some() && (job["origin"] == "member-agent" || !job["remote_work"].is_null())).then(|| crate::access::HERE_WORDS.to_string())
+}
+
 pub fn member_agent_media_ok(job: &Value, cfg: &crate::ceiling::Remote, now_ms: u64, first_seen: impl Fn(&str) -> Option<u64>) -> Result<(), String> {
     let work = job["remote_work"].as_str();
     let member = job["origin"] == "member-agent";
@@ -440,6 +506,8 @@ async fn run_job(gate: &Arc<Gate>, job: &Value, ctl: &Arc<Ctl>, dir: &Path) -> R
     // A member's agent's media work its machine approved by itself: only if this computer's own ceiling allows that for
     // media on the host, and its time has passed (MACHINES.md §5e). Never the Gate's word alone.
     member_agent_media_ok(job, &crate::ceiling::load_remote().0, now_ms(), crate::remote::first_seen).map_err(Stop::Failed)?;
+    let held = || held_here(job, crate::access::paused_here().as_ref()).map_or(Ok(()), |why| Err(Stop::Requeue(why)));
+    held()?;
     let ram = catalog::ram_gb();
     let e = catalog::catalog().into_iter().find(|e| e.m.id == model).ok_or_else(|| Stop::Failed(format!("this machine has no model called {model}")))?;
     let size = check_job(&e, task, &inputs, ram).map_err(Stop::Failed)?;
@@ -458,13 +526,13 @@ async fn run_job(gate: &Arc<Gate>, job: &Value, ctl: &Arc<Ctl>, dir: &Path) -> R
         // for room it doesn't need.
         let held = match adapter.warm() { Some(k) => warm::has(k).await, None => false };
         let since = Instant::now();
-        while !held {
+        if !held { loop {
             match memory().map(|(a, t, s, p)| headroom_ok(a, t, s, p, e.m.memory_gb)) {
                 None | Some(Ok(())) => break,
                 Some(Err(why)) if since.elapsed() > MEMORY_WAIT => return Err(Stop::Requeue(why)),
                 Some(Err(why)) => { ctl.stage("waiting for memory"); crate::monitor::waiting("media", id, &format!("{task} · {model}"), &why); tokio::time::sleep(Duration::from_secs(5)).await; if ctl.stopped() { return Err(Stop::from(ctl)); } }
             }
-        }
+        } }
         if since.elapsed() > Duration::from_secs(1) { crate::monitor::begin("media", id, &format!("{task} · {model}")); }
     }
 
@@ -481,7 +549,7 @@ async fn run_job(gate: &Arc<Gate>, job: &Value, ctl: &Arc<Ctl>, dir: &Path) -> R
         for (i, r) in refs.iter().enumerate() {
             if ctl.stopped() { return Err(Stop::from(ctl)); }
             let (asset, role) = (r["asset"].as_str().unwrap_or(""), r["role"].as_str().unwrap_or(""));
-            let ctype = gate.fetch(id, asset, &raw.join(i.to_string()), vm::MAX_INPUT_BYTES).await.map_err(Stop::Failed)?;
+            let ctype = gate.fetch(id, asset, job["files"][asset].as_str(), &raw.join(i.to_string()), vm::MAX_INPUT_BYTES).await.map_err(Stop::Failed)?;
             let want = role_kind(role).ok_or_else(|| Stop::Failed(format!("unknown role {role}")))?;
             if Kind::of_media_type(&ctype) != Some(want) { return Err(Stop::Failed(format!("the {role} reference must be {}; {asset} is {ctype}", match want { Kind::Image => "an image", Kind::Audio => "audio", Kind::Video => "a video" }))); }
             let (path, seconds) = match &talk {
@@ -499,6 +567,7 @@ async fn run_job(gate: &Arc<Gate>, job: &Value, ctl: &Arc<Ctl>, dir: &Path) -> R
     adapter.prepare(&mut plan).map_err(Stop::Failed)?;
     let left = job["expires_at"].as_u64().map(|x| x.saturating_sub(now_ms()) / 1000).unwrap_or(u64::MAX);
     let timeout = Duration::from_secs(adapter.timeout_s(&plan, e.m.timeout_s).min(left).max(10));
+    held()?; // paused while it waited for memory or its files
     ctl.stage(if e.m.runtime == "ffmpeg" { "running" } else { "loading the model" });
     let result = run_plan(adapter, &plan, e.hub.as_deref(), timeout, ctl).await?;
 
@@ -544,9 +613,11 @@ fn now_ms() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX
 
 fn job_dir(id: &str) -> PathBuf { crate::platform::media_dir().join("jobs").join(id) }
 
+fn job_id(id: &str) -> bool { id.starts_with("mj_") && id.len() <= 27 && id[3..].chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()) }
+
 async fn handle(gate: Arc<Gate>, job: Value) {
     let id = job["id"].as_str().unwrap_or("").to_string();
-    if !(id.starts_with("mj_") && id.len() <= 27 && id[3..].chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())) { eprintln!("media: a job with a bad id; ignored"); return; }
+    if !job_id(&id) { eprintln!("media: a job with a bad id; ignored"); return; }
     eprintln!("media: {id} · {} · {}", job["task"].as_str().unwrap_or(""), job["model"].as_str().unwrap_or(""));
     let _busy = BusyGuard::take();
     crate::monitor::begin("media", &id, &format!("{} · {}", job["task"].as_str().unwrap_or(""), job["model"].as_str().unwrap_or("")));
@@ -604,15 +675,23 @@ pub async fn run_loop() {
         if red && warmvm::any().await { warmvm::evict_all("the guard is red").await; }
         if red || Instant::now() < quiet_until { continue; }
         // A live session on the local pipeline holds the machine's models (LIVE.md §6): media work waits until it ends.
-        if crate::live_agent::pipeline_reserved() { continue; }
+        if crate::live_agent::pipeline_reserved() || crate::packages::busy() { continue; }
         // The local ceiling's `jobs:` section (ceiling.rs): no asking for media work while it refuses media jobs.
         let why = crate::ceiling::load_jobs().and_then(|j| j.allows_kind("media")).err();
         if why != refused { if let Some(w) = &why { eprintln!("media: not asking for work: {w}"); } else { eprintln!("media: the ceiling allows media jobs again"); } refused = why; }
         if refused.is_some() { continue; }
         let Ok(gate) = Gate::new() else { continue };
         let _ = store::ensure_attached();
-        let job = match gate.post("/next", &json!({ "loaded_model": loaded_model() })).await {
-            Ok(v) => v["job"].clone(),
+        let job = match gate.post_signed("/next", &json!({ "loaded_model": loaded_model() }), "media.next", |v| v["job"].is_object()).await {
+            Ok(Ok(v)) => v["job"].clone(),
+            // Not the pavilion's own job, as far as this machine can tell (link_sign.rs): said on the job, and no more asked
+            // for ten minutes, so a Gate put back to an older version doesn't fail its whole queue here.
+            Ok(Err((v, why))) => {
+                eprintln!("media: a job was {why}");
+                if let Some(id) = v["job"]["id"].as_str().filter(|i| job_id(i)) { let _ = gate.post(&format!("/jobs/{id}/done"), &json!({ "ok": false, "error": why })).await; }
+                quiet_until = Instant::now() + Duration::from_secs(600);
+                continue;
+            }
             Err(e) => { eprintln!("media: asking for work: {e}"); quiet_until = Instant::now() + Duration::from_secs(30); continue; }
         };
         if !job.is_object() { continue; }
@@ -730,6 +809,11 @@ mod tests {
         let never = |_: &str| None;
         // Not a member's agent's: as before.
         assert!(member_agent_media_ok(&job(json!({})), &Remote::default(), t, never).is_ok());
+        // Paused at the machine: a member's agent's job waits, however it says it is one; other media isn't the pause's.
+        let here = crate::access::HerePause { since_ms: 1, why: String::new() };
+        for (j, held) in [(json!({}), false), (json!({ "origin": "member-agent", "remote_work": "wrk_0123456789abcdef" }), true), (json!({ "origin": "member-agent" }), true), (json!({ "remote_work": "wrk_0123456789abcdef" }), true)] {
+            assert_eq!((held_here(&job(j.clone()), Some(&here)).is_some(), held_here(&job(j), None)), (held, None));
+        }
         // A member's agent's: refused unless this computer's own ceiling allows media on its host.
         let m = json!({ "origin": "member-agent", "remote_work": "wrk_0123456789abcdef" });
         assert!(member_agent_media_ok(&job(m.clone()), &Remote::default(), t, never).unwrap_err().contains("media_on_host: on"));
@@ -746,14 +830,24 @@ mod tests {
         assert!(member_agent_media_ok(&job(auto), &unattended, t, never).unwrap_err().contains("never heard"));
     }
     #[test]
+    fn a_model_in_the_wsl_distro_gets_what_both_sides_have() {
+        let mi = |total: u64, free: u64, avail: u64| format!("MemTotal: {} kB\nMemFree: {} kB\nMemAvailable: {} kB\n", total << 20, free << 20, avail << 20);
+        // Windows has plenty: the distro's own limit decides.
+        assert_eq!(wsl_room(&mi(16, 14, 15), 40.0), Some((15.0, 16.0)));
+        // Windows is nearly full: the distro thinks it has 15 GB, but it can only grow by 3 and drop 1 of cache.
+        assert_eq!(wsl_room(&mi(16, 14, 15), 3.0), Some((4.0, 16.0)));
+        assert_eq!(wsl_room("", 3.0), None);
+    }
+    #[test]
     fn memory_headroom() {
-        assert!(headroom_ok(12.0, 16.0, 0.0, false, 6.0).is_ok());
-        assert!(headroom_ok(9.0, 16.0, 0.0, false, 6.0).unwrap_err().starts_with("not enough free memory: 9.0 GB of 16 GB"));
+        let os = OS_RESERVE_GB; // 4 on a Mac, 2 elsewhere
+        assert!(headroom_ok(os + 8.0, 16.0, 0.0, false, 6.0).is_ok());
+        assert!(headroom_ok(os + 5.0, 16.0, 0.0, false, 6.0).unwrap_err().starts_with(&format!("not enough free memory: {:.1} GB of 16 GB", os + 5.0)));
         // Swap left over from earlier, no pressure now: the plain check.
-        assert!(headroom_ok(13.0, 16.0, 3.2, false, 3.0).is_ok());
+        assert!(headroom_ok(os + 9.0, 16.0, 3.2, false, 3.0).is_ok());
         // Swapped heavily already (over an eighth of RAM): needs three times the headroom.
-        assert!(headroom_ok(12.0, 16.0, 3.0, true, 6.0).unwrap_err().contains("3.0 GB is already swapped"));
-        assert!(headroom_ok(12.0, 16.0, 3.0, true, 2.0).is_ok());
+        assert!(headroom_ok(os + 8.0, 16.0, 3.0, true, 6.0).unwrap_err().contains("3.0 GB is already swapped"));
+        assert!(headroom_ok(os + 8.0, 16.0, 3.0, true, 2.0).is_ok());
         assert!(boot_disk_ok(13 * 1024).is_ok());
         let e = boot_disk_ok(7_680).unwrap_err();
         assert!(e.contains("7.5 GB free") && e.contains("Free 0.5 GB more") && e.contains("swap always lives on the boot disk"), "{e}");

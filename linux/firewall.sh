@@ -20,6 +20,8 @@ if [ "${1:-}" = remove ]; then
   exit 0
 fi
 
+# Nothing is replaced by rules this kernel can't load.
+nft -c -f "$HERE/pavilion.nft" || { echo "this kernel or nft can't load pavilion.nft (it needs the fib expression, Linux 4.10 and nft 0.7 or newer); nothing was changed"; exit 1; }
 install -d -m 0755 /etc/pavilion-node
 install -m 0644 -o root -g root "$HERE/pavilion.nft" "$RULES"
 nft delete table inet pavilion 2>/dev/null || true

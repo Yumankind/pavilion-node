@@ -54,8 +54,24 @@ fn secs(v: &str) -> Option<u64> { v.trim().parse::<f64>().ok().filter(|f| f.is_f
 pub fn duration(minutes: u64) -> String {
     if minutes == 0 { String::new() } else if minutes % 1440 == 0 { format!("P{}D", minutes / 1440) } else if minutes % 60 == 0 { format!("PT{}H", minutes / 60) } else { format!("PT{minutes}M") }
 }
-/// A model id as Google writes it: short, lower-case letters, digits, dots and dashes.
-fn model_ok(m: &str) -> bool { !m.is_empty() && m.len() <= 48 && m.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-' || b == b'_') }
+
+/// Claude Code's own `rate_limit_event` (`unifiedWindows`: a fraction used and a reset per window, 2.1.334) → a reading.
+pub fn from_claude_event(i: &Value, now: u64) -> Option<Reading> {
+    let windows: Vec<Window> = [("five_hour", "PT5H"), ("seven_day", "P7D")].iter().filter_map(|(k, w)| {
+        let u = &i["unifiedWindows"][*k];
+        Some(Window { window: (*w).into(), model: String::new(), used_pct: pct(u["utilization"].as_f64()? * 100.0)?, resets_at: u["resetsAt"].as_u64().and_then(|s| reset(s.saturating_mul(1000), now)) })
+    }).collect();
+    let status = match i["status"].as_str() { Some("allowed") => "allowed", Some("allowed_warning") => "warning", Some("rejected") => "rejected", _ => "" };
+    (!windows.is_empty()).then(|| Reading { read_at: now, status: status.into(), windows })
+}
+/// Codex's own `account/rateLimits/read` (`primary` and `secondary`: percent, minutes, reset) → a reading.
+pub fn from_codex_limits(l: &Value, now: u64) -> Option<Reading> {
+    let windows: Vec<Window> = ["primary", "secondary"].iter().filter_map(|k| {
+        let w = &l[*k];
+        Some(Window { window: duration(w["windowDurationMins"].as_u64().unwrap_or(0)), model: String::new(), used_pct: pct(w["usedPercent"].as_f64()?)?, resets_at: w["resetsAt"].as_u64().and_then(|s| reset(s.saturating_mul(1000), now)) })
+    }).collect();
+    (!windows.is_empty()).then(|| Reading { read_at: now, status: String::new(), windows })
+}
 
 /// A Claude or Codex answer's headers → a reading, when they carry any window. Other headers are not looked at.
 pub fn from_headers<'a>(harness: &str, headers: impl Iterator<Item = (&'a str, &'a str)>, now: u64) -> Option<Reading> {
@@ -84,23 +100,6 @@ pub fn from_headers<'a>(harness: &str, headers: impl Iterator<Item = (&'a str, &
                     .and_then(|ms| reset(ms, now));
                 r.windows.push(Window { window, model: String::new(), used_pct: used, resets_at });
             }
-        }
-    }
-    (!r.windows.is_empty()).then_some(r)
-}
-
-/// The Gemini CLI's own `retrieveUserQuota` answer → a reading: one window per model, the most used of its buckets.
-pub fn from_gemini_quota(body: &[u8], now: u64) -> Option<Reading> {
-    let v: Value = serde_json::from_slice(body).ok()?;
-    let mut r = Reading { read_at: now, ..Default::default() };
-    for b in v["buckets"].as_array()?.iter().take(64) {
-        let (Some(model), Some(left)) = (b["modelId"].as_str(), b["remainingFraction"].as_f64()) else { continue };
-        if !model_ok(model) || !(0.0..=1.0).contains(&left) { continue; }
-        let Some(used) = pct((1.0 - left) * 100.0) else { continue };
-        let resets_at = b["resetTime"].as_str().and_then(crate::slot_auth::rfc3339_ms).and_then(|ms| reset(ms, now));
-        match r.windows.iter_mut().find(|w| w.model == model) {
-            Some(w) => if used > w.used_pct { w.used_pct = used; w.resets_at = resets_at; },
-            None => if r.windows.len() < MAX_WINDOWS { r.windows.push(Window { window: String::new(), model: model.into(), used_pct: used, resets_at }); },
         }
     }
     (!r.windows.is_empty()).then_some(r)
@@ -184,24 +183,6 @@ mod tests {
         assert_eq!(r.windows[1], Window { window: "P7D".into(), model: String::new(), used_pct: 60.0, resets_at: Some(NOW + 3_600_000) });
         assert!(!report(&r).to_string().contains("credits"));
         assert_eq!((duration(90), duration(1440), duration(0)), ("PT90M".into(), "P1D".into(), String::new()));
-    }
-
-    #[test]
-    fn gemini_reads_its_quota_answer_per_model() {
-        let body = br#"{"buckets":[
-            {"modelId":"gemini-2.5-pro","remainingFraction":0.25,"resetTime":"2026-11-19T00:00:00Z","tokenType":"REQUESTS","remainingAmount":"25"},
-            {"modelId":"gemini-2.5-pro","remainingFraction":0.9,"resetTime":"2026-11-19T00:00:00Z","tokenType":"TOKENS"},
-            {"modelId":"gemini-2.5-flash","remainingFraction":1,"resetTime":"2026-11-19T00:00:00Z"},
-            {"modelId":"Bad Model <x>","remainingFraction":0.5},
-            {"modelId":"gemini-x","remainingFraction":7}
-        ]}"#;
-        let r = from_gemini_quota(body, NOW).unwrap();
-        assert_eq!(r.windows.len(), 2);
-        assert_eq!(r.windows[0], Window { window: String::new(), model: "gemini-2.5-pro".into(), used_pct: 75.0, resets_at: Some(1_795_046_400_000) });
-        assert_eq!(r.windows[1].used_pct, 0.0);
-        assert!(from_gemini_quota(b"{}", NOW).is_none() && from_gemini_quota(b"not json", NOW).is_none());
-        let v = report(&r);
-        assert!(v["windows"][0]["window"].is_null() && v["windows"][0]["model"] == "gemini-2.5-pro");
     }
 
     #[test]

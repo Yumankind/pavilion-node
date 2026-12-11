@@ -877,7 +877,7 @@ fn summary(app: &Rc<App>, s: &S, v: &View) -> P {
             let a = app.clone();
             on_click(back, move || {
                 let a2 = a.clone();
-                confirm(&a, "Back to the usual order?", "Your accounts by provider (Claude, Codex, Gemini), and no pavilion credits.", "Use the usual order", false,
+                confirm(&a, "Back to the usual order?", "Your accounts by provider, and no pavilion credits.", "Use the usual order", false,
                     move || save_order(&a2, None, None));
             });
             add(b, back);
@@ -892,7 +892,7 @@ fn list(app: &Rc<App>, v: &View, rows: &mut Vec<(P, Key)>) {
     if v.places.is_empty() {
         let e = margins(bx(V, 4, &[]), 14, 0, 14, 0);
         add(e, para("No accounts on this computer yet.", &[]));
-        add(e, para("Add your Claude, Codex or Gemini plan, or your own API key.", &["small", "dim"]));
+        add(e, para("Add your Claude or Codex plan, or your own API key.", &["small", "dim"]));
         add(list, hairline());
         add(list, e);
     }
@@ -1228,14 +1228,14 @@ impl PlanDialog {
 }
 
 fn add_plan_dialog(app: &Rc<App>, sample: bool) -> P {
-    let installed = app.s.borrow().view.as_ref().map(|v| v.installed).unwrap_or([true; 3]);
+    let plans = app.s.borrow().view.as_ref().map(|v| v.plans).unwrap_or([true, true, false]);
     let (w, page) = dialog(app, "Add a plan", 460);
-    let chosen = Rc::new(Cell::new(installed.iter().position(|x| *x).unwrap_or(0)));
+    let chosen = Rc::new(Cell::new(plans.iter().position(|x| *x).unwrap_or(0)));
 
     // The form: provider and label.
     let form = bx(V, 14, &[]);
     add(form, para("Add a plan", &["title2"]));
-    add(form, para("Sign in to your Claude, Codex or Gemini plan. The sign-in runs here and stays on this computer.", &["dim"]));
+    add(form, para("Sign in to your Claude or Codex plan. It stays in a sandbox of its own on this computer.", &["dim"]));
     let label_entry = entry("work");
     let hint = para("A short lower-case name: letters, digits, - and _.", &["tiny", "dim"]);
     let start = button("Start", &["primary"]);
@@ -1243,19 +1243,18 @@ fn add_plan_dialog(app: &Rc<App>, sample: bool) -> P {
         let l = editable_text(label_entry);
         let bad = !l.is_empty() && !model::label_ok(&l);
         if bad { class(hint, "t-bad"); unclass(hint, "dim"); } else { unclass(hint, "t-bad"); class(hint, "dim"); }
-        sensitive(start, model::label_ok(&l) && installed[chosen]);
+        sensitive(start, model::label_ok(&l) && plans[chosen]);
     });
     let pf = bx(V, 8, &[]);
     add(pf, label("PROVIDER", &["heading"]));
     let (c2, ch) = (chosen.clone(), check.clone());
-    add(pf, segmented(&["Claude", "Codex", "Gemini"], installed, "install it first", &chosen, move || ch(c2.get())));
+    add(pf, segmented(&["Claude", "Codex", "Gemini"], plans, "API key only", &chosen, move || ch(c2.get())));
     add(form, pf);
     let lf = bx(V, 6, &[]);
     add(lf, label("LABEL", &["heading"]));
     add(lf, label_entry);
     add(lf, hint);
     add(form, lf);
-    if !installed.iter().any(|x| *x) { add(form, para("Install Claude Code, Codex or the Gemini CLI on this computer first.", &["small", "t-warn"])); }
     let row = buttons_row();
     let cancel1 = button("Cancel", &["quiet"]);
     on_click(cancel1, move || unsafe { gtk_window_destroy(w) });
@@ -1271,7 +1270,7 @@ fn add_plan_dialog(app: &Rc<App>, sample: bool) -> P {
     let run = bx(V, 12, &[]);
     let run_title = para("", &["title2"]);
     add(run, run_title);
-    add(run, para("The provider's own sign-in, running on this computer.", &["small", "dim"]));
+    add(run, para("The provider's own sign-in, in a sandbox on this computer.", &["small", "dim"]));
     let tv = unsafe { gtk_text_view_new() };
     let buffer = unsafe { gtk_text_view_get_buffer(tv) };
     let end_mark = unsafe {

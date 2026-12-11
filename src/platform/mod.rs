@@ -25,6 +25,7 @@ pub mod service_words {
     }
 }
 pub mod sleep;
+pub mod awake;
 pub mod windows;
 
 use std::path::{Path, PathBuf};

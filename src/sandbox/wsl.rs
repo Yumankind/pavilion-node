@@ -9,14 +9,15 @@
 //!   The network: WSL in NAT mode (the default; mirrored mode is refused, it would let the distro reach Windows'
 //!   loopback services). Each job's Podman network is `--internal`; its gateway lives in Podman's rootless network
 //!   namespace, where a relay passes connections from that job's subnet to that job's broker on Windows, through a Unix
-//!   socket, and nothing else. The nftables table keeps uid 47000 (the distro's user, the relays, Podman's helpers) from
+//!   socket, and nothing else. The broker on Windows answers WSL's own address only, and the nftables table lets only uid
+//!   47000 connect to the broker ports: other distros' users, and containers they run, are dropped. It also keeps uid 47000 (the distro's user, the relays, Podman's helpers) from
 //!   private addresses except the broker ports on Windows, DNS and HTTPS (image pulls). node/windows/install.ps1 keeps
 //!   WSL's subnet away from Windows' own services; the exposure probe checks all three layers.
 //!
 //! Residual risks: WSL2 runs every distro of this Windows user in one Hyper-V utility VM, with one Linux kernel and one
 //! network namespace. A kernel escape from a sandbox reaches the user's other distros, which usually have interop and
 //! so the user's Windows account. The nftables table lives in that shared namespace (root in any distro can remove
-//! it), and the Windows firewall rules apply to all of WSL, not just this distro. Windows programs of this user can
+//! it, and so reach a running job's broker, which then serves it as it would the job), and the Windows firewall rules apply to all of WSL, not just this distro. Windows programs of this user can
 //! read and write the distro's files through \\wsl.localhost\pavilion.
 #![cfg_attr(not(windows), allow(dead_code))]
 use std::net::Ipv4Addr;
@@ -60,6 +61,15 @@ pub fn wsl_args(user: &str, cwd: &str, env: &[(String, String)], argv: &[String]
     a
 }
 
+/// A program run with values that never were on a command line: they come on stdin, a `NAME=<base64>` line each, and are
+/// its environment. (wsl.exe passes no environment on, and Windows cuts a command line at 32 kB.)
+const QUIET: &str = r#"while IFS= read -r l; do v=$(printf %s "${l#*=}" | base64 -d; printf x); export "${l%%=*}=${v%x}"; done; unset l v; exec "$@" </dev/null"#;
+pub fn quiet_argv(program: &str) -> Vec<String> { ["/bin/sh", "-c", QUIET, "sh", program].iter().map(|s| s.to_string()).collect() }
+pub fn quiet_lines(env: &[(String, String)]) -> Vec<u8> {
+    use base64::Engine;
+    env.iter().filter(|(k, _)| env_key_ok(k)).map(|(k, v)| format!("{k}={}\n", base64::engine::general_purpose::STANDARD.encode(v))).collect::<String>().into_bytes()
+}
+
 /// Paths of the distro written the Windows way (\\wsl.localhost\pavilion\home\…, also JSON-escaped) as Linux paths,
 /// wherever they appear in `s` (a PATH list, `--flag=path`, a JSON argument). Anything else is left as it is.
 pub fn to_linux(s: &str) -> String {
@@ -86,11 +96,13 @@ pub fn to_linux(s: &str) -> String {
 /// A Linux path in the distro, as Windows reaches it.
 pub fn unc(linux: &str) -> std::path::PathBuf { std::path::PathBuf::from(format!(r"{}{}", UNC[0], linux.replace('/', "\\"))) }
 
-/// The nftables table loaded into WSL's (shared) network namespace: uid 47000 and its containers' uids may reach the
-/// brokers on Windows, DNS and HTTPS on the internet, and no private or local address. Other uids are left alone.
+/// The nftables table loaded into WSL's (shared) network namespace: uid 47000 and its containers' uids may reach DNS and
+/// HTTPS on the internet, and no private or local address. The brokers on Windows answer uid 47000 (the relays) and no
+/// other user of any distro, nor a container forwarded through WSL. Everything else other uids do is left alone.
 pub fn nft_rules(winhost: Ipv4Addr, nameservers: &[Ipv4Addr]) -> String {
-    let mut r = format!("table inet pavilion\ndelete table inet pavilion\ntable inet pavilion {{\n\tchain out {{\n\t\ttype filter hook output priority 0; policy accept;\n\
-        \t\tmeta skuid != {{ {UID}, {lo}-{hi} }} accept\n\t\tmeta nfproto ipv6 drop\n\t\tip daddr {winhost} tcp dport 47100-47199 accept\n", lo = UID * 10_000, hi = UID * 10_000 + 65_535);
+    let mut r = format!("table inet pavilion\ndelete table inet pavilion\ntable inet pavilion {{\n\tchain through {{\n\t\ttype filter hook forward priority 0; policy accept;\n\
+        \t\tip daddr {winhost} tcp dport 47100-47199 drop\n\t}}\n\tchain out {{\n\t\ttype filter hook output priority 0; policy accept;\n\
+        \t\tip daddr {winhost} tcp dport 47100-47199 meta skuid != {UID} drop\n\t\tmeta skuid != {{ {UID}, {lo}-{hi} }} accept\n\t\tmeta nfproto ipv6 drop\n\t\tip daddr {winhost} tcp dport 47100-47199 accept\n", lo = UID * 10_000, hi = UID * 10_000 + 65_535);
     if !nameservers.is_empty() {
         let ns: Vec<String> = nameservers.iter().map(|n| n.to_string()).collect();
         r.push_str(&format!("\t\tip daddr {{ {} }} meta l4proto {{ tcp, udp }} th dport 53 accept\n", ns.join(", ")));
@@ -159,8 +171,9 @@ impl Facts {
     pub fn has(&self, b: &str) -> bool { self.has.iter().any(|h| h == b) }
     /// Windows folders mounted in the distro beyond the GPU driver's.
     pub fn foreign_mounts(&self) -> Vec<String> { self.mounts.iter().filter(|m| !KEEP_MOUNTS.contains(&m.as_str())).cloned().collect() }
-    /// WSL's subnet, as the broker sees the relays: (network, mask).
-    pub fn subnet(&self) -> Option<(u32, u32)> { self.addr.and_then(|(ip, b)| crate::broker::parse_subnet(&format!("{ip}/{b}"))) }
+    /// WSL's own address, as the broker sees the relays: that address alone, not the network it shares with Windows and
+    /// other Windows users' WSL. As (network, mask).
+    pub fn relay_addr(&self) -> Option<(u32, u32)> { self.addr.map(|(ip, _)| (u32::from(ip), u32::MAX)) }
 }
 
 /// The sandbox runtime from what the distro has, or why there's none. The same rule as Linux: a VM per job (krun, with
@@ -257,6 +270,15 @@ mod win {
     /// `podman`, inside the distro as its user; the caller adds Podman's arguments (the same as on Linux).
     pub fn podman() -> tokio::process::Command { tokio_cmd(USER, &["/usr/bin/podman".into()]) }
 
+    /// `podman args…` for a terminal of the person's or the node's own (pty.rs): the program and its arguments.
+    pub fn podman_on_a_terminal(args: Vec<String>) -> (String, Vec<String>) {
+        let argv: Vec<String> = std::iter::once("/usr/bin/podman".to_string()).chain(args).collect();
+        (wsl_exe().to_string_lossy().into_owned(), wsl_args(USER, HOME, &[], &argv))
+    }
+
+    /// The same, reading what must not be on a command line from stdin first (`quiet_lines`).
+    pub fn podman_quiet() -> tokio::process::Command { tokio_cmd(USER, &quiet_argv("/usr/bin/podman")) }
+
     /// A host command (a media runner, `models add`) run in the distro instead: its program, arguments, environment
     /// and folder with the distro's paths in Linux form. `track`: in its own session, written down so it can be stopped.
     pub fn wrap(cmd: &std::process::Command, track: bool) -> std::process::Command {
@@ -302,7 +324,7 @@ mod win {
         r.map(|oci| Runtime::Podman { oci }).map_err(|e| anyhow!(e))
     }
 
-    /// What the broker and relays need: the Windows host as WSL reaches it, and WSL's subnet.
+    /// What the broker and relays need: the Windows host as WSL reaches it, and whom the broker answers (WSL's address).
     pub struct Net { pub winhost: Ipv4Addr, pub subnet: (u32, u32) }
 
     /// Before each job and probe: the distro shares nothing from Windows but the GPU driver, and its egress table is
@@ -310,7 +332,7 @@ mod win {
     pub async fn ensure_ready() -> Result<Net> {
         let f = facts().await?;
         choose(&f).map_err(|e| anyhow!(e))?;
-        let (winhost, subnet) = (f.gateway.ok_or_else(|| anyhow!("WSL has no default route"))?, f.subnet().ok_or_else(|| anyhow!("WSL's eth0 has no IPv4 address"))?);
+        let (winhost, subnet) = (f.gateway.ok_or_else(|| anyhow!("WSL has no default route"))?, f.relay_addr().ok_or_else(|| anyhow!("WSL's eth0 has no IPv4 address"))?);
         let mut child = tokio_cmd("root", &["/bin/sh".into(), "-c".into(), HARDEN.into()]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped()).spawn().context("running wsl.exe")?;
         {
@@ -500,6 +522,26 @@ mod tests {
         assert!(broker < private && dns < private && private < https, "allow the broker and DNS before dropping private addresses, then HTTPS");
         assert!(r.contains("127.0.0.0/8") && r.contains("172.16.0.0/12") && r.contains("meta nfproto ipv6 drop") && r.trim_end().ends_with("drop\n\t}\n}"));
         assert!(!nft_rules("172.22.16.1".parse().unwrap(), &[]).contains("dport 53"));
+        // The broker ports: closed to every other user first, and to containers forwarded through WSL.
+        let others = r.find("ip daddr 172.22.16.1 tcp dport 47100-47199 meta skuid != 47000 drop").unwrap();
+        assert!(others < r.find("meta skuid != { 47000").unwrap() && others < broker);
+        assert!(r.contains("hook forward priority 0; policy accept;\n\t\tip daddr 172.22.16.1 tcp dport 47100-47199 drop\n\t}"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quiet_values_arrive_on_stdin_whole() {
+        use std::io::Write;
+        let long = "x".repeat(90_000);
+        let env = [("PAVILION_A".to_string(), "two\nlines, 'quotes' \"$HOME\" `id`\n\n".to_string()), ("PAVILION_B".into(), long.clone()), ("PAVILION_C".into(), String::new()), ("bad key".into(), "x".into())];
+        let a = quiet_argv("/bin/sh");
+        for sh in ["/bin/sh", "/bin/dash"].into_iter().filter(|s| std::path::Path::new(s).exists()) {
+            let mut c = std::process::Command::new(sh).args(&a[1..]).args(["-c", "printf '%s|%s|%s|%s' \"$PAVILION_A\" \"$PAVILION_B\" \"${PAVILION_C-unset}\" \"$1\"; cat", "sh", "a b"])
+                .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+            c.stdin.take().unwrap().write_all(&quiet_lines(&env)).unwrap();
+            let o = c.wait_with_output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&o.stdout), format!("{}|{long}||a b", env[0].1), "{sh}");
+        }
     }
 
     const FACTS_OUT: &str = "has podman\nhas socat\nhas nc\nhas nft\nhas runsc\nshared /mnt/wslg\nnet nat\nroute default via 172.22.16.1 dev eth0 proto kernel\n\
@@ -511,7 +553,7 @@ mod tests {
         let f = Facts::parse(FACTS_OUT);
         assert_eq!(f.gateway, Some("172.22.16.1".parse().unwrap()));
         assert_eq!(f.addr, Some(("172.22.20.5".parse().unwrap(), 20)));
-        assert_eq!(f.subnet(), crate::broker::parse_subnet("172.22.16.0/20"));
+        assert_eq!(f.relay_addr(), crate::broker::parse_subnet("172.22.20.5/32"), "the broker answers WSL itself, not its whole network");
         assert_eq!(f.nameservers, vec!["10.255.255.254".parse::<Ipv4Addr>().unwrap()]);
         assert_eq!(f.foreign_mounts(), vec!["/mnt/c".to_string()]);
         assert_eq!(f.shared, vec!["/mnt/wslg".to_string()]);

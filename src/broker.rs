@@ -93,14 +93,9 @@ pub fn work_request(phase: u8, method: &str, path: &str, query: &str, token_ok: 
 
 /// Counts one slot call's tokens when its answer ends (WORK-ROUTING §12), and sends the budget reports that are due.
 /// `quota`: the answer is the Gemini CLI's own `retrieveUserQuota`, read for the plan's usage when it ends (plan_usage.rs).
-struct Meter { tap: crate::accounts::TokenTap, door: Arc<crate::accounts::SlotDoor>, job: String, quota: bool }
+struct Meter { tap: crate::accounts::TokenTap, door: Arc<crate::accounts::SlotDoor>, job: String }
 impl Drop for Meter {
     fn drop(&mut self) {
-        if self.quota {
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
-            if let Some(r) = crate::plan_usage::from_gemini_quota(self.tap.body(), now) { crate::accounts::plan_read(&self.door.slot, r); }
-            return;
-        }
         let n = self.tap.total();
         if n == 0 { return; }
         for m in crate::accounts::count(&self.door, n) { crate::live::report(&self.job, m); }
@@ -188,7 +183,7 @@ async fn held_body<B>(job: &str, body: B, max: usize) -> Result<Bytes, ()> where
 
 /// Who may talk to a job's broker: an address in the job's own network that is not this computer's. Only the job's VM
 /// holds such an address. (Tests run brokers over loopback, which the host holds.)
-fn peer_allowed(ip: IpAddr, subnet: (u32, u32)) -> bool {
+pub(crate) fn peer_allowed(ip: IpAddr, subnet: (u32, u32)) -> bool {
     in_subnet(ip, subnet) && (cfg!(test) && ip.is_loopback() || !host_holds(ip))
 }
 
@@ -394,9 +389,12 @@ async fn pipe<T: tokio::io::AsyncRead + tokio::io::AsyncWrite>(io: T, ws: GateSo
 /// so plain `ssh` and `git` use it; where that can't be written, GIT_SSH_COMMAND points git at it instead.
 const SSH_SETUP: &str = r#"if [ -n "${PAVILION_BROKER:-}" ] && command -v ssh >/dev/null 2>&1 && command -v ssh-keygen >/dev/null 2>&1; then
 ( umask 077; d=${PAVILION_SSH_DIR:-/tmp/.pavilion-ssh}
+  b=${PAVILION_BROKER#http://}
+  # A job cut short is being saved (cut.rs): the key it has is the one the pavilion knows it by.
+  [ "${PAVILION_CUT:-}" = 1 ] && [ -s "$d/id" ] && [ -s "$d/id.pub" ] && [ -s "$d/connect" ] && [ -s "$d/config" ] && { printf '%s %s\n' "${b%:*}" "${b##*:}" > "$d/broker"; exit 0; }
   rm -rf "$d" && mkdir -p "$d" || exit 1
   ssh-keygen -q -t ed25519 -N '' -C pavilion-job -f "$d/id" </dev/null || exit 1
-  b=${PAVILION_BROKER#http://}; printf '%s %s\n' "${b%:*}" "${b##*:}" > "$d/broker"; : > "$d/known_hosts"
+  printf '%s %s\n' "${b%:*}" "${b##*:}" > "$d/broker"; : > "$d/known_hosts"
   cat > "$d/connect" <<'PAVILION_SSH'
 @CONNECT@PAVILION_SSH
   cat > "$d/config" <<PAVILION_SSH
@@ -506,22 +504,25 @@ pub const MAX_CONNS: usize = 48;
 /// A request's headers arrive within this, or the connection is closed: a sandbox can't hold connections half-sent.
 pub const HEADER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// The HTTP/1 server every broker connection is served with.
-fn http1(header_timeout: std::time::Duration) -> hyper::server::conn::http1::Builder {
+pub(crate) fn http1(header_timeout: std::time::Duration) -> hyper::server::conn::http1::Builder {
     let mut b = hyper::server::conn::http1::Builder::new();
     // Half-closes are fine: `nc` shuts its sending side when its input ends, and still wants the answer.
     b.half_close(true).timer(hyper_util::rt::TokioTimer::new()).header_read_timeout(header_timeout);
     b
 }
 
+/// A listener for a sandbox's doors: a fixed range, so the packet filter can allow exactly these ports from job VMs
+/// (node/pf/pavilion.conf).
+pub(crate) async fn listen() -> anyhow::Result<(TcpListener, u16)> {
+    for port in 47100..=47199u16 { if let Ok(l) = TcpListener::bind(("0.0.0.0", port)).await { return Ok((l, port)); } }
+    Err(anyhow::anyhow!("all broker ports 47100-47199 are busy"))
+}
+
 impl Broker {
     /// Listens on all addresses (the job's bridge only exists once its VM runs) and answers only the job's subnet.
     /// Ports 47100-47199 only; the packet filter lets job VMs reach those and nothing else on this Mac.
     pub async fn serve(self: Arc<Self>) -> anyhow::Result<(u16, tokio::task::JoinHandle<()>)> {
-        // A fixed range, so the packet filter can allow exactly these ports from job VMs (node/pf/pavilion.conf).
-        let mut listener = None;
-        for port in 47100..=47199u16 { if let Ok(l) = TcpListener::bind(("0.0.0.0", port)).await { listener = Some(l); break; } }
-        let listener = listener.ok_or_else(|| anyhow::anyhow!("all broker ports 47100-47199 are busy"))?;
-        let port = listener.local_addr()?.port();
+        let (listener, port) = listen().await?;
         let h = tokio::spawn(async move {
             // Every connection, SSH tunnels included, lives in this set: when the job ends and this task is aborted, they all go.
             let mut conns = tokio::task::JoinSet::new();
@@ -610,6 +611,7 @@ impl Broker {
         } else if path.starts_with("/work/") {
             return text(StatusCode::NOT_FOUND, "Blocked by the node: this job is not a member's agent's work.\n".into());
         }
+        if path == "/plan/turn" && self.role.is_none() && !absolute && req.method() != hyper::Method::CONNECT { return self.plan_turn(req).await; }
         if path == "/pkg" || path.starts_with("/pkg/") {
             if self.role.is_some() || self.work.is_some() { return text(StatusCode::FORBIDDEN, "Blocked by the node: this sandbox has no package door.\n".into()); }
             return self.pkg(req, &path, &query).await;
@@ -641,6 +643,7 @@ impl Broker {
         }
         let (secret, host, rest) = (parts[0], parts[1].to_lowercase(), format!("/{}", parts.get(2).unwrap_or(&"")));
         if let Some(p) = crate::slot_auth::by_secret(secret) { return self.slot_call(req, p, &host, &rest, &query).await; }
+        if let Some(sv) = crate::slot_auth::service_by_secret(secret) { return self.service_call(req, sv, &host, &rest, &query).await; }
         let role_grant = self.role.as_ref().and_then(|r| r.grants.read().unwrap().get(secret).cloned());
         let Some(grant) = self.grants.get(secret).or(role_grant.as_ref()) else { return text(StatusCode::FORBIDDEN, format!("Blocked by the node: this job has no grant for {secret}.\n")) };
         if !grant.hosts.iter().any(|h| host_matches(h, &host)) { return text(StatusCode::FORBIDDEN, format!("Blocked by the node: {secret} isn't granted for {host}.\n")); }
@@ -660,7 +663,8 @@ impl Broker {
         let gate_path = format!("/p/{}/node/egress/{}/{}{}{}", self.pavilion, grant.id, host, rest, query);
         let mut rb = self.http.request(method.clone(), format!("{}{}", self.gate.trim_end_matches('/'), gate_path));
         for (k, v) in headers { rb = rb.header(k, v); }
-        for (k, v) in crate::signing::signed_headers(&self.key, &gate_host, method.as_str(), &gate_path, &body) { rb = rb.header(k, v); }
+        // Its body's hash too, so the Gate checks who it is before it reads the body (round 9; an older Gate ignores it).
+        for (k, v) in crate::signing::egress_headers(&self.key, &gate_host, method.as_str(), &gate_path, &body) { rb = rb.header(k, v); }
         let res = match rb.body(body).send().await { Ok(r) => r, Err(e) => return text(StatusCode::BAD_GATEWAY, format!("Blocked by the node: the Gate didn't answer: {e}\n")) };
         // A model limit, from the provider's status and its own rate-limit headers: the pavilion pauses the work
         // instead of failing it (docs/WORK-ROUTING.md §8). Nothing else is read; never a credential.
@@ -675,47 +679,40 @@ impl Broker {
     }
 
     /// `http://<broker>/<CLAUDE_SLOT|CODEX_SLOT|GEMINI_SLOT>/<host>/<path>` from an agent job on one of this machine's
-    /// slots: the sandbox's credential headers dropped, the slot's current credential added (a Codex or Gemini one
-    /// refreshed here first when it is near its end), straight to the provider. Only that provider's exact model calls
-    /// (slot_auth.rs `allowed`), on its one host: never a token, profile, usage or history endpoint, and never another
-    /// provider's. The reply's status, the provider's own rate-limit headers and a 429's own error say whether the slot
-    /// is now limited or signed out (accounts.rs); the same headers, and the Gemini CLI's own quota answer, say how much
-    /// of the plan is used (plan_usage.rs: percentages and resets only); each answer's `usage` is counted. Nothing else.
+    /// slots that holds the person's own API key: the sandbox's credential headers dropped, the key added, straight to the
+    /// provider. Only that provider's exact model calls (slot_auth.rs `allowed_key`), on its one host. The answer's status
+    /// and rate-limit headers say whether the slot is limited or refused (accounts.rs); its `usage` is counted.
     async fn slot_call(&self, req: Request<Incoming>, p: &'static crate::slot_auth::Provider, host: &str, rest: &str, query: &str) -> Response<Body> {
-        use crate::slot_auth::{allowed, allowed_words, credential, AuthErr};
         // A job's own slot, or the slot the role's current turn took (roles.rs): only ever one of them.
         let role_slot = self.role.as_ref().and_then(|r| r.slot.read().unwrap().clone());
         let Some(door) = self.slot.as_ref().or(role_slot.as_ref()) else { return text(StatusCode::FORBIDDEN, "Blocked by the node: this job has no account slot.\n".into()) };
         if door.harness != p.harness { return text(StatusCode::FORBIDDEN, format!("Blocked by the node: this job's slot is a {} slot, not {}.\n", door.harness, p.name)); }
-        // Codex's own token refresh, pointed here from the VM (CODEX_REFRESH_TOKEN_URL_OVERRIDE): the real token is
-        // refreshed on this machine, and the VM is answered with placeholders. Nothing reaches OpenAI from the VM.
-        if p.harness == "codex" && !door.api_key && host == crate::slot_auth::CODEX_AUTH_HOST {
-            if req.method() != hyper::Method::POST || rest != crate::slot_auth::CODEX_TOKEN_PATH { return text(StatusCode::FORBIDDEN, format!("Blocked by the node: a Codex slot reaches {} for its refresh only.\n", crate::slot_auth::CODEX_AUTH_HOST)); }
-            return match credential(&door.harness, &door.home, true).await {
-                Ok(_) => json_res(StatusCode::OK, crate::slot_auth::codex_placeholder_refresh()),
-                Err(AuthErr::SignedOut(why)) => { crate::accounts::signed_out(&door.slot); json_res(StatusCode::UNAUTHORIZED, serde_json::json!({ "error": "invalid_grant", "error_description": why })) }
-                Err(AuthErr::Other(why)) => text(StatusCode::BAD_GATEWAY, format!("Blocked by the node: {why}\n")),
-            };
-        }
-        // A person's own API key goes to the provider's public API host; a plan login to the plan's own (slot_auth.rs).
-        let want = if door.api_key { crate::slot_auth::api_host(p.harness).unwrap_or("") } else { p.host };
-        if host != want { return text(StatusCode::FORBIDDEN, format!("Blocked by the node: this {} {} reaches {want} only.\n", p.name, if door.api_key { "API key" } else { "slot" })); }
+        if !door.api_key { return text(StatusCode::FORBIDDEN, "Blocked by the node: a subscription's login stays in its own VM; it is never added to a call.\n".into()); }
+        // A general key goes to its own service (accounts.rs `Route`), any other to its provider's public API.
+        let route = door.route.as_ref();
+        let want = match route { Some(r) => r.host.as_str(), None => crate::slot_auth::api_host(p.harness).unwrap_or("") };
+        if want.is_empty() || host != want { return text(StatusCode::FORBIDDEN, format!("Blocked by the node: this {} API key reaches {} only.\n", p.name, if want.is_empty() { "nothing" } else { want })); }
+        // A custom service by its real name, which only this process knows.
+        let route_custom = route.is_some_and(|r| r.provider == "custom");
+        let real = door.upstream.strip_prefix("https://").and_then(|u| u.split('/').next()).unwrap_or(host);
+        // A custom service's name is looked up and checked at the connection; through a company proxy it can't be.
+        let http = match (&door.http, route) {
+            (Some(h), _) if !crate::slot_auth::through_proxy(real) => h,
+            (None, r) if r.map_or(true, |r| r.provider != "custom") => &self.http,
+            _ => return text(StatusCode::BAD_GATEWAY, format!("Blocked by the node: {}.\n", crate::slot_auth::THROUGH_PROXY)),
+        };
         // Codex opens a WebSocket first; a 426 sends it to plain HTTP at once (codex-rs core/src/client.rs), which this
         // broker can read for limits and count. No credential is added to an upgrade.
         if p.harness == "codex" && req.headers().get("upgrade").and_then(|v| v.to_str().ok()).is_some_and(|v| v.eq_ignore_ascii_case("websocket")) {
             return text(StatusCode::UPGRADE_REQUIRED, "pavilion-node broker: plain HTTP only\n".into());
         }
         let method = req.method().clone();
-        if door.api_key && !crate::slot_auth::allowed_key(p.harness, method.as_str(), rest) {
-            return text(StatusCode::FORBIDDEN, format!("Blocked by the node: an API key here carries {}.\n", crate::slot_auth::allowed_key_words(p.harness)));
-        }
-        if !door.api_key && !allowed(p.harness, method.as_str(), rest) {
-            // A Gemini account that never finished its first-run setup asks for it here; that is done once on the host,
-            // with the person (decided 21 Nov 2026), so the refusal says how.
-            if p.harness == "gemini-cli" && rest == "/v1internal:onboardUser" {
-                return text(StatusCode::FORBIDDEN, "Blocked by the node: this Gemini account hasn't finished setting up. On this machine run pavilion-node accounts add gemini <its label> again, ask the Gemini CLI one question, then /quit.\n".into());
+        if let Some(r) = route {
+            if !crate::slot_auth::general_allowed(&r.api, &r.base_path, method.as_str(), rest) {
+                return text(StatusCode::FORBIDDEN, format!("Blocked by the node: this key carries {}.\n", crate::slot_auth::general_words(&r.api)));
             }
-            return text(StatusCode::FORBIDDEN, format!("Blocked by the node: a slot carries {}.\n", allowed_words(p.harness)));
+        } else if !crate::slot_auth::allowed_key(p.harness, method.as_str(), rest) {
+            return text(StatusCode::FORBIDDEN, format!("Blocked by the node: an API key here carries {}.\n", crate::slot_auth::allowed_key_words(p.harness)));
         }
         // The slot's token budgets (WORK-ROUTING §12): a spent turn or day gets no further call. Not a 429: the provider
         // didn't refuse anything, so nothing here may read as a model limit.
@@ -731,48 +728,36 @@ impl Broker {
         let mut beta = None;
         for (k, v) in req.headers() {
             let k = k.as_str().to_lowercase();
-            if ["host", "connection", "content-length", "transfer-encoding", "authorization", "proxy-authorization", "cookie", "x-api-key", "chatgpt-account-id", "x-openai-fedramp", "x-goog-api-key", "upgrade"].contains(&k.as_str())
+            if ["host", "connection", "content-length", "transfer-encoding", "authorization", "proxy-authorization", "cookie", "x-api-key", "chatgpt-account-id", "x-openai-fedramp", "x-goog-api-key", "upgrade",
+                // The answer comes uncompressed, or its tokens couldn't be read for the slot's budgets.
+                "accept-encoding"].contains(&k.as_str())
                 || k.starts_with("x-pavilion-") { continue; }
             let Ok(v) = v.to_str() else { continue };
             // Only the betas that make the provider reach nothing (model_guard.rs); never to another provider.
-            if k == "anthropic-beta" { if p.harness == "claude-code" { beta = crate::model_guard::safe_betas(v); } continue; }
+            if k == "anthropic-beta" { if p.harness == "claude-code" || door.route.as_ref().is_some_and(|r| r.api == "messages") { beta = crate::model_guard::safe_betas(v); } continue; }
             headers.push((k, v.to_string()));
         }
-        // The credential: a Claude slot's token as kept; a Codex or Gemini one read now, refreshed here when near its end.
-        let cred = if p.harness == "claude-code" || door.api_key {
-            crate::slot_auth::Cred { bearer: zeroize::Zeroizing::new(door.token.as_str().to_string()), account: None }
-        } else {
-            match credential(&door.harness, &door.home, false).await {
-                Ok(c) => c,
-                Err(AuthErr::SignedOut(why)) => { crate::accounts::signed_out(&door.slot); return text(StatusCode::UNAUTHORIZED, format!("Blocked by the node: {why}.\n")); }
-                Err(AuthErr::Other(why)) => return text(StatusCode::BAD_GATEWAY, format!("Blocked by the node: {why}.\n")),
-            }
-        };
         let body = match held_body(&self.job, req.into_body(), 32 * 1024 * 1024).await { Ok(b) => b, Err(_) => return text(StatusCode::PAYLOAD_TOO_LARGE, "Blocked by the node: request over 32 MB.\n".into()) };
         // Only tools that run in the VM, nothing the provider fetches for it; the checked JSON is what goes (model_guard.rs).
         let enc = headers.iter().find(|(k, _)| k == "content-encoding").map(|(_, v)| v.as_str());
-        let body = if method != hyper::Method::POST { body } else { match crate::model_guard::check_body(p.harness, enc, &body) {
+        // A general key's body is checked by the API it speaks, and for the services' own server-side extras too.
+        let kind = route.map(|r| crate::model_guard::kind_of_api(&r.api)).unwrap_or(p.harness);
+        let checked = if method != hyper::Method::POST { Ok(None) } else { crate::model_guard::check_body(kind, enc, &body).and_then(|b| match route { Some(r) => crate::model_guard::check_general(b.as_deref().unwrap_or(&body), &r.model, &r.api).map(Some), None => Ok(b) }) };
+        let body = match checked {
             Ok(Some(b)) => { headers.retain(|(k, _)| k != "content-encoding"); Bytes::from(b) }
             Ok(None) => body,
-            Err(why) => return json_res(StatusCode::BAD_REQUEST, crate::model_guard::refusal(p.harness, &why)),
-        } };
-        let mut rb = self.http.request(method.clone(), format!("{}{rest}{query}", door.upstream.trim_end_matches('/')));
+            Err(why) => return json_res(StatusCode::BAD_REQUEST, crate::model_guard::refusal(kind, &why)),
+        };
+        let mut rb = http.request(method.clone(), format!("{}{rest}{query}", door.upstream.trim_end_matches('/')));
         for (k, v) in headers { rb = rb.header(k, v); }
-        if door.api_key {
+        if let Some(b) = beta { rb = rb.header("anthropic-beta", b); }
+        rb = match route {
+            // A general key: Bearer, which every one of these services takes, and x-api-key too for the Messages API.
+            Some(r) => { let rb = rb.header("authorization", format!("Bearer {}", door.token.as_str())); if r.api == "messages" { rb.header("x-api-key", door.token.as_str()) } else { rb } }
             // The person's own API key, in the provider's own header for it; the safe betas the CLI asked for pass.
-            if let Some(b) = beta { rb = rb.header("anthropic-beta", b); }
-            rb = match p.harness { "claude-code" => rb.header("x-api-key", cred.bearer.as_str()), "gemini-cli" => rb.header("x-goog-api-key", cred.bearer.as_str()),
-                _ => rb.header("authorization", format!("Bearer {}", cred.bearer.as_str())) };
-        } else if p.harness == "claude-code" {
-            // A subscription token works only with the OAuth beta, which Claude Code sends; added when it is missing.
-            let beta = match beta { Some(b) if b.split(',').any(|x| x.trim() == "oauth-2025-04-20") => b, Some(b) => format!("{b},oauth-2025-04-20"), None => "oauth-2025-04-20".into() };
-            rb = rb.header("anthropic-beta", beta);
-        }
-        if !door.api_key {
-            rb = rb.header("authorization", format!("Bearer {}", cred.bearer.as_str()));
-            if let Some(a) = &cred.account { rb = rb.header("chatgpt-account-id", a.as_str()); }
-        }
-        drop(cred);
+            None => match p.harness { "claude-code" => rb.header("x-api-key", door.token.as_str()), "gemini-cli" => rb.header("x-goog-api-key", door.token.as_str()),
+                _ => rb.header("authorization", format!("Bearer {}", door.token.as_str())) },
+        };
         if method == hyper::Method::POST { rb = rb.body(body); }
         let res = match rb.send().await { Ok(r) => r, Err(e) => return text(StatusCode::BAD_GATEWAY, format!("Blocked by the node: {host} didn't answer: {}\n", e.without_url())) };
         let status = res.status().as_u16();
@@ -796,22 +781,62 @@ impl Broker {
             let until = until.or(crate::accounts::limited(&door.slot, until));
             let mut l = l; l["slot"] = serde_json::json!(door.slot);
             if let Some(u) = until { l["until_ms"] = serde_json::json!(u); }
-            crate::live::report_limit(&self.job, host, l);
+            crate::live::report_limit(&self.job, if route_custom { "custom" } else { host }, l);
             if !err.is_empty() || p.harness != "claude-code" { return out.body(BodyExt::boxed(Full::new(Bytes::from(err)).map_err(|e| match e {}))).unwrap(); }
             let stream = res.bytes_stream().map_ok(Frame::data).map_err(std::io::Error::other);
             return out.body(BodyExt::boxed(StreamBody::new(stream))).unwrap();
         } else if status == 401 {
-            // A Claude token can't be renewed here: signed out. A Codex or Gemini one is refreshed once; only a refused
-            // refresh signs the slot out (the harness in the VM retries, and Codex asks this broker for its refresh).
-            if p.harness == "claude-code" || door.api_key { crate::accounts::signed_out(&door.slot); }
-            else if let Err(AuthErr::SignedOut(_)) = credential(&door.harness, &door.home, true).await { crate::accounts::signed_out(&door.slot); }
+            crate::accounts::signed_out(&door.slot); // the key was refused
         } else if status < 400 {
             crate::accounts::used(&door.slot);
         }
         // The tokens are counted from the answer's own usage as it passes, and added up when it ends (or is dropped).
-        let quota = p.harness == "gemini-cli" && rest == "/v1internal:retrieveUserQuota" && status == 200;
-        let mut meter = Meter { tap: crate::accounts::TokenTap::default(), door: door.clone(), job: self.job.clone(), quota };
+        let mut meter = Meter { tap: crate::accounts::TokenTap::default(), door: door.clone(), job: self.job.clone() };
         let stream = futures_util::StreamExt::map(res.bytes_stream(), move |r| { if let Ok(b) = &r { meter.tap.feed(b); } r }).map_ok(Frame::data).map_err(std::io::Error::other);
+        out.body(BodyExt::boxed(StreamBody::new(stream))).unwrap()
+    }
+
+    /// The role's own MCP, for its turn on a subscription (plan_box.rs).
+    pub(crate) async fn role_mcp(&self, req: Request<Incoming>) -> Response<Body> {
+        match &self.role { Some(r) => self.mcp(req, r).await, None => text(StatusCode::FORBIDDEN, "Blocked by the node: no pavilion tools here.\n".into()) }
+    }
+    /// `POST /plan/turn` from a job on one of this computer's subscriptions (plan_box.rs): its one turn, run in the login VM
+    /// with the prompt this node holds. The body is what the job's script tells the agent about its folder.
+    async fn plan_turn(&self, req: Request<Incoming>) -> Response<Body> {
+        let Some(door) = self.slot.clone().filter(|d| !d.api_key) else { return text(StatusCode::FORBIDDEN, "Blocked by the node: this job has no subscription.\n".into()) };
+        if req.method() != hyper::Method::POST { return text(StatusCode::METHOD_NOT_ALLOWED, "POST here.\n".into()); }
+        let Ok(system) = held_body(&self.job, req.into_body(), 64 * 1024).await else { return text(StatusCode::PAYLOAD_TOO_LARGE, "Blocked by the node: over 64 KB.\n".into()) };
+        let (code, said) = crate::plan_box::job_turn(&self.job, &door, String::from_utf8_lossy(&system).into_owned()).await.unwrap_or_else(|e| (70, format!("{e}\n")));
+        Response::builder().status(StatusCode::OK).header("content-type", "text/plain; charset=utf-8").header("x-pavilion-exit", (if (0..=255).contains(&code) { code } else { 70 }).to_string())
+            .body(Full::new(Bytes::from(said)).map_err(|never| match never {}).boxed()).unwrap()
+    }
+    /// `http://<broker>/PRSON_KEY/api.prson.net/<path>` from an agent job doing a person's own work on this machine: the
+    /// sandbox's credential headers dropped, that person's Prson key added as Bearer, to api.prson.net only (slot_auth.rs
+    /// `Service`). Only while the job holds a slot that was taken for the person who added the key (accounts.rs
+    /// `service_key`): never a hosted role, the pavilion's own work or another member's job.
+    async fn service_call(&self, req: Request<Incoming>, sv: &'static crate::slot_auth::Service, host: &str, rest: &str, query: &str) -> Response<Body> {
+        if self.slot.is_none() || self.role.is_some() { return text(StatusCode::FORBIDDEN, format!("Blocked by the node: a {} key here is for this person's own work only.\n", sv.name)); }
+        if host != sv.host { return text(StatusCode::FORBIDDEN, format!("Blocked by the node: a {} key reaches {} only.\n", sv.name, sv.host)); }
+        if req.headers().get("upgrade").is_some() { return text(StatusCode::FORBIDDEN, "Blocked by the node: plain HTTP only.\n".into()); }
+        if !crate::slot_auth::service_path_ok(rest) { return text(StatusCode::FORBIDDEN, format!("Blocked by the node: a {} key here is for tasks and verifications only (/v1/tasks, /v1/verifications and what they need), never /mcp or the organisation's settings.\n", sv.name)); }
+        let Some(key) = crate::accounts::service_key(sv.id, &self.job) else { return text(StatusCode::FORBIDDEN, format!("Blocked by the node: the person this job works for has no {} key on this machine (Pavilion Accounts, Add an API key).\n", sv.name)) };
+        let method = req.method().clone();
+        let mut headers = vec![];
+        for (k, v) in req.headers() {
+            let k = k.as_str().to_lowercase();
+            if ["host", "connection", "content-length", "transfer-encoding", "authorization", "proxy-authorization", "cookie", "x-api-key", "upgrade"].contains(&k.as_str()) || k.starts_with("x-pavilion-") { continue; }
+            if let Ok(v) = v.to_str() { headers.push((k, v.to_string())); }
+        }
+        let body = match held_body(&self.job, req.into_body(), 32 * 1024 * 1024).await { Ok(b) => b, Err(_) => return text(StatusCode::PAYLOAD_TOO_LARGE, "Blocked by the node: request over 32 MB.\n".into()) };
+        let base = if cfg!(test) { std::env::var("PAVILION_TEST_SERVICE_UPSTREAM").unwrap_or_else(|_| format!("https://{}", sv.host)) } else { format!("https://{}", sv.host) };
+        let mut rb = self.http.request(method, format!("{base}{rest}{query}"));
+        for (k, v) in headers { rb = rb.header(k, v); }
+        rb = rb.header("authorization", format!("Bearer {}", key.as_str()));
+        drop(key);
+        let res = match rb.body(body).send().await { Ok(r) => r, Err(e) => return text(StatusCode::BAD_GATEWAY, format!("Blocked by the node: {host} didn't answer: {}\n", e.without_url())) };
+        let mut out = Response::builder().status(res.status().as_u16());
+        for (k, v) in res.headers() { if !["connection", "transfer-encoding", "content-length", "set-cookie"].contains(&k.as_str()) { out = out.header(k, v); } }
+        let stream = res.bytes_stream().map_ok(Frame::data).map_err(std::io::Error::other);
         out.body(BodyExt::boxed(StreamBody::new(stream))).unwrap()
     }
 
@@ -844,6 +869,12 @@ impl Broker {
         }
         let version = req.headers().get("anthropic-version").and_then(|v| v.to_str().ok()).map(str::to_string);
         let body = match held_body(&self.job, req.into_body(), 8 * 1024 * 1024).await { Ok(b) => b, Err(_) => return text(StatusCode::PAYLOAD_TOO_LARGE, "Blocked by the node: request over 8 MB.\n".into()) };
+        // No character a person can't see reaches the local model either (visible.rs, docs/SECRETS.md §7m).
+        let body = match crate::visible::clean_body(&body) {
+            Ok(Some(b)) => Bytes::from(b),
+            Ok(None) => body,
+            Err(why) => return text(StatusCode::BAD_REQUEST, format!("Blocked by the node: {why}.\n")),
+        };
         let mut rb = self.http.post(format!("{}{sub}", base.trim_end_matches('/'))).header("content-type", "application/json");
         if let Some(v) = version { rb = rb.header("anthropic-version", v); }
         let res = match rb.body(body).send().await { Ok(r) => r, Err(e) => return text(StatusCode::BAD_GATEWAY, format!("Blocked by the node: the local model didn't answer: {e}\n")) };
@@ -1551,11 +1582,12 @@ mod tests {
         assert!(!host_matches("*.github.com", "github.com"));
     }
 
-    /// An agent job on one of this machine's slots: the broker adds the slot's token itself, to the model API only, and
+    /// An agent job on one of this machine's slots: the broker adds the person's API key itself, to the model API only, and
     /// reads the provider's answer for the slot's state (WORK-ROUTING §9). A stand-in provider, never the real one.
     #[test]
-    fn a_slot_adds_its_token_to_the_model_api_only() {
-        use crate::accounts::tests::{with_home, FAKE};
+    fn a_slot_adds_its_key_to_the_model_api_only() {
+        use crate::accounts::tests::with_home;
+        const FAKE: &str = "sk-ant-api03-REALKEYREALKEYREALKEY"; // made up here
         with_home(|| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
             let up = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let up_port = up.local_addr().unwrap().port();
@@ -1577,7 +1609,7 @@ mod tests {
                     });
                 }
             });
-            let id = crate::accounts::put("claude-code", "work", FAKE).unwrap();
+            let id = crate::accounts::put_key("claude-code", "work", FAKE).unwrap();
             let mut door = crate::accounts::door(&id).unwrap();
             door.upstream = format!("http://127.0.0.1:{up_port}");
             let broker = Arc::new(Broker { private: vec![], packages: vec![], gate: "http://127.0.0.1:9".into(), pavilion: "pv".into(), job: "job_abc".into(), key: SigningKey::from_bytes(&[7u8; 32]),
@@ -1590,8 +1622,7 @@ mod tests {
             assert_eq!(r.status(), 200);
             let seen = r.text().await.unwrap();
             assert!(seen.starts_with("POST /v1/messages?beta=true\n"), "{seen}");
-            assert!(seen.contains(&format!("authorization=Bearer {FAKE}")) && !seen.contains("placeholder") && !seen.contains("cookie"), "{seen}");
-            assert!(seen.contains("anthropic-beta=claude-code-20250219,oauth-2025-04-20"), "{seen}");
+            assert!(seen.contains(&format!("x-api-key={FAKE}")) && !seen.contains("placeholder") && !seen.contains("cookie"), "{seen}");
             assert_eq!(crate::accounts::current()[0]["state"], "ready");
             assert!(crate::accounts::current()[0]["last_used_at"].as_u64().is_some());
             // Never another path, method or host with the slot's token.
@@ -1676,8 +1707,8 @@ mod tests {
                     assert_eq!(r.status(), 400, "{harness} {body}");
                     assert!(r.text().await.unwrap().contains("Blocked by the node: "), "{harness} {body}");
                 }
-                // The plan's own host, or any other call on the API host, never gets the key.
-                let plan = crate::slot_auth::by_harness(harness).unwrap().host;
+                // A plan's own host, or any other call on the API host, never gets the key.
+                let plan = match harness { "codex" => "chatgpt.com", "gemini-cli" => "cloudcode-pa.googleapis.com", _ => host };
                 let mut wrong = vec![format!("{base}/v1/files"), format!("{base}/v1/organizations/api_keys")];
                 if plan != host { wrong.push(format!("http://127.0.0.1:{port}/{secret}/{plan}{path}")); }
                 for url in wrong {
@@ -1699,7 +1730,8 @@ mod tests {
     /// the turn's budget reported once spent and its next call refused with a 403 that never reads as a model limit.
     #[test]
     fn a_slot_counts_its_tokens_and_keeps_its_budget() {
-        use crate::accounts::tests::{with_home, FAKE};
+        use crate::accounts::tests::with_home;
+        const FAKE: &str = "sk-ant-api03-REALKEYREALKEYREALKEY"; // made up here
         with_home(|| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
             let up = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let up_port = up.local_addr().unwrap().port();
@@ -1708,10 +1740,7 @@ mod tests {
                     let Ok((stream, _)) = up.accept().await else { break };
                     tokio::spawn(async move {
                         let svc = hyper::service::service_fn(|_req: Request<Incoming>| async move {
-                            let reset = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 3600).to_string();
                             Ok::<_, std::convert::Infallible>(Response::builder().status(200).header("content-type", "application/json")
-                                .header("anthropic-ratelimit-unified-status", "allowed").header("anthropic-ratelimit-unified-5h-utilization", "0.25")
-                                .header("anthropic-ratelimit-unified-5h-reset", reset).header("anthropic-ratelimit-unified-7d-utilization", "0.6")
                                 .body(Full::new(Bytes::from(r#"{"type":"message","content":[],"usage":{"input_tokens":500,"output_tokens":100,"cache_read_input_tokens":300}}"#))).unwrap())
                         });
                         let _ = hyper::server::conn::http1::Builder::new().serve_connection(hyper_util::rt::TokioIo::new(stream), svc).await;
@@ -1719,7 +1748,7 @@ mod tests {
                 }
             });
             // What it reports is accounts.rs's `count` (tested there); the socket is shared by tests running at once.
-            let id = crate::accounts::put("claude-code", "work", FAKE).unwrap();
+            let id = crate::accounts::put_key("claude-code", "work", FAKE).unwrap();
             crate::accounts::set_budget("job_budget", crate::accounts::Budget { turn: Some(1000), day: None });
             let mut door = crate::accounts::door_for(&id, "job_budget").unwrap();
             door.upstream = format!("http://127.0.0.1:{up_port}");
@@ -1739,191 +1768,11 @@ mod tests {
             assert!(seen[2].1.contains("per-turn token budget is used (1800 of 1000)") && !seen[2].1.contains("429") && !seen[2].1.to_lowercase().contains("rate"), "{seen:?}");
             assert_eq!(crate::accounts::current()[0]["used_today"], 1800);
             assert_eq!(crate::accounts::current()[0]["state"], "ready", "a spent turn is the turn's, not the slot's");
-            // The plan's own usage, from the same answers' headers (plan_usage.rs): percentages and resets, nothing else.
-            let plan = &crate::accounts::current()[0]["plan"];
-            assert_eq!((plan["status"].as_str(), plan["windows"][0]["window"].as_str(), plan["windows"][0]["used_pct"].as_f64()), (Some("allowed"), Some("PT5H"), Some(25.0)), "{plan}");
-            assert_eq!((plan["windows"][1]["window"].as_str(), plan["windows"][1]["used_pct"].as_f64(), plan["windows"][1]["resets_at"].is_null()), (Some("P7D"), Some(60.0), true), "{plan}");
-            assert!(plan["windows"][0]["resets_at"].as_str().is_some_and(|t| t.ends_with('Z')) && !plan.to_string().contains(FAKE), "{plan}");
             task.abort();
             crate::accounts::clear_budget("job_budget");
         }));
     }
 
-    /// A stand-in provider (and token endpoint) for the Codex and Gemini tests: it answers with what it saw, and says
-    /// "spent" or "expired" when the body asks it to. Never the real providers.
-    async fn standin(kind: &'static str) -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
-        let up = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = up.local_addr().unwrap().port();
-        let seen: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
-        let s2 = seen.clone();
-        tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = up.accept().await else { break };
-                let seen = s2.clone();
-                tokio::spawn(async move {
-                    let svc = hyper::service::service_fn(move |req: Request<Incoming>| { let seen = seen.clone(); async move {
-                        let mut lines = vec![format!("{} {}", req.method(), req.uri())];
-                        let mut hs: Vec<String> = req.headers().iter().map(|(k, v)| format!("{k}={}", v.to_str().unwrap_or(""))).collect();
-                        hs.sort(); lines.extend(hs);
-                        let path = req.uri().path().to_string();
-                        let body = String::from_utf8_lossy(&req.into_body().collect().await.unwrap().to_bytes()).into_owned();
-                        lines.push(format!("body={body}"));
-                        seen.lock().unwrap().push(lines.join("\n"));
-                        let r = Response::builder();
-                        let (r, out) = if path.contains("refuse") { (r.status(400).header("content-type", "application/json"), r#"{"error":"invalid_grant"}"#.to_string()) }
-                        else if path == "/oauth/token" || path == "/token" {
-                            (r.status(200).header("content-type", "application/json"), if kind == "codex" {
-                                serde_json::json!({ "access_token": crate::slot_auth::tests_jwt(4_102_444_801), "refresh_token": "rt-refreshed", "id_token": crate::slot_auth::tests_jwt(4_102_444_801) }).to_string()
-                            } else { serde_json::json!({ "access_token": "ya29.refreshed", "expires_in": 3599, "token_type": "Bearer" }).to_string() })
-                        } else if body.contains("spent") {
-                            (r.status(429).header("content-type", "application/json"), if kind == "codex" { r#"{"error":{"type":"usage_limit_reached","plan_type":"plus","resets_at":4102444800}}"#.to_string() }
-                                else { r#"[{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"120s"}]}}]"#.to_string() })
-                        } else if body.contains("expired") { (r.status(401), String::new()) }
-                        else if kind == "codex" { (r.status(200).header("content-type", "text/event-stream").header("x-codex-primary-used-percent", "40").header("x-codex-primary-window-minutes", "300")
-                            .header("x-codex-secondary-used-percent", "12").header("x-codex-secondary-window-minutes", "10080"), "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":700,\"output_tokens\":50}}}\n\n".into()) }
-                        else if path.ends_with(":retrieveUserQuota") {
-                            let t = crate::slot_auth::rfc3339(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64 + 3_600_000);
-                            (r.status(200).header("content-type", "application/json"), serde_json::json!({ "buckets": [{ "modelId": "gemini-2.5-pro", "remainingFraction": 0.3, "resetTime": t, "tokenType": "REQUESTS" }] }).to_string())
-                        }
-                        else { (r.status(200), "data: {\"response\":{\"usageMetadata\":{\"promptTokenCount\":300,\"candidatesTokenCount\":20,\"thoughtsTokenCount\":5}}}\n\n".into()) };
-                        Ok::<_, std::convert::Infallible>(r.body(Full::new(Bytes::from(out))).unwrap())
-                    } });
-                    let _ = hyper::server::conn::http1::Builder::new().serve_connection(hyper_util::rt::TokioIo::new(stream), svc).await;
-                });
-            }
-        });
-        (port, seen)
-    }
-    fn slot_broker(door: crate::accounts::SlotDoor, job: &str) -> Arc<Broker> {
-        Arc::new(Broker { private: vec![], packages: vec![], gate: "http://127.0.0.1:9".into(), pavilion: "pv".into(), job: job.into(), key: SigningKey::from_bytes(&[7u8; 32]),
-            grants: HashMap::new(), subnet: parse_subnet("127.0.0.0/8").unwrap(), http: crate::tls::client(), role: None, work: None, slot: Some(Arc::new(door)) })
-    }
-
-    /// A Codex slot (WORK-ROUTING §9): the access token refreshed on the host when near its end, added with the account
-    /// id to Codex's own calls only; the VM's own refresh answered with placeholders; a 429's reset parks the slot.
-    #[test]
-    fn a_codex_slot_refreshes_on_the_host_and_swaps_its_token_in() {
-        use crate::accounts::tests::with_home;
-        with_home(|| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
-            let (up, seen) = standin("codex").await;
-            *crate::slot_auth::TEST_TOKEN_URL.lock().unwrap() = Some(format!("http://127.0.0.1:{up}/oauth/token"));
-            let fresh = std::env::temp_dir().join(format!("pavilion-codex-fresh-{}", std::process::id()));
-            crate::slot_auth::make_private_dir(&fresh).unwrap();
-            let soon = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 60;
-            std::fs::write(fresh.join("auth.json"), serde_json::json!({ "OPENAI_API_KEY": null, "tokens": { "id_token": crate::slot_auth::tests_jwt(soon),
-                "access_token": crate::slot_auth::tests_jwt(soon), "refresh_token": "rt-fake-original", "account_id": "acc-fake-real" }, "last_refresh": "2026-11-20T10:00:00Z" }).to_string()).unwrap();
-            let id = crate::accounts::put_folder("codex", "personal", &fresh).unwrap();
-            let mut door = crate::accounts::door(&id).unwrap();
-            door.upstream = format!("http://127.0.0.1:{up}");
-            let (port, task) = slot_broker(door, "job_codex").serve().await.unwrap();
-            let c = crate::tls::client();
-            let base = format!("http://127.0.0.1:{port}/CODEX_SLOT/chatgpt.com/backend-api/codex");
-            // A turn: near its end, the token is refreshed here first, then the real one goes out with the account id.
-            let r = c.post(format!("{base}/responses")).bearer_auth("placeholder-jwt").header("chatgpt-account-id", "pavilion-placeholder").header("originator", "codex_exec")
-                .body(r#"{"model":"gpt-5-codex","input":[]}"#).send().await.unwrap();
-            assert_eq!(r.status(), 200);
-            let _ = r.text().await.unwrap();
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            let log = seen.lock().unwrap().clone();
-            assert!(log[0].starts_with("POST /oauth/token") && log[0].contains("rt-fake-original") && log[0].contains("app_EMoamEEZ73f0CkXaXp7hrann"), "{log:?}");
-            let fresh_jwt = crate::slot_auth::tests_jwt(4_102_444_801);
-            assert!(log[1].starts_with("POST /backend-api/codex/responses") && log[1].contains(&format!("authorization=Bearer {fresh_jwt}"))
-                && log[1].contains("chatgpt-account-id=acc-fake-real") && !log[1].contains("placeholder") && log[1].contains("originator=codex_exec"), "{log:?}");
-            let kept = std::fs::read_to_string(crate::slot_auth::codex_auth(&crate::accounts::home_of(&id))).unwrap();
-            assert!(kept.contains("rt-refreshed") && !kept.contains("rt-fake-original"), "the refreshed sign-in is kept on the host");
-            assert_eq!(crate::accounts::current()[0]["used_today"], 750, "Codex's own usage counted");
-            let plan = &crate::accounts::current()[0]["plan"];
-            assert_eq!((plan["windows"][0]["window"].as_str(), plan["windows"][0]["used_pct"].as_f64(), plan["windows"][1]["window"].as_str()), (Some("PT5H"), Some(40.0), Some("P7D")), "{plan}");
-            // Fresh now: the next call doesn't refresh again.
-            let r = c.get(format!("{base}/models?client_version=0.153.4")).send().await.unwrap();
-            assert_eq!(r.status(), 200);
-            assert_eq!(seen.lock().unwrap().iter().filter(|l| l.starts_with("POST /oauth/token")).count(), 1);
-            // A WebSocket first: refused with 426, so Codex goes to HTTP. No credential on it.
-            let r = c.get(format!("{base}/responses")).header("upgrade", "websocket").header("connection", "Upgrade").send().await.unwrap();
-            assert_eq!(r.status(), 426);
-            // The VM's own refresh: refreshed here, answered with placeholders only.
-            let r = c.post(format!("http://127.0.0.1:{port}/CODEX_SLOT/auth.openai.com/oauth/token")).json(&serde_json::json!({ "refresh_token": "pavilion-placeholder" })).send().await.unwrap();
-            assert_eq!(r.status(), 200);
-            let t = r.text().await.unwrap();
-            assert!(t.contains("pavilion-placeholder") && !t.contains("rt-refreshed") && !t.contains(&fresh_jwt), "{t}");
-            assert_eq!(seen.lock().unwrap().iter().filter(|l| l.starts_with("POST /oauth/token")).count(), 2);
-            // Never anywhere else with it: another path, method, host, or another provider's door.
-            for (m, url) in [("POST", format!("http://127.0.0.1:{port}/CODEX_SLOT/chatgpt.com/backend-api/wham/usage")), ("GET", format!("{base}/responses")),
-                ("POST", format!("http://127.0.0.1:{port}/CODEX_SLOT/api.openai.com/v1/responses")), ("POST", format!("http://127.0.0.1:{port}/CODEX_SLOT/evil.example/backend-api/codex/responses")),
-                ("POST", format!("http://127.0.0.1:{port}/CLAUDE_SLOT/api.anthropic.com/v1/messages")), ("POST", format!("http://127.0.0.1:{port}/GEMINI_SLOT/cloudcode-pa.googleapis.com/v1internal:generateContent")),
-                ("GET", format!("http://127.0.0.1:{port}/CODEX_SLOT/auth.openai.com/oauth/token"))] {
-                let r = c.request(m.parse().unwrap(), url.clone()).body("{}").send().await.unwrap();
-                assert_eq!(r.status(), 403, "{m} {url}");
-            }
-            let n = seen.lock().unwrap().len();
-            assert_eq!(n, 4, "nothing refused reached the provider");
-            // Spent: the 429's own resets_at parks the slot, and the error passes to Codex unchanged.
-            let r = c.post(format!("{base}/responses")).body(r#"{"spent":1}"#).send().await.unwrap();
-            assert_eq!(r.status(), 429);
-            assert!(r.text().await.unwrap().contains("usage_limit_reached"));
-            let now = crate::accounts::current();
-            assert_eq!((now[0]["state"].as_str(), now[0]["limited_until"].as_u64()), (Some("limited"), Some(4_102_444_800_000)));
-            assert!(!now.to_string().contains("rt-") && !now.to_string().contains("acc-fake"));
-            task.abort();
-            *crate::slot_auth::TEST_TOKEN_URL.lock().unwrap() = None;
-        }));
-    }
-
-    /// A Gemini slot: Google's installed-app refresh on the host, the Code Assist calls the CLI needs and no others, a
-    /// RESOURCE_EXHAUSTED's retry delay parks the slot, and a refused refresh signs it out.
-    #[test]
-    fn a_gemini_slot_refreshes_on_the_host_and_carries_code_assist_only() {
-        use crate::accounts::tests::with_home;
-        with_home(|| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
-            let (up, seen) = standin("gemini").await;
-            *crate::slot_auth::TEST_TOKEN_URL.lock().unwrap() = Some(format!("http://127.0.0.1:{up}/token"));
-            let fresh = std::env::temp_dir().join(format!("pavilion-gemini-fresh-{}", std::process::id()));
-            crate::slot_auth::make_private_dir(&fresh.join(".gemini")).unwrap();
-            std::fs::write(fresh.join(".gemini/oauth_creds.json"), r#"{"access_token":"ya29.stale","refresh_token":"1//fake-refresh","expiry_date":1}"#).unwrap();
-            std::fs::write(crate::slot_auth::gemini_client(&fresh), r#"{"client_id":"fake-id.apps.googleusercontent.com","client_secret":"fake-secret"}"#).unwrap();
-            let id = crate::accounts::put_folder("gemini-cli", "personal", &fresh).unwrap();
-            let mut door = crate::accounts::door(&id).unwrap();
-            door.upstream = format!("http://127.0.0.1:{up}");
-            let (port, task) = slot_broker(door, "job_gemini").serve().await.unwrap();
-            let c = crate::tls::client();
-            let base = format!("http://127.0.0.1:{port}/GEMINI_SLOT/cloudcode-pa.googleapis.com");
-            let r = c.post(format!("{base}/v1internal:streamGenerateContent?alt=sse")).bearer_auth("ya29.pavilion-placeholder").body(r#"{"model":"gemini-2.5-pro"}"#).send().await.unwrap();
-            assert_eq!(r.status(), 200);
-            let _ = r.text().await.unwrap();
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            let log = seen.lock().unwrap().clone();
-            assert!(log[0].starts_with("POST /token") && log[0].contains("grant_type=refresh_token") && log[0].contains("client_secret=fake-secret") && log[0].contains("refresh_token=1%2F%2Ffake-refresh"), "{log:?}");
-            assert!(log[1].starts_with("POST /v1internal:streamGenerateContent?alt=sse") && log[1].contains("authorization=Bearer ya29.refreshed") && !log[1].contains("placeholder"), "{log:?}");
-            assert_eq!(crate::accounts::current()[0]["used_today"], 325);
-            // The Gemini CLI's own quota call passes, and its answer is the plan's reading (one window per model); it
-            // counts no tokens.
-            let r = c.post(format!("{base}/v1internal:retrieveUserQuota")).body(r#"{"project":"p"}"#).send().await.unwrap();
-            assert_eq!(r.status(), 200); let _ = r.text().await;
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            let plan = &crate::accounts::current()[0]["plan"];
-            assert_eq!((plan["windows"][0]["model"].as_str(), plan["windows"][0]["used_pct"].as_f64(), plan["windows"][0]["window"].is_null()), (Some("gemini-2.5-pro"), Some(70.0), true), "{plan}");
-            assert_eq!(crate::accounts::current()[0]["used_today"], 325);
-            for (m, path) in [("POST", "/v1internal:onboardUser"), ("POST", "/v1internal:recordCodeAssistMetrics"), ("GET", "/v1internal:generateContent"), ("POST", "/v1beta/models/gemini-2.5-pro:generateContent")] {
-                let r = c.request(m.parse().unwrap(), format!("{base}{path}")).body("{}").send().await.unwrap();
-                assert_eq!(r.status(), 403, "{m} {path}");
-            }
-            assert_eq!(seen.lock().unwrap().len(), 3, "the refresh, the model call and the quota call; none of the refused ones");
-            let r = c.post(format!("{base}/v1internal:generateContent")).body(r#"{"spent":1}"#).send().await.unwrap();
-            assert_eq!(r.status(), 429);
-            let st = crate::accounts::current();
-            let until = st[0]["limited_until"].as_u64().unwrap();
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
-            assert!(st[0]["state"] == "limited" && until > now + 110_000 && until < now + 130_000, "{st}");
-            // Google refuses the refresh: signed out, until the person signs in again on this machine.
-            *crate::slot_auth::TEST_TOKEN_URL.lock().unwrap() = Some(format!("http://127.0.0.1:{up}/refused"));
-            assert!(matches!(crate::slot_auth::credential("gemini-cli", &crate::accounts::home_of(&id), true).await, Err(crate::slot_auth::AuthErr::SignedOut(_))));
-            let r = c.post(format!("{base}/v1internal:generateContent")).body(r#"{"expired":1}"#).send().await.unwrap();
-            assert_eq!(r.status(), 401);
-            assert_eq!(crate::accounts::current()[0]["state"], "signed-out", "a 401 and a refused refresh: sign in again on this machine");
-            task.abort();
-            *crate::slot_auth::TEST_TOKEN_URL.lock().unwrap() = None;
-        }));
-    }
 
     #[tokio::test]
     async fn one_jobs_requests_hold_only_so_much_memory() {
@@ -1946,5 +1795,91 @@ mod tests {
         assert!(holds(Ok(())) && holds(Err(Error::from_raw_os_error(24))), "24: too many open files");
         assert!(parse_subnet("10.89.1.0/33").is_none() && parse_subnet("10.89.1.0/4000000000").is_none());
         assert_eq!(parse_subnet("10.89.1.0/32"), Some((0x0a590100, u32::MAX)));
+    }
+
+    /// A general key (2 Dec 2026): its service's host and base path only, its one API's model calls only, Bearer (and
+    /// x-api-key for Messages), the services' web extras refused; a Prson key only on api.prson.net, only for a job on a slot.
+    #[test]
+    fn a_general_key_reaches_its_service_and_api_only_and_prson_its_host_only() {
+        use crate::accounts::tests::with_home;
+        with_home(|| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let up = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let up_port = up.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = up.accept().await else { break };
+                    tokio::spawn(async move {
+                        let svc = hyper::service::service_fn(|req: Request<Incoming>| async move {
+                            let mut seen = vec![format!("{} {}", req.method(), req.uri())];
+                            let mut names: Vec<String> = req.headers().iter().map(|(k, v)| format!("{k}={}", v.to_str().unwrap_or(""))).collect();
+                            names.sort();
+                            seen.extend(names);
+                            Ok::<_, std::convert::Infallible>(Response::builder().status(200).body(Full::new(Bytes::from(seen.join("\n")))).unwrap())
+                        });
+                        let _ = hyper::server::conn::http1::Builder::new().serve_connection(hyper_util::rt::TokioIo::new(stream), svc).await;
+                    });
+                }
+            });
+            let c = crate::tls::client();
+            let mk = |door: Option<crate::accounts::SlotDoor>| Arc::new(Broker { private: vec![], packages: vec![], gate: "http://127.0.0.1:9".into(), pavilion: "pv".into(), job: "job_g".into(), key: SigningKey::from_bytes(&[7u8; 32]),
+                grants: HashMap::new(), subnet: parse_subnet("127.0.0.0/8").unwrap(), http: crate::tls::client(), role: None, work: None, slot: door.map(Arc::new) });
+            // Pi on OpenRouter, Chat Completions.
+            let id = crate::accounts::put_general("openrouter", "pi", "router", "sk-or-v1-REALKEYREALKEY", None, None, "z-ai/glm-4.6").unwrap();
+            let mut door = crate::accounts::door(&id).unwrap();
+            door.upstream = format!("http://127.0.0.1:{up_port}");
+            let (port, task) = mk(Some(door)).serve().await.unwrap();
+            let base = format!("http://127.0.0.1:{port}/PI_SLOT/openrouter.ai/api");
+            let r = c.post(format!("{base}/v1/chat/completions")).bearer_auth("pavilion-placeholder").header("x-api-key", "x").body(r#"{"model":"z-ai/glm-4.6","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"bash"}}]}"#).send().await.unwrap();
+            let seen = r.text().await.unwrap();
+            assert!(seen.starts_with("POST /api/v1/chat/completions\n") && seen.contains("authorization=Bearer sk-or-v1-REALKEYREALKEY") && !seen.contains("placeholder") && !seen.contains("x-api-key"), "{seen}");
+            for (m, url, body) in [("POST", format!("{base}/v1/messages"), "{}"), ("POST", format!("{base}/v1/keys"), "{}"), ("GET", format!("{base}/v1/credits"), ""),
+                ("POST", format!("http://127.0.0.1:{port}/PI_SLOT/openrouter.ai/v1/chat/completions"), "{}"), ("POST", format!("http://127.0.0.1:{port}/PI_SLOT/api.openai.com/api/v1/chat/completions"), "{}"),
+                ("POST", format!("http://127.0.0.1:{port}/CLAUDE_SLOT/openrouter.ai/api/v1/messages"), "{}")] {
+                let r = c.request(m.parse().unwrap(), url.clone()).body(body).send().await.unwrap();
+                assert_eq!(r.status(), 403, "{m} {url}");
+            }
+            for body in [r#"{"model":"z-ai/glm-4.6:online","messages":[]}"#, r#"{"model":"perplexity/sonar","messages":[]}"#, r#"{"messages":[]}"#, "", r#"{"model":"z-ai/glm-4.6","models":["perplexity/sonar"],"messages":[]}"#,
+                r#"{"model":"z-ai/glm-4.6","plugins":[{"id":"web"}],"messages":[]}"#, r#"{"model":"z-ai/glm-4.6","web_search_options":{},"messages":[]}"#,
+                r#"{"model":"z-ai/glm-4.6","messages":[],"tools":[{"type":"web_search"}]}"#, r#"{"model":"z-ai/glm-4.6","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://x.test/a.png"}}]}]}"#,
+                r#"{"model":"z-ai/glm-4.6","messages":[{"role":"user","content":[{"type":"file","file":{"file_data":"https://x.test/a.pdf"}}]}]}"#, r#"{"model":"z-ai/glm-4.6","messages":[{"role":"user","content":[{"type":"video_url","video_url":{"url":"https://x.test/a.mp4"}}]}]}"#] {
+                let r = c.post(format!("{base}/v1/chat/completions")).body(body).send().await.unwrap();
+                assert_eq!(r.status(), 400, "{body}");
+                assert!(r.text().await.unwrap().contains("Blocked by the node"));
+            }
+            task.abort();
+            // Claude Code on a custom service: Messages, both headers, below the service's own path.
+            let id = crate::accounts::put_general("custom", "claude-code", "lab", "lab-key-REALKEYREALKEY", Some("https://llm.example.org/proxy"), None, "glm-4.6").unwrap();
+            let mut door = crate::accounts::door(&id).unwrap();
+            assert_eq!(door.upstream, "https://llm.example.org/proxy");
+            door.upstream = format!("http://127.0.0.1:{up_port}/proxy");
+            let (port, task) = mk(Some(door)).serve().await.unwrap();
+            let seen = c.post(format!("http://127.0.0.1:{port}/CLAUDE_SLOT/custom.invalid/v1/messages")).body(r#"{"model":"glm-4.6","messages":[]}"#).send().await.unwrap().text().await.unwrap();
+            assert!(seen.starts_with("POST /proxy/v1/messages\n") && seen.contains("x-api-key=lab-key-REALKEYREALKEY") && seen.contains("authorization=Bearer lab-key-REALKEYREALKEY"), "{seen}");
+            let r = c.post(format!("http://127.0.0.1:{port}/CLAUDE_SLOT/api.anthropic.com/v1/messages")).body("{}").send().await.unwrap();
+            assert_eq!(r.status(), 403, "never the provider's own host with a service's key");
+            // Prson: to api.prson.net and nowhere else, and only while this job holds a slot for the person who added the key.
+            let sv = crate::accounts::put_service("prson", "org", "prs_live_REALKEYREALKEY").unwrap();
+            for x in [&sv, &id] { crate::accounts::tests::give(x, &["ana-key"]); }
+            std::env::set_var("PAVILION_TEST_SERVICE_UPSTREAM", format!("http://127.0.0.1:{up_port}"));
+            let prson = |port: u16, host: &str| c.get(format!("http://127.0.0.1:{port}/PRSON_KEY/{host}/v1/tasks?x=1")).bearer_auth("prs_live_pavilion_placeholder").header("cookie", "a=b");
+            assert_eq!(prson(port, "api.prson.net").send().await.unwrap().status(), 403, "the slot isn't held for anyone");
+            crate::accounts::take(&id, "job_g", "claude-code", &["ana-key".to_string()], "owner-key").unwrap();
+            let seen = prson(port, "api.prson.net").send().await.unwrap().text().await.unwrap();
+            assert!(seen.starts_with("GET /v1/tasks?x=1\n") && seen.contains("authorization=Bearer prs_live_REALKEYREALKEY") && !seen.contains("placeholder") && !seen.contains("cookie"), "{seen}");
+            assert_eq!(prson(port, "api.openai.com").send().await.unwrap().status(), 403);
+            for path in ["/mcp", "/v1/api-keys", "/v1/orgs/o_1/members", "/v1/x/%6Beys"] { assert_eq!(c.get(format!("http://127.0.0.1:{port}/PRSON_KEY/api.prson.net{path}")).send().await.unwrap().status(), 403, "{path}"); }
+            task.abort();
+            // A job on no slot (the pavilion's own work) never gets it, nor a hosted role, whatever its job is called.
+            let door = Arc::new(RoleDoor { mcp: String::new(), epoch: Default::default(), grants: Default::default(), local: Default::default(), slot: Default::default() });
+            let mut role = Arc::into_inner(mk(Some(crate::accounts::door(&id).unwrap()))).unwrap();
+            role.role = Some(door);
+            for b in [mk(None), Arc::new(role)] {
+                let (port, task) = b.serve().await.unwrap();
+                assert_eq!(prson(port, "api.prson.net").send().await.unwrap().status(), 403);
+                task.abort();
+            }
+            crate::accounts::release(&id, "job_g");
+            std::env::remove_var("PAVILION_TEST_SERVICE_UPSTREAM");
+        }));
     }
 }

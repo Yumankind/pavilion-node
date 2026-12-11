@@ -46,6 +46,9 @@ pub fn line(s: &crate::guard::Sample, l: &crate::guard::Limits, level: crate::gu
         "running": running, "macos_vms": macos_vms(), "loaded_model": loaded, "warm": warm, "accounts": accounts,
         // Whether the person's own work may fall to pavilion credits on this machine (accounts.rs, WORK-ROUTING §21e).
         "credits": crate::accounts::credits_on(),
+        // Paused at the machine by the person there (access.rs): the router sends it no agent job and the person's
+        // Steward shows it as not ready (docs/MACHINE-ACCESS.md §7b).
+        "paused_here": crate::access::paused_here().is_some(),
     })
 }
 
@@ -66,7 +69,7 @@ pub fn due(prev: Option<&(u64, Value)>, line: &Value, now: u64) -> bool {
     // A slot signed in, taken, limited or freed is news at once: the router leases slots on what this says. Its token
     // count (WORK-ROUTING §12) is not: it rides on the next line, so a running turn doesn't send one every 5 seconds.
     let slots = |v: &Value| -> Value { v["accounts"].as_array().map(|a| a.iter().map(|s| { let mut s = s.clone(); if let Some(o) = s.as_object_mut() { o.remove("used_today"); o.remove("used_day"); } s }).collect()).unwrap_or(Value::Null) };
-    ["level", "small_now", "large_now", "running", "jobs", "macos_vms", "loaded_model", "warm", "credits"].iter().any(|k| was[*k] != line[*k]) || slots(was) != slots(line)
+    ["level", "small_now", "large_now", "running", "jobs", "macos_vms", "loaded_model", "warm", "credits", "paused_here"].iter().any(|k| was[*k] != line[*k]) || slots(was) != slots(line)
         || moved("vm_free_mib", MEM_STEP_MIB) || moved("disk_free_mib", DISK_STEP_MIB)
 }
 
@@ -122,6 +125,9 @@ pub fn report(job: &str, mut m: Value) {
     m["job"] = json!(job);
     if let Some(tx) = SOCKET.lock().unwrap().as_ref() { let _ = tx.send(m); }
 }
+
+/// Anything else for the pavilion, on the socket if it is up (a call's state, live_calls.rs).
+pub fn send(m: Value) { if let Some(tx) = SOCKET.lock().unwrap().as_ref() { let _ = tx.send(m); } }
 
 #[cfg(test)]
 mod tests {

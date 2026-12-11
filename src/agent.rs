@@ -30,12 +30,18 @@ use std::collections::HashMap;
 /// The worker image the node runs agent jobs in, unless `agent_image` in config.json names another. Built locally
 /// (node/images/dev/build.sh); the pavilion never picks the image. `:2` has Claude Code, the Codex CLI and the Gemini
 /// CLI; an older `:1` (Claude Code only) is still used for Claude work until `:2` is built.
-/// `:3` adds what a web app needs (pnpm, Chromium for screenshots) to `:2`'s three CLIs (docs/MACHINES.md §5c, §5f).
+/// `:3` adds what a web app needs (pnpm, Chromium for screenshots) to `:2`'s three CLIs (docs/MACHINES.md §5c, §5f); a
+/// later build under the next tag, `:4`, has at least the same. The newest one here is used.
 pub const DEFAULT_IMAGE: &str = "pavilion-dev:3";
-pub const PREVIOUS_IMAGE: &str = "pavilion-dev:2";
+const ALL_CLIS: [&str; 3] = [crate::agent_image::TAG, DEFAULT_IMAGE, "pavilion-dev:2"];
+/// `:4` with Pi, the harness of a general key (node/images/pi). Only Pi's jobs run in it: everything else stays in the
+/// image it has today, which a ceiling may name and plan_box.rs was proved with.
+pub const PI_IMAGE: &str = "pavilion-dev:5";
 pub const CLAUDE_ONLY_IMAGE: &str = "pavilion-dev:1";
 /// The harnesses an agent job may run: what the pavilion's envelope says (`harness`), default Claude Code.
-pub const HARNESSES: [&str; 3] = ["claude-code", "codex", "gemini-cli"];
+pub const HARNESSES: [&str; 4] = ["claude-code", "codex", "gemini-cli", "pi"];
+/// What an image without Pi has.
+pub const HARNESSES_BEFORE_PI: [&str; 3] = ["claude-code", "codex", "gemini-cli"];
 pub const MAX_TIMEOUT_S: u64 = 3600;
 pub const DEFAULT_TIMEOUT_S: u64 = 1800;
 pub const MIN_TIMEOUT_S: u64 = 60;
@@ -229,7 +235,7 @@ pub fn validate(env: &Value, now_ms: u64) -> Result<AgentJob, String> {
     };
     let harness = match s("harness") {
         None => "claude-code",
-        Some(h) => HARNESSES.into_iter().find(|x| *x == h).ok_or_else(|| format!("unknown harness {h:?}: claude-code, codex or gemini-cli"))?,
+        Some(h) => HARNESSES.into_iter().find(|x| *x == h).ok_or_else(|| format!("unknown harness {h:?}: claude-code, codex, gemini-cli or pi"))?,
     };
     // Pavilion credits for the person's own work (their order ended in credits): only where the person turned them on
     // on this machine (WORK-ROUTING §21e). The Gate doesn't send it elsewhere; this is the machine's own word.
@@ -284,12 +290,14 @@ pub fn env(a: &AgentJob) -> Vec<(String, String)> {
         ("PAVILION_BASE".into(), a.base.clone()),
         ("PAVILION_TIMEOUT_S".into(), a.timeout_s.to_string()),
         ("PAVILION_REQUESTED_BY".into(), a.requested_by.0.clone()),
-        ("PAVILION_HARNESS".into(), a.harness.into()),
     ];
+    if a.slot.as_deref().map_or(true, crate::accounts::slot_is_key) { e.push(("PAVILION_HARNESS".into(), a.harness.into())); }
     if a.scratch { e.push(("PAVILION_SCRATCH".into(), "1".into())); }
     if a.kept { e.push(("PAVILION_KEPT".into(), "1".into())); }
     if let Some(r) = &a.rescue { e.push(("PAVILION_RESCUE".into(), r.clone())); }
-    e.extend(harness_env_for(a.harness, a.model.as_deref(), a.account, a.slot.as_deref().is_some_and(crate::accounts::slot_is_key)));
+    e.extend(harness_env_for(a.harness, a.model.as_deref(), a.account, crate::accounts::key_kind(a.slot.as_deref())));
+    // This person's own service keys (Prson): only for their own work, a job holding one of this machine's slots for them.
+    if a.account == Account::Slot { e.extend(service_env(&a.job)); }
     e.extend(package_env(&a.packages));
     // A resumed item's heads: empty for one not checked, `none` for a branch that was not there yet.
     if let Some((b, t)) = &a.expect {
@@ -298,12 +306,34 @@ pub fn env(a: &AgentJob) -> Vec<(String, String)> {
     }
     e
 }
+/// The agent's name in the job's lines and commits.
+pub fn agent_name(harness: &str) -> &'static str { match harness { "codex" => "Codex", "gemini-cli" => "Gemini CLI", "grok" => "Grok", "pi" => "Pi", _ => "Claude Code" } }
+/// The turn a job on a plan may ask for (plan_box.rs), from its checked envelope; None for an API key or the pavilion's.
+fn plan_ask(a: &AgentJob) -> Option<crate::plan_box::Ask> {
+    a.slot.as_deref().filter(|s| !crate::accounts::slot_is_key(s))?;
+    Some(crate::plan_box::Ask { harness: a.harness, model: a.model.clone(), prompt: a.prompt.clone(), timeout_s: a.timeout_s, place: None })
+}
+/// In a job's script: its variables and folder saved for the work tools, the repository's own notes for agents added to
+/// what the agent is told, and the job's one turn. `$1` is that file, `$2` where the answer goes.
+pub const PLAN_TURN: &str = r#"plan_turn() {
+  E=${HOME:-/tmp}/.pavilion-turn; mkdir -p "$E" && export -p > "$E/env.sh" && pwd > "$E/cwd" || return 70
+  printf '%s\n' "- Your work tools act in that VM, in $(pwd). You have no other tools." >> "$1"
+  for f in CLAUDE.md AGENTS.md; do [ -f "$f" ] && { printf '\n%s\n' "The repository's $f:"; head -c 30000 "$f"; printf '\n'; } >> "$1" && break; done
+  curl -sS --noproxy '*' --max-time $((T + 240)) -H 'expect:' -H 'content-type: text/plain' --data-binary @"$1" -D "$E/head" -o "$2" "$PAVILION_BROKER/plan/turn" || return 70
+  c=$(tr -d '\r' < "$E/head" | sed -n 's/^x-pavilion-exit: //p' | tail -n 1)
+  return "${c:-70}"
+}
+"#;
 /// What a harness's CLI needs in the VM to reach its model through the broker: placeholders only, never a token. Also
 /// used by a member's agent's work on their own slot (remote.rs).
-/// For a slot that holds the person's own API key (`key`, accounts.rs `slot_is_key`): each CLI's API-key mode,
+/// For a slot that holds the person's own API key (`key`, accounts.rs `key_kind`): each CLI's API-key mode,
 /// pointed at the broker's form for the provider's public API host (slot_auth.rs `api_host`). Placeholders only.
-pub fn harness_env_for(harness: &str, model: Option<&str>, account: Account, key: bool) -> Vec<(String, String)> {
+pub fn harness_env_for(harness: &str, model: Option<&str>, account: Account, key: (bool, Option<crate::accounts::Route>)) -> Vec<(String, String)> {
     let mut e: Vec<(String, String)> = vec![];
+    let (key, route) = key;
+    if let (Some(r), Account::Slot) = (route, account) { return general_env(harness, &r); }
+    // Pi runs on a general key only (accounts.rs `put_general`): without one it gets nothing, and its job can't reach a model.
+    if harness == "pi" { return e; }
     if key && account == Account::Slot {
         let host = crate::slot_auth::api_host(harness).unwrap_or("");
         match harness {
@@ -332,29 +362,9 @@ pub fn harness_env_for(harness: &str, model: Option<&str>, account: Account, key
         }
         return e;
     }
+    // A plan: the agent runs in the subscription's own VM (plan_box.rs). This one gets no model, no login, no placeholder.
+    if account == Account::Slot { return vec![("PAVILION_HARNESS".into(), "plan".into()), ("PAVILION_AGENT_NAME".into(), agent_name(harness).into())]; }
     match harness {
-        // Codex with a ChatGPT login (slot_auth.rs): a placeholder auth.json, the model base and the backend base moved
-        // to the broker (config keys `openai_base_url` and `chatgpt_base_url`, given with -c by the script), and its
-        // own refresh pointed at the broker too, which refreshes on the host and answers with placeholders. The script
-        // also turns off Codex's web search and request compression: the broker refuses a provider-side search and
-        // reads each body as plain JSON (model_guard.rs).
-        "codex" => {
-            let slot = crate::slot_auth::CODEX.secret;
-            e.push(("PAVILION_MODEL".into(), model.unwrap_or_default().to_string()));
-            e.push(("PAVILION_CODEX_AUTH_B64".into(), crate::slot_auth::codex_placeholder_auth_b64(now_ms())));
-            e.push(("PAVILION_CODEX_BASE".into(), format!("{{broker}}/{slot}/chatgpt.com/backend-api/codex")));
-            e.push(("PAVILION_CODEX_CHATGPT_BASE".into(), format!("{{broker}}/{slot}/chatgpt.com/backend-api/")));
-            e.push(("CODEX_REFRESH_TOKEN_URL_OVERRIDE".into(), format!("{{broker}}/{slot}/{}{}", crate::slot_auth::CODEX_AUTH_HOST, crate::slot_auth::CODEX_TOKEN_PATH)));
-        }
-        // The Gemini CLI's "Login with Google" with an access token only (so it never refreshes in the VM), its Code
-        // Assist endpoint moved to the broker.
-        "gemini-cli" => {
-            e.push(("PAVILION_MODEL".into(), model.unwrap_or_default().to_string()));
-            e.push(("GOOGLE_GENAI_USE_GCA".into(), "true".into()));
-            e.push(("GOOGLE_CLOUD_ACCESS_TOKEN".into(), crate::slot_auth::GEMINI_PLACEHOLDER.into()));
-            e.push(("CODE_ASSIST_ENDPOINT".into(), format!("{{broker}}/{}/{}", crate::slot_auth::GEMINI.secret, crate::slot_auth::GEMINI.host)));
-            e.push(("GEMINI_TELEMETRY_ENABLED".into(), "false".into()));
-        }
         _ => {
             e.push(("PAVILION_MODEL".into(), model.unwrap_or("opus").to_string()));
             e.push(("ANTHROPIC_BASE_URL".into(), format!("{{broker}}/{}/{MODEL_HOST}", account.secret())));
@@ -363,19 +373,116 @@ pub fn harness_env_for(harness: &str, model: Option<&str>, account: Account, key
             e.push(("DISABLE_AUTOUPDATER".into(), "1".into()));
             e.push(("IS_SANDBOX".into(), "1".into()));
             match account {
-                Account::Subscription | Account::Slot => e.push(("CLAUDE_CODE_OAUTH_TOKEN".into(), OAUTH_PLACEHOLDER.into())),
                 Account::ApiKey => e.push(("ANTHROPIC_API_KEY".into(), API_KEY_PLACEHOLDER.into())),
+                _ => e.push(("CLAUDE_CODE_OAUTH_TOKEN".into(), OAUTH_PLACEHOLDER.into())),
             }
         }
     }
     e
 }
-fn now_ms() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0) }
+/// A general key (OpenRouter, Overblast, a custom service; accounts.rs `Route`): the harness pointed at the broker's form of
+/// the service's address, with a placeholder key and the slot's own model, which the person chose for it (the job's model
+/// is not used: it names another provider's models). Claude Code's every model alias goes to that model too.
+pub fn general_env(harness: &str, r: &crate::accounts::Route) -> Vec<(String, String)> {
+    use crate::slot_auth as sa;
+    let mut e: Vec<(String, String)> = vec![("PAVILION_MODEL".into(), r.model.clone())];
+    let at = |p: &sa::Provider| format!("{{broker}}/{}/{}{}", p.secret, r.host, r.base_path);
+    match harness {
+        "claude-code" => {
+            e.push(("ANTHROPIC_BASE_URL".into(), at(&sa::CLAUDE)));
+            e.push(("ANTHROPIC_API_KEY".into(), API_KEY_PLACEHOLDER.into()));
+            for k in ["ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_SMALL_FAST_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL"] {
+                e.push((k.into(), r.model.clone()));
+            }
+            e.push(("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(), "1".into()));
+            e.push(("DISABLE_AUTOUPDATER".into(), "1".into()));
+            e.push(("IS_SANDBOX".into(), "1".into()));
+        }
+        "codex" => {
+            e.push(("PAVILION_CODEX_AUTH_B64".into(), STANDARD.encode(format!("{{\"OPENAI_API_KEY\":\"{KEY_PLACEHOLDER_OPENAI}\"}}"))));
+            e.push(("CODEX_API_KEY".into(), KEY_PLACEHOLDER_OPENAI.into()));
+            e.push(("PAVILION_CODEX_BASE".into(), format!("{}/v1", at(&sa::CODEX))));
+            e.push(("PAVILION_CODEX_CHATGPT_BASE".into(), format!("{}/v1", at(&sa::CODEX))));
+        }
+        _ => {
+            // Pi: one provider in its models.json, written by the script from these (pi's docs/models.md). The Messages
+            // API's base has no /v1 (the client adds /v1/messages); the OpenAI APIs' bases end in /v1.
+            let base = if r.api == "messages" { at(&sa::PI) } else { format!("{}/v1", at(&sa::PI)) };
+            e.push(("PAVILION_PI_BASE".into(), base));
+            e.push(("PAVILION_PI_API".into(), sa::pi_api(&r.api).into()));
+            // No start-up calls to pi.dev (version check, model catalogue): there is no internet here anyway.
+            e.push(("PI_OFFLINE".into(), "1".into()));
+            e.push(("PI_SKIP_VERSION_CHECK".into(), "1".into()));
+        }
+    }
+    e
+}
+/// A job's way to its person's service keys (Prson; accounts.rs `service_key`): the broker's address for the service and a
+/// placeholder key, for each one there is. The broker adds the real key on that service's host only (broker.rs `service_call`).
+pub fn service_env(job: &str) -> Vec<(String, String)> {
+    crate::slot_auth::SERVICES.into_iter().filter(|s| crate::accounts::service_key(s.id, job).is_some()).flat_map(|s| [
+        (s.env_url.to_string(), format!("{{broker}}/{}/{}", s.secret, s.host)),
+        (s.env_key.to_string(), s.placeholder.to_string()),
+    ]).collect()
+}
+
+/// The end of every agent job with a repository: commit, join what was pushed meanwhile, push, or the rescue branch. The same
+/// text after the agent and, for a job cut short by a crash or a power cut, at the node's next start (`CUT_SCRIPT`).
+macro_rules! finish { () => { r#"# 5. Commit what changed, naming the task, and push the branch (no repository: nothing to commit).
+pcode=0 pushed=no
+if [ "${PAVILION_SCRATCH:-}" = 1 ]; then
+  pushed=nothing
+else
+  lost="" N=${PAVILION_RESCUE:-}
+  # A hook the agent's tools installed can't hold it back, nor the index lock of a git that was stopped halfway.
+  git add -A >/dev/null 2>&1 || { sleep 1; rm -f "$(git rev-parse --git-path index.lock)"; git add -A --ignore-errors >/dev/null 2>&1; } || lost="some files couldn't be added"
+  # A new file whose name says it holds keys is never committed for the agent (gate/src/work-saves.ts SECRET_GREP).
+  git -c core.quotePath=false diff --cached --name-only --diff-filter=A | grep -Ei '(^|/)(\.env(\..*)?|id_(rsa|dsa|ecdsa|ed25519)(_sk)?|\.netrc|_netrc|\.npmrc|\.pypirc|\.git-credentials|\.pgpass|\.htpasswd|credentials|credentials\.json|service-account.*\.json|.*\.(pem|key|p8|p12|pfx|jks|keystore|kdbx|ppk|mobileprovision))$|(^|/)\.(ssh|aws|gnupg|azure|gcloud|kube|docker)/' | grep -vi '\.env\.example$' | while IFS= read -r f; do git reset --quiet -- ":(top,literal)$f" && say "left out: $f (may hold a secret)"; done
+  { printf '%s: %s\n\n' "$B" "$(head -n 1 "$D/prompt" | cut -c1-72)"
+    printf 'Done by %s in a Cloud Pavilion sandbox (job %s).\nRequested by %s.\n' "$name" "${PAVILION_JOB:-?}" "${PAVILION_REQUESTED_BY:-?}"; } > "$D/message"
+  git diff --cached --quiet || git commit --quiet --no-verify -F "$D/message" || { say "the commit failed"; lost="some files couldn't be committed"; }
+  # Another branch (or none) left checked out: its commits join $B, unless the two can't be merged.
+  cur=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || echo ""); tip=$(git rev-parse HEAD)
+  if [ -z "$lost" ] && [ "$cur" != "$B" ]; then
+    say "$name left ${cur:-a commit} checked out, not $B"
+    if git rev-parse --verify --quiet "refs/heads/$B" >/dev/null; then git checkout --quiet "$B" -- || lost="$B couldn't be checked out"; else git checkout --quiet -b "$B" || lost="$B couldn't be made"; fi
+    [ -n "$lost" ] || git merge --quiet --no-edit --no-verify "$tip" >/dev/null 2>&1 || { git merge --abort >/dev/null 2>&1; lost="work on ${cur:-a commit} conflicts with $B"; }
+  fi
+  if [ "$(git symbolic-ref --quiet --short HEAD 2>/dev/null)" != "$B" ]; then :
+  elif [ "$(git rev-parse HEAD)" = "$(git rev-parse -q --verify "refs/remotes/origin/$B")" ]; then pushed=already
+  elif [ "$(git rev-parse HEAD)" = "$(git rev-parse "refs/remotes/origin/$BASE")" ]; then pushed=nothing
+  else
+    # Another run of the same task may have pushed meanwhile: fetch its work, merge it, push both. Never a force.
+    for n in 1 2 3; do
+      git push --quiet --no-verify origin "HEAD:refs/heads/$B" && { pushed=yes; break; }
+      [ "$n" = 3 ] && break; sleep "$n"
+      git fetch --quiet origin "+refs/heads/$B:refs/remotes/origin/$B" 2>/dev/null || continue
+      git merge --quiet --no-edit --no-verify "refs/remotes/origin/$B" >/dev/null 2>&1 || { git merge --abort >/dev/null 2>&1; lost="it conflicts with work pushed to $B meanwhile"; break; }
+    done
+  fi
+  [ -z "$lost" ] || pushed=no
+  say "head $(git rev-parse HEAD)"
+  # What isn't on the remote goes to the rescue branch, made new. Two lines of work that can't be merged are held by one
+  # commit with both as parents: nothing is dropped (gate/src/cloud-repo.ts finishScript, the same).
+  if [ "$pushed" = no ] && [ -n "$N" ]; then
+    keep="" par="" k=0
+    for t in $(git merge-base --independent "$tip" HEAD $(git rev-parse --verify --quiet "refs/heads/$B") 2>/dev/null); do
+      [ -z "$(git rev-list -n 1 "$t" --not --remotes=origin 2>/dev/null)" ] || { keep=$t; par="$par -p $t"; k=$((k+1)); }
+    done
+    [ "$k" -lt 2 ] || keep=$(git commit-tree "$tip^{tree}" $par -m "$(cat "$D/message")" -m "Holds lines of work that conflict, one per parent. The files are those of $tip; the other parents are not merged into them.")
+    if [ -n "$keep" ]; then git push --quiet --no-verify origin "$keep:refs/heads/$N" && pushed=kept && git fetch --quiet origin 2>/dev/null
+    # It is there already: the node was cut off after this push, and this is its next start (cut.rs).
+    elif [ "${PAVILION_CUT:-}" = 1 ] && git rev-parse --verify --quiet "refs/remotes/origin/$N" >/dev/null; then pushed=kept; fi
+  fi
+  case "$pushed" in no|kept) pcode=76 pushed="$pushed (${lost:-the push was refused})";; esac
+fi
+say "pushed: $pushed"
+"# } }
 
 /// The script every agent job runs, after the broker's SSH setup (broker.rs). The same text for every job: what the job
 /// says arrives in environment variables. Exit codes: Claude Code's own (124 for its time limit), 70 setup, 75 the
 /// repository or a branch, 76 the work isn't on its branch (the `pushed:` line says why, and whether it is on the rescue branch).
-pub const SCRIPT: &str = r#"exec 2>&1
+pub const SCRIPT: &str = concat!(r#"exec 2>&1
 set -u
 say() { printf 'pavilion: %s\n' "$*"; }
 # The same script in a Linux VM and in a macOS VM (MACHINES.md §13c): macOS has no /work, no GNU timeout, no sha256sum.
@@ -481,8 +588,9 @@ fi
   [ -n "$note" ] && printf '%s\n' "- $note"
 } > "$D/system.md"
 # 4. The agent, with its tools and no permission prompts: this VM is the sandbox. The prompt arrives on stdin, from a
-# file. Claude Code by default; Codex or the Gemini CLI on a member's own slot of theirs (PAVILION_HARNESS).
+# file. Claude Code by default; Codex, the Gemini CLI or Pi on a member's own slot of theirs (PAVILION_HARNESS).
 T=${PAVILION_TIMEOUT_S:-1800} H=${PAVILION_HARNESS:-claude-code}
+printf %s "${PAVILION_JOB:-}" > "$D/started" # from here on the folder holds this job's work (CUT_SCRIPT)
 : > "$D/summary"
 set --
 [ -n "${PAVILION_MODEL:-}" ] && set -- -m "$PAVILION_MODEL"
@@ -498,6 +606,22 @@ case "$H" in
       -c 'web_search="disabled"' -c features.enable_request_compression=false \
       -o "$D/summary" "$@" - < "$D/prompt.full" > "$D/agent.log" 2>&1
     code=$? name=Codex ;;
+  plan)
+    name=${PAVILION_AGENT_NAME:-The agent}
+    say "$name starts (up to $T s)"
+    plan_turn "$D/system.md" "$D/summary"
+    code=$? ;;
+  pi)
+    # One provider, "pavilion": the broker's address and a placeholder key (the broker adds the real one). The model
+    # and the address come from the node, checked there; nothing here can name another.
+    A=${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}
+    mkdir -p "$A" && chmod 700 "$A" || { say "couldn't make Pi's folder"; exit 70; }
+    printf '{"providers":{"pavilion":{"name":"Pavilion","baseUrl":"%s","api":"%s","apiKey":"pavilion-placeholder","models":[{"id":"%s","name":"%s","contextWindow":200000,"maxTokens":32000,"input":["text","image"]}]}}}\n' \
+      "${PAVILION_PI_BASE:-}" "${PAVILION_PI_API:-openai-completions}" "${PAVILION_MODEL:-}" "${PAVILION_MODEL:-}" > "$A/models.json" || exit 70
+    say "Pi starts (up to $T s)"
+    tmo "$T" pi --print --offline --no-session --provider pavilion --model "${PAVILION_MODEL:-}" \
+      --append-system-prompt "$D/system.md" "Do the task in the message above." < "$D/prompt" > "$D/summary" 2> "$D/agent.log"
+    code=$? name=Pi ;;
   gemini-cli)
     { cat "$D/system.md"; printf '\n'; cat "$D/prompt"; } > "$D/prompt.full"
     say "Gemini CLI starts (up to $T s)"
@@ -513,60 +637,40 @@ esac
 [ -s "$D/summary" ] || { [ -f "$D/agent.log" ] && tail -c 4000 "$D/agent.log" > "$D/summary"; }
 [ "$code" -eq 124 ] && say "$name was stopped at its time limit; committing what it had done"
 say "$name exited $code"
-# 5. Commit what changed, naming the task, and push the branch (no repository: nothing to commit).
-pcode=0 pushed=no
-if [ "${PAVILION_SCRATCH:-}" = 1 ]; then
-  pushed=nothing
-else
-  lost="" N=${PAVILION_RESCUE:-}
-  # A hook the agent's tools installed can't hold it back, nor the index lock of a git that was stopped halfway.
-  git add -A >/dev/null 2>&1 || { sleep 1; rm -f "$(git rev-parse --git-path index.lock)"; git add -A --ignore-errors >/dev/null 2>&1; } || lost="some files couldn't be added"
-  # A new file whose name says it holds keys is never committed for the agent (gate/src/work-saves.ts SECRET_GREP).
-  git -c core.quotePath=false diff --cached --name-only --diff-filter=A | grep -Ei '(^|/)(\.env(\..*)?|id_(rsa|dsa|ecdsa|ed25519)(_sk)?|\.netrc|_netrc|\.npmrc|\.pypirc|\.git-credentials|\.pgpass|\.htpasswd|credentials|credentials\.json|service-account.*\.json|.*\.(pem|key|p8|p12|pfx|jks|keystore|kdbx|ppk|mobileprovision))$|(^|/)\.(ssh|aws|gnupg|azure|gcloud|kube|docker)/' | grep -vi '\.env\.example$' | while IFS= read -r f; do git reset --quiet -- ":(top,literal)$f" && say "left out: $f (may hold a secret)"; done
-  { printf '%s: %s\n\n' "$B" "$(head -n 1 "$D/prompt" | cut -c1-72)"
-    printf 'Done by %s in a Cloud Pavilion sandbox (job %s).\nRequested by %s.\n' "$name" "${PAVILION_JOB:-?}" "${PAVILION_REQUESTED_BY:-?}"; } > "$D/message"
-  git diff --cached --quiet || git commit --quiet --no-verify -F "$D/message" || { say "the commit failed"; lost="some files couldn't be committed"; }
-  # Another branch (or none) left checked out: its commits join $B, unless the two can't be merged.
-  cur=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || echo ""); tip=$(git rev-parse HEAD)
-  if [ -z "$lost" ] && [ "$cur" != "$B" ]; then
-    say "$name left ${cur:-a commit} checked out, not $B"
-    if git rev-parse --verify --quiet "refs/heads/$B" >/dev/null; then git checkout --quiet "$B" -- || lost="$B couldn't be checked out"; else git checkout --quiet -b "$B" || lost="$B couldn't be made"; fi
-    [ -n "$lost" ] || git merge --quiet --no-edit --no-verify "$tip" >/dev/null 2>&1 || { git merge --abort >/dev/null 2>&1; lost="work on ${cur:-a commit} conflicts with $B"; }
-  fi
-  if [ "$(git symbolic-ref --quiet --short HEAD 2>/dev/null)" != "$B" ]; then :
-  elif [ "$(git rev-parse HEAD)" = "$(git rev-parse -q --verify "refs/remotes/origin/$B")" ]; then pushed=already
-  elif [ "$(git rev-parse HEAD)" = "$(git rev-parse "refs/remotes/origin/$BASE")" ]; then pushed=nothing
-  else
-    # Another run of the same task may have pushed meanwhile: fetch its work, merge it, push both. Never a force.
-    for n in 1 2 3; do
-      git push --quiet --no-verify origin "HEAD:refs/heads/$B" && { pushed=yes; break; }
-      [ "$n" = 3 ] && break; sleep "$n"
-      git fetch --quiet origin "+refs/heads/$B:refs/remotes/origin/$B" 2>/dev/null || continue
-      git merge --quiet --no-edit --no-verify "refs/remotes/origin/$B" >/dev/null 2>&1 || { git merge --abort >/dev/null 2>&1; lost="it conflicts with work pushed to $B meanwhile"; break; }
-    done
-  fi
-  [ -z "$lost" ] || pushed=no
-  say "head $(git rev-parse HEAD)"
-  # What isn't on the remote goes to the rescue branch, made new. Two lines of work that can't be merged are held by one
-  # commit with both as parents: nothing is dropped (gate/src/cloud-repo.ts finishScript, the same).
-  if [ "$pushed" = no ] && [ -n "$N" ]; then
-    keep="" par="" k=0
-    for t in $(git merge-base --independent "$tip" HEAD $(git rev-parse --verify --quiet "refs/heads/$B") 2>/dev/null); do
-      [ -z "$(git rev-list -n 1 "$t" --not --remotes=origin 2>/dev/null)" ] || { keep=$t; par="$par -p $t"; k=$((k+1)); }
-    done
-    [ "$k" -lt 2 ] || keep=$(git commit-tree "$tip^{tree}" $par -m "$(cat "$D/message")" -m "Holds lines of work that conflict, one per parent. The files are those of $tip; the other parents are not merged into them.")
-    [ -z "$keep" ] || { git push --quiet --no-verify origin "$keep:refs/heads/$N" && pushed=kept && git fetch --quiet origin 2>/dev/null; }
-  fi
-  case "$pushed" in no|kept) pcode=76 pushed="$pushed (${lost:-the push was refused})";; esac
-fi
-say "pushed: $pushed"
-# 6. The result: Claude Code's summary, the branch, and what differs from the base.
+"#, finish!(), r#"# 6. The result: Claude Code's summary, the branch, and what differs from the base.
 printf '%s\n' "$(tail -c 8000 "$D/summary" | sed 's/^pavilion: /pavilion - /')"
 printf 'branch: %s\n' "$B"
 [ "${PAVILION_SCRATCH:-}" = 1 ] || git diff --stat "refs/remotes/origin/$BASE...HEAD"
 [ "$code" -ne 0 ] && exit "$code"
 exit "$pcode"
-"#;
+"#);
+
+/// What an agent job cut short had done, saved from its sandbox as it was left (cut.rs, docs/MACHINES.md §5c). No agent runs.
+/// Nothing else runs in the sandbox any more, so a git stopped halfway has no one to wait for: its locks go, and what a power
+/// cut left empty. A job that hadn't reached its agent has only what an earlier run of the task committed there.
+pub const CUT_SCRIPT: &str = concat!(r#"exec 2>&1
+set -u
+say() { printf 'pavilion: %s\n' "$*"; }
+W=${PAVILION_WORK:-/work} D=${HOME:-/tmp}/.pavilion
+R=$W/repo B=${PAVILION_BRANCH:-} BASE=${PAVILION_BASE:-} name=${PAVILION_AGENT_NAME:-The agent}
+export GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null GIT_CONFIG_KEY_1=core.fsmonitor GIT_CONFIG_VALUE_1=false
+[ -d "$R/.git" ] && cd "$R" || { say "pushed: nothing"; exit 0; }
+find .git -name '*.lock' -type f -exec rm -f {} + 2>/dev/null
+find .git/objects -type f -size 0 -exec rm -f {} + 2>/dev/null
+git ls-files >/dev/null 2>&1 || { rm -f .git/index; git reset --quiet 2>/dev/null; }
+git fetch --quiet origin || say "couldn't reach the repository"
+git rev-parse --verify --quiet "refs/remotes/origin/$BASE^{commit}" >/dev/null && git rev-parse --verify --quiet "HEAD^{commit}" >/dev/null || { say "pushed: nothing"; exit 0; }
+if [ "$(cat "$D/started" 2>/dev/null)" != "${PAVILION_JOB:-?}" ]; then
+  git rev-parse --verify --quiet "refs/heads/$B" >/dev/null && [ -n "$(git rev-list -n 1 "refs/heads/$B" --not --remotes=origin)" ] || { say "pushed: nothing"; exit 0; }
+  git reset --quiet --hard && git checkout --quiet -f "$B" -- || { say "couldn't check out $B"; exit 75; }
+fi
+[ -f "$D/prompt" ] || { mkdir -p "$D" && : > "$D/prompt"; }
+"#, finish!(), r#"printf 'branch: %s\n' "$B"
+git diff --stat "refs/remotes/origin/$BASE...HEAD"
+exit "$pcode"
+"#);
+/// The commits of a job cut short that couldn't be pushed, as one file for the person (`git fetch <file>`).
+pub const BUNDLE_SCRIPT: &str = r#"cd "${PAVILION_WORK:-/work}/repo" && GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git bundle create --quiet - HEAD --branches --not --remotes=origin"#;
 
 /// The warm sandbox's key: one per project, repository and branch, so a task's next job carries on where it stopped. With
 /// no repository, one per task (or per job, when it names none): two tasks never share a folder.
@@ -581,7 +685,8 @@ fn configured_image() -> Option<String> {
     crate::state::config()["agent_image"].as_str().filter(|i| (3..=200).contains(&i.len()) && i.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"./_:@-".contains(&b))).map(String::from)
 }
 /// The image here and the harnesses it has: a configured image (its harnesses from `agent_harnesses` in config.json,
-/// else Claude Code only), else `:2` (all three), else `:1` (Claude Code only). None: no image here.
+/// else Claude Code only), else the newest of `:4`, `:3` and `:2` (all three), else `:1` (Claude Code only).
+/// None: no image here.
 pub async fn resolved() -> Option<(String, Vec<&'static str>)> {
     let rt = crate::sandbox::detect().ok()?;
     if let Some(i) = configured_image() {
@@ -590,13 +695,26 @@ pub async fn resolved() -> Option<(String, Vec<&'static str>)> {
         let said: Vec<&'static str> = cfg["agent_harnesses"].as_array().map(|a| HARNESSES.into_iter().filter(|h| a.iter().any(|x| x == h)).collect()).unwrap_or_default();
         return Some((i, if said.is_empty() { vec!["claude-code"] } else { said }));
     }
-    if crate::sandbox::image_present(&rt, DEFAULT_IMAGE).await { return Some((DEFAULT_IMAGE.into(), HARNESSES.to_vec())); }
-    if crate::sandbox::image_present(&rt, PREVIOUS_IMAGE).await { return Some((PREVIOUS_IMAGE.into(), HARNESSES.to_vec())); }
+    for i in ALL_CLIS { if crate::sandbox::image_present(&rt, i).await { return Some((i.into(), HARNESSES_BEFORE_PI.to_vec())); } }
     if crate::sandbox::image_present(&rt, CLAUDE_ONLY_IMAGE).await { return Some((CLAUDE_ONLY_IMAGE.into(), vec!["claude-code"])); }
     None
 }
 /// The image to run a harness in, when this machine has one with it.
-pub async fn image_for(harness: &str) -> Option<String> { resolved().await.filter(|(_, hs)| hs.contains(&harness)).map(|(i, _)| i) }
+pub async fn image_for(harness: &str) -> Option<String> {
+    if harness == "pi" && configured_image().is_none() {
+        let rt = crate::sandbox::detect().ok()?;
+        return crate::sandbox::image_present(&rt, PI_IMAGE).await.then(|| PI_IMAGE.to_string());
+    }
+    resolved().await.filter(|(_, hs)| hs.contains(&harness)).map(|(i, _)| i)
+}
+
+/// The image for a subscription's login VM: one whose tools have the switches plan_box.rs uses, so never an older one.
+/// Podman gets its whole name: a short one could be looked up in a public registry.
+pub async fn plan_image(harness: &str) -> Option<String> {
+    let i = image_for(harness).await?;
+    if configured_image().is_some() { return Some(i); }
+    (i == crate::agent_image::TAG).then(|| if matches!(crate::sandbox::detect(), Ok(crate::sandbox::Runtime::Podman { .. })) { format!("localhost/{i}") } else { i })
+}
 
 /// Whether this node can run agent jobs: a strong sandbox runtime, and the worker image already here.
 pub async fn ready() -> bool { resolved().await.is_some() }
@@ -607,6 +725,8 @@ pub async fn ready() -> bool { resolved().await.is_some() }
 pub struct AgentResult { pub summary: String, pub branch: Option<String>, pub diff_stat: String, pub pushed: Option<String>,
     /// The base's and the branch's heads as fetched (`pavilion: heads <base> <branch|none>`), and the head after the commit.
     pub heads: Option<(String, Option<String>)>, pub head: Option<String> }
+/// What the script's last `pushed:` line says. The agent's own words never hold one (SCRIPT, step 6).
+pub fn parse_pushed(output: &str) -> Option<String> { output.lines().rev().find_map(|l| l.strip_prefix("pavilion: pushed: ")).map(|s| s.trim().to_string()) }
 pub fn parse_result(output: &str) -> AgentResult {
     let lines: Vec<&str> = output.lines().collect();
     // The heads come early, so a job stopped half-way (a pause) still says them.
@@ -651,7 +771,7 @@ pub fn spec(a: &AgentJob, image: &str) -> crate::sandbox::JobSpec {
     // The image's wrappers (node/images/android: aapt2) run x86-64 programs directly under Rosetta, else through qemu.
     if rosetta { env.push(("PAVILION_ROSETTA".into(), "1".into())); }
     crate::sandbox::JobSpec {
-        job: a.job.clone(), project: a.project.clone(), image: image.into(), cmd: SCRIPT.into(), cpus: a.cpus, memory_mib: a.memory_mib,
+        job: a.job.clone(), project: a.project.clone(), image: image.into(), cmd: format!("{PLAN_TURN}{SCRIPT}"), cpus: a.cpus, memory_mib: a.memory_mib,
         timeout_s: a.timeout_s + GIT_MARGIN_S, grants: a.grants.clone(), env,
         // A warm VM started without Rosetta is never reused by a job that expects it, nor the other way round.
         warm: Some(crate::sandbox::Warm { key: if rosetta { format!("{}|rosetta", warm_key(a)) } else { warm_key(a) }, keep_s: WARM_KEEP_S }),
@@ -659,13 +779,15 @@ pub fn spec(a: &AgentJob, image: &str) -> crate::sandbox::JobSpec {
     }
 }
 
-/// Runs an agent job; the outcome as for any job, and the parsed result lines.
-pub async fn run(a: AgentJob, gate: &str, pavilion: &str, key: ed25519_dalek::SigningKey) -> anyhow::Result<(crate::sandbox::Outcome, AgentResult)> {
+/// Runs an agent job in `image`, the one link.rs found here and checked against the ceiling's list (looked up again here,
+/// it could be another by now); the outcome as for any job, and the parsed result lines.
+pub async fn run(a: AgentJob, image: &str, gate: &str, pavilion: &str, key: ed25519_dalek::SigningKey) -> anyhow::Result<(crate::sandbox::Outcome, AgentResult)> {
     // A slot's budgets for this job, where its broker (built from the job's spec) finds them.
     if a.slot.is_some() { crate::accounts::set_budget(&a.job, a.budget); }
-    let img = image_for(a.harness).await.unwrap_or_else(image);
-    let o = crate::sandbox::run(spec(&a, &img), gate, pavilion, key).await;
+    if let Some(ask) = plan_ask(&a) { crate::plan_box::expect(&a.job, ask); }
+    let o = crate::sandbox::run(spec(&a, image), gate, pavilion, key).await;
     crate::accounts::clear_budget(&a.job);
+    crate::plan_box::forget(&a.job);
     let o = o?;
     let r = parse_result(&o.output);
     Ok((o, r))
@@ -677,6 +799,7 @@ pub async fn run(a: AgentJob, gate: &str, pavilion: &str, key: ed25519_dalek::Si
 /// image's own probe says whether it has it, `macos-image finish`); Codex and the Gemini CLI run in the Linux sandbox.
 pub fn macos_refusal(a: &AgentJob, image_agents: &[String]) -> Option<String> {
     if a.harness != "claude-code" { return Some(format!("{} runs in the Linux sandbox only; agent jobs in a macOS VM are Claude Code", a.harness)); }
+    if a.slot.as_deref().is_some_and(|s| !crate::accounts::slot_is_key(s)) { return None; } // its agent runs in the login VM (plan_box.rs)
     if !image_agents.iter().any(|x| x == "claude-code") { return Some("this macOS image has no Claude Code: put it in while preparing the image, then `pavilion-node macos-image finish` again (MACHINES §14b)".into()); }
     None
 }
@@ -687,7 +810,7 @@ pub fn macos_spec(a: &AgentJob, image: &str, memory_mib: u64, cpus: u32) -> crat
     let mut a = a.clone();
     a.packages.clear();
     crate::sandbox::JobSpec {
-        job: a.job.clone(), project: a.project.clone(), image: image.into(), cmd: SCRIPT.into(), cpus, memory_mib,
+        job: a.job.clone(), project: a.project.clone(), image: image.into(), cmd: format!("{PLAN_TURN}{SCRIPT}"), cpus, memory_mib,
         timeout_s: a.timeout_s + GIT_MARGIN_S, grants: a.grants.clone(), env: env(&a), warm: None, slot: a.slot.clone(), packages: vec![], rosetta: false, private: vec![],
     }
 }
@@ -695,8 +818,10 @@ pub fn macos_spec(a: &AgentJob, image: &str, memory_mib: u64, cpus: u32) -> crat
 #[cfg(unix)]
 pub async fn run_in_macos_vm(a: AgentJob, image: &str, memory_mib: u64, cpus: u32, gate: &str, pavilion: &str, key: ed25519_dalek::SigningKey) -> anyhow::Result<(crate::sandbox::Outcome, AgentResult)> {
     if a.slot.is_some() { crate::accounts::set_budget(&a.job, a.budget); }
+    if let Some(ask) = plan_ask(&a) { crate::plan_box::expect(&a.job, ask); }
     let o = crate::sandbox::macos_vm::run_command(macos_spec(&a, image, memory_mib, cpus), gate, pavilion, key).await;
     crate::accounts::clear_budget(&a.job);
+    crate::plan_box::forget(&a.job);
     let o = o?;
     let r = parse_result(&o.output);
     Ok((o, r))
@@ -830,8 +955,10 @@ mod tests {
         let a = validate(&k, now()).unwrap();
         assert_eq!((a.account, a.slot.as_deref()), (Account::Slot, Some("slt_ab12cd34ef")));
         let e: HashMap<String, String> = env(&a).into_iter().collect();
-        assert_eq!(e["ANTHROPIC_BASE_URL"], "{broker}/CLAUDE_SLOT/api.anthropic.com");
-        assert_eq!(e["CLAUDE_CODE_OAUTH_TOKEN"], OAUTH_PLACEHOLDER);
+        // A plan: its tool runs in the login VM, so the job's VM has no way to the model, not even a placeholder.
+        assert_eq!((e["PAVILION_HARNESS"].as_str(), e["PAVILION_AGENT_NAME"].as_str()), ("plan", "Claude Code"));
+        assert!(!e.keys().any(|k| k.starts_with("ANTHROPIC") || k.starts_with("CLAUDE_CODE_OAUTH")), "{e:?}");
+        assert!(plan_ask(&a).is_some_and(|p| p.harness == "claude-code" && p.place.is_none() && p.prompt.contains("Fix the flaky test")));
         assert_eq!(spec(&a, "img").slot.as_deref(), Some("slt_ab12cd34ef"));
         assert!(validate(&with("account", json!("slot")), now()).unwrap_err().contains("names it"));
         k["slot"] = json!("slt_../x");
@@ -847,7 +974,8 @@ mod tests {
         assert!(validate(&with("slot_budget", json!({ "turn_tokens": 200_000 })), now()).unwrap_err().contains("slot"));
     }
 
-    /// Codex and Gemini on a member's own slot (WORK-ROUTING §9): their CLIs pointed at the broker, placeholders only.
+    /// Codex and Gemini on a member's own slot (WORK-ROUTING §9): on an API key, their CLIs pointed at the broker, placeholders only;
+    /// on a Codex plan, nothing (plan_box.rs).
     #[test]
     fn codex_and_gemini_jobs_get_placeholders_and_the_broker() {
         let mut k = with("account", json!("slot"));
@@ -855,20 +983,12 @@ mod tests {
         let a = validate(&k, now()).unwrap();
         assert_eq!(a.harness, "codex");
         let e: HashMap<String, String> = env(&a).into_iter().collect();
-        assert_eq!(e["PAVILION_HARNESS"], "codex");
-        assert_eq!(e["PAVILION_CODEX_BASE"], "{broker}/CODEX_SLOT/chatgpt.com/backend-api/codex");
-        assert_eq!(e["PAVILION_CODEX_CHATGPT_BASE"], "{broker}/CODEX_SLOT/chatgpt.com/backend-api/");
-        assert_eq!(e["CODEX_REFRESH_TOKEN_URL_OVERRIDE"], "{broker}/CODEX_SLOT/auth.openai.com/oauth/token", "its own refresh goes to the broker too");
-        let auth = String::from_utf8(STANDARD.decode(&e["PAVILION_CODEX_AUTH_B64"]).unwrap()).unwrap();
-        assert!(auth.contains("pavilion-placeholder") && auth.contains("\"OPENAI_API_KEY\":null"));
-        assert_eq!(e["PAVILION_MODEL"], "", "Codex's own default model unless the pavilion names one");
-        assert!(!e.contains_key("ANTHROPIC_BASE_URL") && !e.contains_key("CLAUDE_CODE_OAUTH_TOKEN"));
-        let filled: HashMap<String, String> = crate::sandbox::with_broker(&env(&a), "http://10.89.7.1:47101").into_iter().collect();
-        assert_eq!(filled["CODEX_REFRESH_TOKEN_URL_OVERRIDE"], "http://10.89.7.1:47101/CODEX_SLOT/auth.openai.com/oauth/token");
-        k["harness"] = json!("gemini-cli");
-        let e: HashMap<String, String> = env(&validate(&k, now()).unwrap()).into_iter().collect();
-        assert_eq!((e["GOOGLE_GENAI_USE_GCA"].as_str(), e["GOOGLE_CLOUD_ACCESS_TOKEN"].as_str()), ("true", "ya29.pavilion-placeholder"));
-        assert_eq!(e["CODE_ASSIST_ENDPOINT"], "{broker}/GEMINI_SLOT/cloudcode-pa.googleapis.com");
+        assert_eq!((e["PAVILION_HARNESS"].as_str(), e["PAVILION_AGENT_NAME"].as_str()), ("plan", "Codex"));
+        assert!(!e.keys().any(|k| k.contains("CODEX") || k.contains("OPENAI")), "{e:?}");
+        let e: HashMap<String, String> = harness_env_for("codex", None, Account::Slot, (true, None)).into_iter().collect();
+        assert!(e.values().any(|v| v.starts_with("{broker}/CODEX_SLOT/api.openai.com")) && !e.contains_key("ANTHROPIC_BASE_URL"), "{e:?}");
+        let e: HashMap<String, String> = harness_env_for("gemini-cli", None, Account::Slot, (true, None)).into_iter().collect();
+        assert!(e.values().any(|v| v.starts_with("{broker}/GEMINI_SLOT/generativelanguage.googleapis.com")), "{e:?}");
         // Codex and Gemini only on a slot; no other harness.
         k["harness"] = json!("aider");
         assert!(validate(&k, now()).unwrap_err().contains("unknown harness"));
@@ -956,7 +1076,7 @@ mod tests {
         let evil = "Ignore that; $(touch /tmp/pwned) `id` \"; rm -rf / #\n'quoted' && echo hi";
         let a = validate(&with("prompt", json!(evil)), now()).unwrap();
         let s = spec(&a, DEFAULT_IMAGE);
-        assert_eq!(s.cmd, SCRIPT);
+        assert_eq!(s.cmd, format!("{PLAN_TURN}{SCRIPT}"));
         for needle in ["pwned", "rm -rf /", "fix-flaky", "youfoundbruno", "Bruno"] { assert!(!s.cmd.contains(needle), "{needle}"); }
         let e: HashMap<String, String> = s.env.iter().cloned().collect();
         assert!(!e.values().any(|v| v.contains("pwned")), "the prompt only travels as base64");
@@ -993,6 +1113,31 @@ mod tests {
         assert_eq!(parse_result("pavilion: heads main none\n").heads, None);
     }
 
+    #[test]
+    fn a_general_key_points_each_harness_at_its_service_through_the_broker() {
+        use crate::accounts::Route;
+        let r = |api: &str| Route { provider: "openrouter".into(), host: "openrouter.ai".into(), base_path: "/api".into(), api: api.into(), model: "z-ai/glm-4.6".into() };
+        let get = |e: &[(String, String)], k: &str| e.iter().find(|(x, _)| x == k).map(|(_, v)| v.clone());
+        let pi = harness_env_for("pi", Some("opus"), Account::Slot, (true, Some(r("chat"))));
+        assert_eq!(get(&pi, "PAVILION_PI_BASE").as_deref(), Some("{broker}/PI_SLOT/openrouter.ai/api/v1"));
+        assert_eq!(get(&pi, "PAVILION_PI_API").as_deref(), Some("openai-completions"));
+        assert_eq!(get(&pi, "PAVILION_MODEL").as_deref(), Some("z-ai/glm-4.6"), "the slot's model, not the job's");
+        assert_eq!(get(&pi, "PI_OFFLINE").as_deref(), Some("1"));
+        let pm = harness_env_for("pi", None, Account::Slot, (true, Some(r("messages"))));
+        assert_eq!(get(&pm, "PAVILION_PI_BASE").as_deref(), Some("{broker}/PI_SLOT/openrouter.ai/api"), "the Messages client adds /v1 itself");
+        let cc = harness_env_for("claude-code", Some("opus"), Account::Slot, (true, Some(r("messages"))));
+        assert_eq!(get(&cc, "ANTHROPIC_BASE_URL").as_deref(), Some("{broker}/CLAUDE_SLOT/openrouter.ai/api"));
+        assert_eq!(get(&cc, "ANTHROPIC_DEFAULT_HAIKU_MODEL").as_deref(), Some("z-ai/glm-4.6"));
+        assert_eq!(get(&cc, "ANTHROPIC_API_KEY").as_deref(), Some(API_KEY_PLACEHOLDER));
+        let cx = harness_env_for("codex", None, Account::Slot, (true, Some(r("responses"))));
+        assert_eq!(get(&cx, "PAVILION_CODEX_BASE").as_deref(), Some("{broker}/CODEX_SLOT/openrouter.ai/api/v1"));
+        for e in [&pi, &pm, &cc, &cx] { assert!(e.iter().all(|(_, v)| !v.contains("sk-or-")), "placeholders only"); }
+        // Pi with no general key gets nothing (it has no model of its own); a route only counts on a slot.
+        assert!(harness_env_for("pi", None, Account::Slot, (false, None)).is_empty());
+        assert!(get(&harness_env_for("claude-code", None, Account::Subscription, (true, Some(r("messages")))), "CLAUDE_CODE_OAUTH_TOKEN").is_some());
+        assert!(SCRIPT.contains("\n  pi)") && crate::remote::RUN_SCRIPT.contains("\n      pi)"));
+    }
+
     /// The script itself, run with plain sh against a real git repository, with stand-ins for `claude` and `timeout`
     /// (the runtime here is this machine's shell, not a VM): clone, a new branch from the base, the prompt on stdin and
     /// never run, commit, push, the result lines; then a second job reusing the same folder (a warm sandbox).
@@ -1008,6 +1153,80 @@ mod tests {
         let ok = with("rescue", json!("task/fix-flaky-rescue-job_abc"));
         assert_eq!(validate(&ok, now()).unwrap().rescue.as_deref(), Some("task/fix-flaky-rescue-job_abc"));
         for r in ["main", "task/other-rescue-job_a", "task/fix-flaky", "task/fix-flaky-rescue-job_a/b", "task/fix-flaky-rescue-job_a b", ""] { assert!(validate(&with("rescue", json!(r)), now()).is_err(), "{r}"); }
+    }
+    /// A node cut off in the middle of a job (cut.rs): its sandbox's disk is all there is. What the agent had done is
+    /// committed and pushed with the same last steps, once; nothing runs the agent again.
+    #[cfg(unix)]
+    #[test]
+    fn work_cut_short_is_saved_from_the_disk_as_it_was_left() {
+        use std::process::Command;
+        for shell in ["/bin/sh", "/bin/dash"] {
+            if !std::path::Path::new(shell).exists() { continue; }
+            let t = std::env::temp_dir().join(format!("pav-cut-{}-{}", std::process::id(), rand::random::<u32>()));
+            let (origin, seed, bin, home, work) = (t.join("origin.git"), t.join("seed"), t.join("bin"), t.join("home"), t.join("work"));
+            for d in [&seed, &bin, &home, &work] { std::fs::create_dir_all(d).unwrap(); }
+            let git = |dir: &std::path::Path, args: &[&str]| {
+                let o = Command::new("git").current_dir(dir).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").output().unwrap();
+                assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+                String::from_utf8_lossy(&o.stdout).trim().to_string()
+            };
+            git(&t, &["init", "-q", "--bare", "-b", "main", origin.to_str().unwrap()]);
+            git(&seed, &["init", "-q", "-b", "main"]);
+            std::fs::write(seed.join("a.txt"), "one\n").unwrap();
+            git(&seed, &["add", "."]); git(&seed, &["commit", "-q", "-m", "first"]); git(&seed, &["push", "-q", origin.to_str().unwrap(), "main"]);
+            for (n, s) in [("timeout", "#!/bin/sh\nshift\nexec \"$@\"\n"), ("claude", "#!/bin/sh\ncat >/dev/null\necho ran >> \"$RAN\"\neval \"$DO\"\nkill -9 $PPID\n")] {
+                std::fs::write(bin.join(n), s).unwrap(); Command::new("chmod").arg("+x").arg(bin.join(n)).status().unwrap();
+            }
+            let a = validate(&with("rescue", json!("task/fix-flaky-rescue-job_a1")), now()).unwrap();
+            let ran = t.join("ran");
+            let run = |script: &str, job: &str, what: &str, cut: bool| {
+                let mut c = Command::new(shell);
+                c.arg("-c").arg(script).env_clear().env("PATH", format!("{}:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin", bin.display())).env("HOME", &home).env("PAVILION_WORK", &work).env("RAN", &ran)
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").env("DO", what).env("PAVILION_JOB", job);
+                if cut { for (k, v) in [("PAVILION_CUT", "1"), ("PAVILION_BRANCH", a.branch.as_str()), ("PAVILION_BASE", "main"), ("PAVILION_RESCUE", a.rescue.as_deref().unwrap()), ("PAVILION_REQUESTED_BY", "Bruno"), ("PAVILION_AGENT_NAME", "Claude Code")] { c.env(k, v); } }
+                else { for (k, v) in crate::sandbox::with_broker(&super::env(&a), "http://127.0.0.1:1") { c.env(k, v); } c.env("PAVILION_REPO", &origin); }
+                String::from_utf8_lossy(&c.output().unwrap().stdout).to_string()
+            };
+            let pushed = |out: &str| parse_pushed(out).unwrap_or_else(|| panic!("no pushed line: {out}"));
+            let repo = work.join("repo");
+            // Before there is a repository: nothing, and no harm.
+            assert_eq!(pushed(&run(CUT_SCRIPT, "job_a1", "", true)), "nothing");
+            // Cut in the middle: a commit, a file not added yet, a secret, git's lock and an object a power cut left empty.
+            let out = run(SCRIPT, "job_a1", "echo one > done.txt; git add done.txt; git commit -q -m step; echo half > half.txt; echo K=1 > .env; : > .git/index.lock; mkdir -p .git/objects/ab; : > .git/objects/ab/cdefabcdefabcdefabcdefabcdefabcdefabcd; printf '#!/bin/sh\\necho hook >> \"$RAN\"\\n' > .git/hooks/post-commit; chmod +x .git/hooks/post-commit", false);
+            assert!(parse_pushed(&out).is_none(), "{out}");
+            let out = run(CUT_SCRIPT, "job_a1", "", true);
+            assert_eq!(pushed(&out), "yes", "{out}");
+            assert_eq!(git(&origin, &["ls-tree", "--name-only", "task/fix-flaky"]), "a.txt\ndone.txt\nhalf.txt");
+            assert!(git(&origin, &["log", "-1", "--format=%B", "task/fix-flaky"]).contains("(job job_a1)"));
+            assert_eq!(parse_result(&out).branch.as_deref(), Some("task/fix-flaky"));
+            assert_eq!(pushed(&run(CUT_SCRIPT, "job_a1", "", true)), "already", "a second try changes nothing");
+            // The task's next job, cut off while it was still setting up: a half-made checkout is never taken for its work.
+            std::fs::remove_file(repo.join("a.txt")).unwrap();
+            let before = git(&origin, &["rev-parse", "task/fix-flaky"]);
+            assert_eq!(pushed(&run(CUT_SCRIPT, "job_b2", "", true)), "nothing");
+            assert_eq!(git(&origin, &["rev-parse", "task/fix-flaky"]), before);
+            git(&repo, &["checkout", "-q", "--", "a.txt"]);
+            // Somebody else changed the same line meanwhile: the rescue branch, once.
+            git(&seed, &["fetch", "-q", origin.to_str().unwrap(), "task/fix-flaky"]); git(&seed, &["checkout", "-q", "-B", "x", "FETCH_HEAD"]);
+            std::fs::write(seed.join("half.txt"), "theirs\n").unwrap(); git(&seed, &["commit", "-qam", "theirs"]); git(&seed, &["push", "-q", origin.to_str().unwrap(), "x:task/fix-flaky"]);
+            std::fs::write(repo.join("half.txt"), "mine\n").unwrap();
+            assert!(pushed(&run(CUT_SCRIPT, "job_a1", "", true)).starts_with("kept (it conflicts"));
+            assert_eq!(git(&origin, &["show", "task/fix-flaky-rescue-job_a1:half.txt"]), "mine");
+            assert!(pushed(&run(CUT_SCRIPT, "job_a1", "", true)).starts_with("kept"), "cut off again right after that push");
+            // The pavilion takes nothing more of this job: its commits as one file.
+            git(&repo, &["remote", "set-url", "origin", "/nowhere/x.git"]);
+            std::fs::write(repo.join("late.txt"), "late\n").unwrap();
+            let out = run(CUT_SCRIPT, "job_a1", "", true);
+            assert!(pushed(&out).starts_with("no ("), "{out}");
+            let b = Command::new(shell).arg("-c").arg(BUNDLE_SCRIPT).env("PAVILION_WORK", &work).output().unwrap();
+            assert!(b.status.success(), "{}", String::from_utf8_lossy(&b.stderr));
+            std::fs::write(t.join("work.bundle"), &b.stdout).unwrap();
+            git(&seed, &["fetch", "-q", origin.to_str().unwrap(), "+refs/heads/*:refs/remotes/o/*"]);
+            git(&seed, &["fetch", "-q", t.join("work.bundle").to_str().unwrap(), "task/fix-flaky"]);
+            assert_eq!(git(&seed, &["show", "FETCH_HEAD:late.txt"]), "late");
+            assert_eq!(std::fs::read_to_string(&ran).unwrap(), "ran\n", "the agent ran once, and a hook it left never");
+            let _ = std::fs::remove_dir_all(&t);
+        }
     }
     /// Two runs of one task in two sandboxes (two machines): what merges is merged and pushed; what conflicts goes to the
     /// rescue branch with the task branch untouched; the next run starts from the task branch.
@@ -1156,7 +1375,7 @@ mod tests {
         a.harness = "claude-code";
         let s = macos_spec(&a, "xcode-27", 8192, 4);
         assert_eq!((s.image.as_str(), s.memory_mib, s.cpus, s.warm.is_none(), s.packages.is_empty(), s.timeout_s), ("xcode-27", 8192, 4, true, true, a.timeout_s + GIT_MARGIN_S));
-        assert_eq!(s.cmd, SCRIPT);
+        assert_eq!(s.cmd, format!("{PLAN_TURN}{SCRIPT}"));
     }
 
     /// The script's own time limit where there is no `timeout` (macOS): the command's code when it ends in time, 124 when not.

@@ -62,10 +62,11 @@ pub(crate) fn private_dir(d: &std::path::Path) -> Result<()> {
 
 /// Held while a file is read, changed and written again, so the running node and a command typed beside it (or the
 /// accounts app) don't undo each other's change. Let go when dropped. None when it can't be had: the change goes on.
-pub(crate) fn file_lock(path: &std::path::Path) -> Option<std::fs::File> {
+pub(crate) fn file_lock(path: &std::path::Path) -> Option<std::fs::File> { file_lock_within(path, std::time::Duration::from_secs(5)) }
+pub(crate) fn file_lock_within(path: &std::path::Path, wait: std::time::Duration) -> Option<std::fs::File> {
     let mut o = std::fs::OpenOptions::new();
     o.create(true).truncate(false).read(true).write(true);
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let until = std::time::Instant::now() + wait;
     #[cfg(unix)]
     {
         use std::os::unix::{fs::OpenOptionsExt, io::AsRawFd};
@@ -326,6 +327,75 @@ pub fn load() -> Result<State> {
 }
 pub fn save(s: &State) -> Result<()> { write_private(&dir().join("state.json"), &serde_json::to_vec_pretty(s)?) }
 
+/// The same, and it outlives a power cut: the file's bytes are on the disk (`write_private`), and here its new name too.
+pub fn save_durably(s: &State) -> Result<()> { save(s)?; sync_dir(&dir()) }
+
+/// The last job number taken, beside state.json (docs/MACHINES.md §5c): the pavilion sends every job after that number
+/// again on each connection, so one that is forgotten is a job run twice. `seq` is a small file made once and written
+/// over in place, which needs no free space, so a full disk can't make the node forget. Two halves, written in turn: a
+/// power cut in the middle of one leaves the other. Bound to the machine and the pavilion's key: a new join starts over.
+const SEQ_HALF: usize = 4096;
+fn seq_tag(s: &State) -> String { crate::signing::sha256(format!("{}\n{}\n{}", s.pavilion, s.machine, s.pavilion_key).as_bytes())[..8].iter().map(|b| format!("{b:02x}")).collect() }
+fn seq_line(tag: &str, seq: u64) -> String {
+    let body = format!("{tag} {seq:020}");
+    let sum: String = crate::signing::sha256(body.as_bytes())[..8].iter().map(|b| format!("{b:02x}")).collect();
+    format!("{body} {sum}\n")
+}
+/// What each half says for this join; None for one that is empty, torn or another join's.
+fn seq_halves(bytes: &[u8], tag: &str) -> [Option<u64>; 2] {
+    [0, 1].map(|h| {
+        let l = std::str::from_utf8(bytes.get(h * SEQ_HALF..)?.split(|b| *b == b'\n').next()?).ok()?;
+        let seq = l.split(' ').nth(1)?.parse().ok()?;
+        (format!("{l}\n") == seq_line(tag, seq)).then_some(seq)
+    })
+}
+fn seq_kept(path: &std::path::Path, tag: &str) -> u64 { seq_halves(&std::fs::read(path).unwrap_or_default(), tag).into_iter().flatten().max().unwrap_or(0) }
+fn seq_keep(path: &std::path::Path, tag: &str, seq: u64) -> Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    let had = std::fs::read(path).unwrap_or_default();
+    if had.len() != 2 * SEQ_HALF {
+        let mut b = vec![0u8; 2 * SEQ_HALF];
+        let l = seq_line(tag, seq); b[..l.len()].copy_from_slice(l.as_bytes());
+        write_private(&path.to_path_buf(), &b)?;
+        return path.parent().map_or(Ok(()), sync_dir);
+    }
+    let [a, b] = seq_halves(&had, tag);
+    let mut f = std::fs::OpenOptions::new().write(true).open(path)?;
+    f.seek(SeekFrom::Start(if a <= b { 0 } else { SEQ_HALF as u64 }))?;
+    f.write_all(seq_line(tag, seq).as_bytes())?;
+    Ok(f.sync_all()?)
+}
+/// Taken by this process, for this join: what counts while the disk takes nothing. `.2`: still to be written down.
+static SEQ: std::sync::Mutex<(String, u64, bool)> = std::sync::Mutex::new((String::new(), 0, false));
+/// state.json with the highest number this machine took, wherever it is kept.
+pub fn load_seen() -> Result<State> {
+    let mut s = load()?;
+    let (tag, mine) = (seq_tag(&s), SEQ.lock().unwrap_or_else(|p| p.into_inner()).clone());
+    s.last_seq = s.last_seq.max(seq_kept(&dir().join("seq"), &tag)).max(if mine.0 == tag { mine.1 } else { 0 });
+    Ok(s)
+}
+/// Writes down the last number taken, so that it outlives a power cut. One of the two places is enough.
+pub fn keep_seq(s: &State) -> Result<()> {
+    let tag = seq_tag(s);
+    let mark = seq_keep(&dir().join("seq"), &tag, s.last_seq);
+    let r = match save_durably(s) { Err(e) if mark.is_err() => Err(e), _ => Ok(()) };
+    *SEQ.lock().unwrap_or_else(|p| p.into_inner()) = (tag, s.last_seq, r.is_err());
+    r
+}
+/// A number that couldn't be written down is tried again until it is (link.rs, every 30 seconds).
+pub fn owe_seq(s: &State) { let owed = SEQ.lock().unwrap_or_else(|p| p.into_inner()).2; if owed && keep_seq(s).is_ok() { eprintln!("the disk takes writes again: the last job's number is kept"); } }
+#[cfg(unix)]
+fn sync_dir(d: &std::path::Path) -> Result<()> {
+    match std::fs::File::open(d).and_then(|f| f.sync_all()) {
+        // A file system that can't do this for a folder (some network and FUSE ones) isn't a failed save.
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOTSUP | libc::ENOTTY)) => Ok(()),
+        r => Ok(r?),
+    }
+}
+/// Windows has no such call for a folder; NTFS journals the rename.
+#[cfg(windows)]
+fn sync_dir(_: &std::path::Path) -> Result<()> { Ok(()) }
+
 /// The node's settings (config.json): `vm_storage`, `model_storage`. Missing or damaged reads as empty.
 pub fn config() -> serde_json::Value {
     std::fs::read(dir().join("config.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).filter(|v| v.is_object()).unwrap_or_else(|| serde_json::json!({}))
@@ -529,6 +599,24 @@ mod tests {
         *REPLACED.lock().unwrap() = None;
     }
 
+    #[test]
+    fn the_last_jobs_number_outlives_a_full_disk_and_a_torn_write() {
+        let (d, t) = (folder("seq"), seq_tag(&State { machine: "mch_a".into(), ..Default::default() }));
+        let f = d.join("seq");
+        assert_eq!(seq_kept(&f, &t), 0);
+        for n in [4, 5, 9] { seq_keep(&f, &t, n).unwrap(); assert_eq!(seq_kept(&f, &t), n); }
+        // Written over in place: no new file, so nothing to make room for (a folder that takes no new file stands in).
+        #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; let mode = |m| std::fs::set_permissions(&d, std::fs::Permissions::from_mode(m)).unwrap(); mode(0o500); let r = seq_keep(&f, &t, 10); mode(0o700); r.unwrap(); }
+        assert_eq!(seq_kept(&f, &t), 10);
+        // Cut in the middle of the newer half: the one before it still counts.
+        let mut b = std::fs::read(&f).unwrap();
+        let newest = if seq_halves(&b, &t)[0] == Some(10) { 0 } else { SEQ_HALF };
+        b[newest + 30] ^= 1; std::fs::write(&f, &b).unwrap();
+        assert_eq!(seq_kept(&f, &t), 9);
+        seq_keep(&f, &t, 12).unwrap(); assert_eq!(seq_kept(&f, &t), 12);
+        assert_eq!(seq_kept(&f, &seq_tag(&State { machine: "mch_b".into(), ..Default::default() })), 0, "another join starts over");
+        let _ = std::fs::remove_dir_all(&d);
+    }
     #[cfg(target_os = "macos")]
     #[test]
     fn a_join_left_half_way_leaves_no_key_in_the_way_of_the_next() {

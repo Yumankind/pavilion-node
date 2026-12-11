@@ -60,7 +60,7 @@ list > "$K/had"; : > "$K/start"
 /// After the job: one line per file, `F <path> <content>` in base64, `L <path> <why>` for one left out, `E <n>` last.
 /// Newest first, so a limit drops the oldest. Regular files only.
 const COLLECT: &str = r#"until=$(($(date +%s) + 22))
-R=$(cat "$K/root" 2>/dev/null) && cd "$R" 2>/dev/null || { echo "the work folder is gone" >&2; exit 1; }
+R=$(cat "$K/root" 2>/dev/null) && cd "$R" 2>/dev/null || { echo "the work folder isn't there" >&2; exit 1; }
 list > "$K/now"
 if [ -s "$K/had" ]; then
   { grep -Fxv -f "$K/had" "$K/now"; while IFS= read -r f; do [ "$f" -nt "$K/start" ] && printf '%s\n' "$f"; done < "$K/now"; } | sort -u > "$K/new"
@@ -105,6 +105,10 @@ fn wants() -> std::sync::MutexGuard<'static, HashMap<String, Want>> {
 pub fn want(job: &str, root: &'static str, back: bool) { wants().insert(job.into(), Want { root, back, got: None }); }
 pub fn wanted(job: &str) -> bool { wants().contains_key(job) }
 pub fn clear(job: &str) { wants().remove(job); }
+/// Why this job's files couldn't be read, when they couldn't.
+pub fn unread(job: &str) -> Option<String> { wants().get(job).and_then(|w| w.got.as_ref()?.as_ref().err().cloned()) }
+/// COLLECT's word for a sandbox whose job hadn't started (`START` didn't run).
+pub const NO_FOLDER: &str = "the work folder isn't there";
 
 /// Before the job, in its sandbox: a new one gets the work folder and the files kept from the task's last run.
 pub async fn before(job: &str, sandbox: &str, reused: bool, gate: &str, pavilion: &str, key: &ed25519_dalek::SigningKey) -> Result<(), String> {
@@ -240,6 +244,12 @@ fn leave(dir: &Path, files: &[(String, Vec<u8>)]) -> Result<(), String> {
 fn shown(p: &Path) -> String {
     let s = p.display().to_string();
     match std::env::var("HOME") { Ok(h) if h.len() > 1 && s.starts_with(&h) => format!("~{}", &s[h.len()..]), _ => s }
+}
+/// The commits of a job cut short that the pavilion no longer takes (cut.rs), as one file git can read. Where they are, in words.
+pub fn leave_bundle(job: &str, b: &[u8]) -> Result<String, String> {
+    let d = left_dir().join(job);
+    leave(&d, &[("work.bundle".into(), b.to_vec())]).map_err(|e| format!("its commits couldn't be left on this machine: {e}"))?;
+    Ok(format!("what it had done is on this machine, in {} (git fetch reads it)", shown(&d.join("work.bundle"))))
 }
 /// For a job cut short by a restart: where its files are, when they were already read out.
 pub fn left_note(job: &str) -> Option<String> { let d = left_dir().join(job); d.is_dir().then(|| format!("its files are on this machine, in {}", shown(&d))) }

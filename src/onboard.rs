@@ -9,17 +9,11 @@
 //!                                              21 Nov 2026 this sent the plan's token to the vault; that path is retired
 //!                                              (docs/ONBOARDING.md §6, docs/SECRETS.md)
 //!
-//! The plan token is never printed and never copied by hand. `claude setup-token` prints it, wrapped across lines in a
-//! terminal; the lines that hold it are replaced on screen and joined here (Redactor), and accounts.rs keeps it.
+//! A sign-in is the provider's own, in the slot's own VM (plan_box.rs): no token passes here.
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
-use zeroize::Zeroizing;
 
 pub const DEFAULT_GATE: &str = "https://cloudpavilion.net";
-/// What stands where the token was on screen: a slot's token never leaves this machine (21 Nov 2026: the slot's sign-in
-/// said "sent to the vault", which was not true; the vault path itself is retired since).
-pub(crate) const SLOT_PLACEHOLDER: &str = "[the token — kept on this machine only, not shown here]";
-
 /* ---------------------------------------------------------------- pairing codes */
 
 /// The eight characters of a typed or scanned code (gate/src/onboarding.ts normPairCode): any case, spaces and dashes
@@ -126,7 +120,8 @@ pub async fn join(args: &[String]) -> Result<()> {
             }
             crate::join_with(&gate, &pavilion, &token, "machine", &|_| {}).await
         }
-    }
+    }?;
+    crate::accounts::offer().await
 }
 
 /// A pairing code, exchanged at the Gate for a one-time machine link, then the existing join.
@@ -170,102 +165,6 @@ pub fn strip_ansi(s: &str) -> String {
     out
 }
 
-const TOKEN_START: &str = "sk-ant-";
-fn token_char(c: char) -> bool { c.is_ascii_alphanumeric() || c == '-' || c == '_' }
-
-/// Reads a CLI's output as it streams: what may be shown, with every line holding the token replaced; the token's
-/// pieces joined (setup-token wraps it across lines, docs/SPIKE.md L11).
-#[derive(Default)]
-pub struct Redactor {
-    line: String,
-    shown: usize,
-    in_token: bool,
-    said: bool,
-    token: Zeroizing<String>,
-    found: bool,
-    /// What replaces the token's first line: SLOT_PLACEHOLDER unless a caller names its own (None: the default).
-    placeholder: Option<&'static str>,
-}
-
-impl Redactor {
-    /// A redactor that shows `placeholder` where the token's first line was.
-    pub fn with_placeholder(placeholder: &'static str) -> Self { Redactor { placeholder: Some(placeholder), ..Redactor::default() } }
-    /// Feeds output; returns what can be shown now.
-    pub fn feed(&mut self, chunk: &str) -> String {
-        let mut out = String::new();
-        for c in chunk.chars() {
-            if c == '\n' { let l = std::mem::take(&mut self.line); out.push_str(&self.complete(&l)); self.shown = 0; } else { self.line.push(c); }
-        }
-        // A line still being written (a prompt, a URL to open) is shown as far as it can't be the start of a token.
-        if !self.in_token {
-            let clean = strip_ansi(&self.line);
-            if !clean.contains(TOKEN_START) {
-                let hold = (1..=TOKEN_START.len().min(clean.len())).rev().find(|n| clean.ends_with(&TOKEN_START[..*n])).unwrap_or(0);
-                let upto = clean.len() - hold;
-                if upto > self.shown { out.push_str(&clean[self.shown..upto]); self.shown = upto; }
-            }
-        }
-        out
-    }
-    pub fn finish(&mut self) -> String { let l = std::mem::take(&mut self.line); let o = self.complete(&l); o.trim_end_matches('\n').to_string() }
-    fn complete(&mut self, raw: &str) -> String {
-        let clean = strip_ansi(raw);
-        let rest = |s: &str, n: usize| -> String { if n < s.len() { s[n..].to_string() } else { String::new() } };
-        if let Some(pos) = clean.find(TOKEN_START) {
-            let run: String = clean[pos..].chars().take_while(|c| token_char(*c)).collect();
-            if !self.found { self.token.push_str(&run); }
-            // The token reaching the end of the line may go on on the next one.
-            self.in_token = !self.found && pos + run.len() == clean.trim_end().len();
-            if !self.in_token { self.found = true; }
-            let before = if self.shown <= pos { clean[self.shown..pos].to_string() } else { String::new() };
-            let after = clean[pos + run.len()..].to_string();
-            let place = if self.said { "[the token]" } else { self.said = true; self.placeholder.unwrap_or(SLOT_PLACEHOLDER) };
-            return format!("{before}{place}{after}\n");
-        }
-        if self.in_token {
-            let t = clean.trim();
-            if !t.is_empty() && t.chars().all(token_char) { self.token.push_str(t); return String::new(); }
-            self.in_token = false;
-            self.found = true;
-        }
-        format!("{}\n", rest(&clean, self.shown))
-    }
-    /// The token, once seen whole: `sk-ant-oat01-…` with nothing else in it.
-    pub fn token(&self) -> Option<Zeroizing<String>> {
-        let t = self.token.as_str();
-        (t.starts_with("sk-ant-oat01-") && t.len() > 33 && t.chars().all(token_char)).then(|| Zeroizing::new(t.to_string()))
-    }
-}
-
-/* ---------------------------------------------------------------- the providers' own logins */
-
-/// `claude setup-token`, saying `placeholder` where the token was.
-pub(crate) async fn run_claude_saying(placeholder: &'static str) -> Result<Zeroizing<String>> {
-    use tokio::io::AsyncReadExt;
-    use std::io::Write;
-    let mut child = tokio::process::Command::new("claude").arg("setup-token")
-        .stdin(std::process::Stdio::inherit()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::inherit())
-        .spawn().map_err(|e| anyhow!("couldn't run `claude setup-token` ({e}). Install Claude Code on this machine first"))?;
-    let mut out = child.stdout.take().ok_or_else(|| anyhow!("no output from claude"))?;
-    let (mut red, mut carry, mut buf) = (Redactor { placeholder: Some(placeholder), ..Redactor::default() }, Vec::<u8>::new(), vec![0u8; 4096]);
-    loop {
-        let n = out.read(&mut buf).await?;
-        if n == 0 { break; }
-        carry.extend_from_slice(&buf[..n]);
-        let valid = match std::str::from_utf8(&carry) { Ok(s) => s.len(), Err(e) => e.valid_up_to() };
-        let text = String::from_utf8_lossy(&carry[..valid]).to_string();
-        carry.drain(..valid);
-        let show = red.feed(&text);
-        eprint!("{show}");
-        let _ = std::io::stderr().flush();
-    }
-    carry.iter_mut().for_each(|b| *b = 0);
-    eprintln!("{}", red.finish());
-    let status = child.wait().await?;
-    if !status.success() { bail!("`claude setup-token` stopped ({status}); nothing was kept"); }
-    red.token().ok_or_else(|| anyhow!("`claude setup-token` finished without printing a token this program could read; nothing was kept"))
-}
-
 /* ---------------------------------------------------------------- pavilion-node login */
 
 /// What `pavilion-node login` says now, before it does what `accounts add` does.
@@ -274,8 +173,8 @@ and the pavilion's vault holds API keys only. Signing in here as an account slot
 
 /// `pavilion-node login claude|codex [label]`: the same as `accounts add`, and says so. The label defaults to `personal`.
 pub fn login_args(args: &[String]) -> Result<Vec<String>> {
-    let provider = match args.first().map(String::as_str) { Some(p @ ("claude" | "codex" | "gemini")) => p.to_string(),
-        _ => bail!("usage: pavilion-node login claude|codex|gemini [label]   (the same as pavilion-node accounts add)") };
+    let provider = match args.first().map(String::as_str) { Some(p @ ("claude" | "codex")) => p.to_string(),
+        _ => bail!("usage: pavilion-node login claude|codex [label]   (the same as pavilion-node accounts add)") };
     Ok(vec!["add".into(), provider, args.get(1).cloned().unwrap_or_else(|| "personal".into())])
 }
 pub async fn login(args: &[String]) -> Result<()> {
@@ -287,7 +186,6 @@ pub async fn login(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const FAKE: &str = "sk-ant-oat01-Ab3_dE-fGhAb3_dE-fGhAb3_dE-fGhAb3_dE-fGhAb3_dE-fGhAb3_dE-fGh"; // made up here, never real
 
     #[test]
     fn a_machine_joins_only_over_https_or_to_itself() {
@@ -360,94 +258,9 @@ mod tests {
         assert!(pair_refusal(400, &json!({"error": "invalid_code"})).contains("doesn't exist"));
     }
 
-    fn run(chunks: &[&str]) -> (String, Option<String>) {
-        let mut r = Redactor::default();
-        let mut shown = String::new();
-        for c in chunks { shown.push_str(&r.feed(c)); }
-        shown.push_str(&r.finish());
-        (shown, r.token().map(|t| t.to_string()))
-    }
-
-    #[test]
-    fn a_token_wrapped_across_lines_is_joined_and_never_shown() {
-        let out = format!("\u{1b}[32m✓ Long-lived authentication token created successfully!\u{1b}[0m\n\nYour OAuth token (valid for 1 year):\n\n{}\n{}\n{}\n\nStore this token securely.\n",
-            &FAKE[..30], &FAKE[30..55], &FAKE[55..]);
-        let (shown, token) = run(&[&out]);
-        assert_eq!(token.as_deref(), Some(FAKE));
-        assert!(!shown.contains(&FAKE[13..30]) && !shown.contains(&FAKE[30..55]) && !shown.contains(&FAKE[55..]), "{shown}");
-        assert!(shown.contains(SLOT_PLACEHOLDER) && shown.contains("Store this token securely.") && shown.contains("created successfully"));
-        // A slot's sign-in says the token stays here, not that it went to the vault.
-        let mut slot = Redactor { placeholder: Some(SLOT_PLACEHOLDER), ..Redactor::default() };
-        let fake = format!("sk-ant-oat01-{}", "Zz9_yY-xXw".repeat(10)); // made up here; never a real token
-        let mut shown2 = slot.feed(&format!(" Your OAuth token (valid for 1 year):\n\n {fake}\n\n"));
-        shown2.push_str(&slot.finish());
-        assert!(shown2.contains(SLOT_PLACEHOLDER) && !shown2.contains("vault") && !shown2.contains(&fake), "{shown2}");
-        assert_eq!(slot.token().map(|t| t.to_string()), Some(fake));
-        assert!(!shown.contains('\u{1b}'));
-    }
-
-    #[test]
-    fn a_token_split_across_reads_and_said_twice_is_still_hidden() {
-        let out = format!("Visit https://claude.ai/oauth to sign in\nPaste code here if prompted > \n{FAKE}\n\nexport CLAUDE_CODE_OAUTH_TOKEN={FAKE}\n");
-        let pieces: Vec<String> = out.as_bytes().chunks(7).map(|c| String::from_utf8_lossy(c).to_string()).collect();
-        let refs: Vec<&str> = pieces.iter().map(String::as_str).collect();
-        let (shown, token) = run(&refs);
-        assert_eq!(token.as_deref(), Some(FAKE));
-        assert!(!shown.contains(&FAKE[12..]), "{shown}");
-        assert!(shown.contains("Paste code here if prompted >"), "a prompt without a newline is shown: {shown}");
-        assert!(shown.contains("export CLAUDE_CODE_OAUTH_TOKEN=[the token]"));
-    }
-
-    #[test]
-    fn no_token_means_nothing_to_send() {
-        let (shown, token) = run(&["Error: not signed in\n"]);
-        assert!(token.is_none());
-        assert!(shown.contains("not signed in"));
-        let (_, token) = run(&["sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789\n"]);
-        assert!(token.is_none(), "an API key is not a plan token");
-    }
-
     #[test]
     fn escapes_are_removed() {
         assert_eq!(strip_ansi("\u{1b}[1;32mok\u{1b}[0m\r"), "ok");
         assert_eq!(strip_ansi("a\u{1b}]8;;https://x\u{7}link\u{1b}]8;;\u{7}b"), "alinkb");
     }
-
-    /// `pavilion-node login` is `accounts add` now (21 Nov 2026): against a fake `claude` and a fake `codex` on PATH,
-    /// the sign-ins become slots kept on this machine — Codex's in the slot's own CODEX_HOME — and nothing goes anywhere:
-    /// there is no Gate in this test, and the vault is never asked. Nothing real is ever run.
-    #[cfg(unix)]
-    #[test]
-    fn login_keeps_the_plan_on_this_machine() {
-        use std::os::unix::fs::PermissionsExt;
-        let _g = crate::onboard::tests::ENV.lock().unwrap_or_else(|e| e.into_inner());
-        let bin = std::env::temp_dir().join(format!("pn-login-bin-{}", std::process::id()));
-        std::fs::create_dir_all(&bin).unwrap();
-        // A fake claude: prints the token wrapped over three lines, as a terminal shows it.
-        std::fs::write(bin.join("claude"), format!("#!/bin/sh\n[ \"$1\" = setup-token ] || exit 3\necho 'Your OAuth token (valid for 1 year):'\necho\necho '{}'\necho '{}'\necho '{}'\necho\necho 'Store this token securely.'\n", &FAKE[..30], &FAKE[30..60], &FAKE[60..])).unwrap();
-        // A fake codex: writes auth.json where CODEX_HOME says, and nowhere else.
-        std::fs::write(bin.join("codex"), "#!/bin/sh\n[ \"$1\" = login ] || exit 3\n[ -n \"$CODEX_HOME\" ] || exit 4\nprintf '{\"tokens\":{\"access_token\":\"a.b.c\",\"refresh_token\":\"r-fake\",\"account_id\":\"acct\"}}' > \"$CODEX_HOME/auth.json\"\necho \"$CODEX_HOME\" > \"$(dirname \"$0\")/codex-home-was\"\n").unwrap();
-        for f in ["claude", "codex"] { std::fs::set_permissions(bin.join(f), std::fs::Permissions::from_mode(0o755)).unwrap(); }
-        let path = std::env::var("PATH").unwrap_or_default();
-        std::env::set_var("PATH", format!("{}:{path}", bin.display()));
-        crate::accounts::tests::with_home(|| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
-            login(&["claude".to_string()]).await.unwrap();
-            login(&["codex".to_string(), "work".to_string()]).await.unwrap();
-            let r = crate::accounts::current();
-            let got: Vec<(String, String, String)> = r.as_array().unwrap().iter().map(|s| (s["harness"].as_str().unwrap().into(), s["label"].as_str().unwrap().into(), s["state"].as_str().unwrap().into())).collect();
-            assert_eq!(got, vec![("claude-code".into(), "personal".into(), "ready".into()), ("codex".into(), "work".into(), "ready".into())]);
-            assert!(!r.to_string().contains("sk-ant") && !r.to_string().contains("r-fake"));
-            let d = crate::accounts::door(r[0]["slot"].as_str().unwrap()).unwrap();
-            assert_eq!(d.token.as_str(), FAKE, "the token kept here, joined, exactly as printed");
-            let codex = r[1]["slot"].as_str().unwrap();
-            let was = std::fs::read_to_string(bin.join("codex-home-was")).unwrap();
-            assert!(was.contains("/slots/.new-") && !std::path::Path::new(was.trim()).exists(), "codex signed in into a fresh private folder of the slot's, never ~/.codex: {was}");
-            assert!(crate::slot_auth::codex_auth(&crate::accounts::home_of(codex)).is_file());
-        }));
-        std::env::set_var("PATH", path);
-        let _ = std::fs::remove_dir_all(&bin);
-    }
-
-    /// Tests that change the process's environment take turns.
-    pub static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
 }

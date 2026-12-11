@@ -5,7 +5,8 @@
 //!
 //! One thread with its own run loop receives the notices. "May I sleep?" is always answered yes at once, and a
 //! "will sleep" is acknowledged after at most half a second (the time to put one message on the socket), so the node
-//! never holds the Mac awake: macOS would otherwise wait up to 30 s for it. Other systems: nothing here; a machine
+//! never holds the Mac awake here: macOS would otherwise wait up to 30 s for it. Only the person at the Mac can choose to
+//! keep it awake (awake.rs: on mains power, never set by the pavilion). Other systems: nothing here; a machine
 //! that sleeps goes quiet and the pavilion marks it offline.
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 use serde_json::Value;

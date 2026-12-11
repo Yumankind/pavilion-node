@@ -1,87 +1,22 @@
-//! The three kinds of account slot (accounts.rs; docs/WORK-ROUTING.md §9, docs/MACHINES.md §6 Tier 3): which provider
-//! each reaches, the exact calls a job's broker may carry for it, how its sign-in is kept and refreshed on this machine,
-//! and what the job's VM is given in its place.
-//!
-//! | harness      | the person types        | kept on this machine                        | the broker reaches, and only this            |
-//! |--------------|-------------------------|---------------------------------------------|----------------------------------------------|
-//! | `claude-code`| `accounts add claude`   | the `claude setup-token` token (accounts.json) | api.anthropic.com: POST /v1/messages (+ count_tokens) |
-//! | `codex`      | `accounts add codex`    | `codex login`'s auth.json, in the slot's own CODEX_HOME | chatgpt.com: POST /backend-api/codex/responses, POST …/responses/compact, GET …/models |
-//! | `gemini-cli` | `accounts add gemini`   | the Gemini CLI's Google login (oauth_creds.json), in the slot's own GEMINI_CLI_HOME | cloudcode-pa.googleapis.com: POST /v1internal:{loadCodeAssist, listExperiments, generateContent, streamGenerateContent, countTokens, retrieveUserQuota, fetchAdminControls} |
-//!
-//! Where the endpoints come from (checked 21 Nov 2026, not guessed):
-//! - **Codex** (openai/codex at `rust-v0.153.4`, the version installed here): with a ChatGPT login the model client's
-//!   base is `https://chatgpt.com/backend-api/codex` (`model-provider-info/src/lib.rs` CHATGPT_CODEX_BASE_URL); a turn
-//!   opens a WebSocket to `{base}/responses` first and falls back to HTTP at once on a 426 (`core/src/client.rs`), then
-//!   `POST {base}/responses`, `POST {base}/responses/compact` and `GET {base}/models?client_version=…`
-//!   (`codex-api/src/endpoint/`). Auth is `Authorization: Bearer <tokens.access_token>` and `ChatGPT-Account-ID:
-//!   <tokens.account_id>` (`model-provider/src/bearer_auth_provider.rs`). The base is moved with the config key
-//!   `openai_base_url` (not `OPENAI_BASE_URL`, which this version does not read). Refresh: `POST
-//!   https://auth.openai.com/oauth/token` JSON `{client_id, grant_type: "refresh_token", refresh_token}`, client id
-//!   `app_EMoamEEZ73f0CkXaXp7hrann`, when the access token's `exp` is within 5 minutes (or `last_refresh` is 8 days old)
-//!   and on a 401 (`login/src/auth/manager.rs`); `CODEX_REFRESH_TOKEN_URL_OVERRIDE` moves it. Limits: HTTP 429 with
-//!   `{"error":{"type":"usage_limit_reached","resets_at":<epoch s>}}`, and `x-codex-primary-reset-at` (epoch s)
-//!   headers (`codex-api/src/rate_limits.rs`, `api_bridge.rs`).
-//! - **Gemini CLI** (the bundle of @google/gemini-cli 0.54.4 installed here): with "Login with Google" it calls
-//!   `${CODE_ASSIST_ENDPOINT ?? "https://cloudcode-pa.googleapis.com"}/${CODE_ASSIST_API_VERSION || "v1internal"}:<method>`
-//!   (`CodeAssistServer.getMethodUrl`); `GOOGLE_GENAI_USE_GCA=true` with `GOOGLE_CLOUD_ACCESS_TOKEN` gives it an access
-//!   token and no refresh token, so it never refreshes; credentials live in `$GEMINI_CLI_HOME/.gemini/oauth_creds.json`
-//!   (`Storage.getOAuthCredsPath`). `listExperiments` failing is not caught at start-up, so it is allowed;
-//!   `recordCodeAssistMetrics` failing is caught, so it is refused, as are `onboardUser` and the user-setting calls.
-//!   An account's first-run setup (`onboardUser`) stays refused in jobs (decided 21 Nov 2026): it happens once, when the
-//!   person signs in with `accounts add gemini` on the host and the CLI runs in full.
-//!   Refresh is Google's installed-app flow: `POST https://oauth2.googleapis.com/token` (form: client_id, client_secret,
-//!   refresh_token, grant_type) with the CLI's own client, read from the installed CLI when the slot is added.
-//!   Limits: HTTP 429 `RESOURCE_EXHAUSTED`, with a `google.rpc.RetryInfo` `retryDelay` when Google says one.
-//!
-//! The VM never holds a credential: placeholders only. Refreshing happens here, on the host, in this module — never in
-//! the VM. A Codex job's VM is pointed at the broker for its token refresh too, and the broker answers it with
-//! placeholders after refreshing the real token here.
-use anyhow::{anyhow, bail, Result};
-use base64::{engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD}, Engine};
-use serde_json::{json, Value};
+//! The providers a person's own API key on this computer reaches (accounts.rs, WORK-ROUTING §21b): the exact calls a job's
+//! broker may carry for each, and what a 429 says. A subscription's login is never here: it lives in its own VM, where the
+//! provider's own tool uses it (plan_box.rs, docs/SUBSCRIPTIONS.md).
+use serde_json::Value;
 use std::path::{Path, PathBuf};
-use zeroize::Zeroizing;
 
-/// One provider a slot reaches: the harness the pavilion routes on, the name in the broker's egress form, the one host.
+/// One provider a slot reaches: the harness the pavilion routes on, the name in the broker's egress form.
 #[derive(Debug, PartialEq)]
-pub struct Provider { pub harness: &'static str, pub secret: &'static str, pub host: &'static str, pub upstream: &'static str, pub name: &'static str, pub cli: &'static str }
-pub const CLAUDE: Provider = Provider { harness: "claude-code", secret: "CLAUDE_SLOT", host: "api.anthropic.com", upstream: "https://api.anthropic.com", name: "Claude", cli: "claude" };
-pub const CODEX: Provider = Provider { harness: "codex", secret: "CODEX_SLOT", host: "chatgpt.com", upstream: "https://chatgpt.com", name: "Codex", cli: "codex" };
-pub const GEMINI: Provider = Provider { harness: "gemini-cli", secret: "GEMINI_SLOT", host: "cloudcode-pa.googleapis.com", upstream: "https://cloudcode-pa.googleapis.com", name: "Gemini", cli: "gemini" };
-pub const PROVIDERS: [&Provider; 3] = [&CLAUDE, &CODEX, &GEMINI];
+pub struct Provider { pub harness: &'static str, pub secret: &'static str, pub name: &'static str, pub cli: &'static str }
+pub const CLAUDE: Provider = Provider { harness: "claude-code", secret: "CLAUDE_SLOT", name: "Claude", cli: "claude" };
+pub const CODEX: Provider = Provider { harness: "codex", secret: "CODEX_SLOT", name: "Codex", cli: "codex" };
+pub const GEMINI: Provider = Provider { harness: "gemini-cli", secret: "GEMINI_SLOT", name: "Gemini", cli: "gemini" };
+/// A subscription only (plan_box.rs): no key slot, so no call ever carries this name.
+pub const GROK: Provider = Provider { harness: "grok", secret: "GROK_SLOT", name: "Grok", cli: "grok" };
+/// Pi (earendil-works/pi) has no plan login: it runs only on a general key (`General`), so it has no host of its own.
+pub const PI: Provider = Provider { harness: "pi", secret: "PI_SLOT", name: "Pi", cli: "pi" };
+pub const PROVIDERS: [&Provider; 5] = [&CLAUDE, &CODEX, &GEMINI, &GROK, &PI];
 pub fn by_secret(s: &str) -> Option<&'static Provider> { PROVIDERS.into_iter().find(|p| p.secret == s) }
 pub fn by_harness(h: &str) -> Option<&'static Provider> { PROVIDERS.into_iter().find(|p| p.harness == h) }
-
-/// Codex's own token endpoint, which a Codex job's VM is pointed at through the broker (`CODEX_REFRESH_TOKEN_URL_OVERRIDE`):
-/// the broker refreshes here, on the host, and answers with placeholders.
-pub const CODEX_AUTH_HOST: &str = "auth.openai.com";
-pub const CODEX_TOKEN_PATH: &str = "/oauth/token";
-const CODEX_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
-const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
-const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
-/// Refresh when the access token has less than this left (Codex's own rule; Google's tokens last an hour).
-pub const REFRESH_BEFORE_MS: u64 = 5 * 60_000;
-const CODEX_STALE_MS: u64 = 8 * 86_400_000;
-
-/// The calls a slot's token may go on: these and nothing else. `path` has no query.
-pub fn allowed(harness: &str, method: &str, path: &str) -> bool {
-    match harness {
-        "claude-code" => method == "POST" && ["/v1/messages", "/v1/messages/count_tokens"].contains(&path),
-        "codex" => (method == "POST" && ["/backend-api/codex/responses", "/backend-api/codex/responses/compact"].contains(&path))
-            || (method == "GET" && path == "/backend-api/codex/models"),
-        "gemini-cli" => method == "POST" && path.strip_prefix("/v1internal:").is_some_and(|m|
-            ["loadCodeAssist", "listExperiments", "generateContent", "streamGenerateContent", "countTokens", "retrieveUserQuota", "fetchAdminControls"].contains(&m)),
-        _ => false,
-    }
-}
-/// What the refusal says each provider carries.
-pub fn allowed_words(harness: &str) -> &'static str {
-    match harness {
-        "codex" => "the Codex model API only (POST /backend-api/codex/responses, …/responses/compact, GET …/models)",
-        "gemini-cli" => "the Gemini CLI's model calls only (POST /v1internal:generateContent and the few calls it needs to start)",
-        _ => "the model API only (POST /v1/messages)",
-    }
-}
 
 /* ---------------------------------------------------------------- a person's own API key as a slot */
 
@@ -96,7 +31,7 @@ pub fn harness_of_vendor(v: &str) -> Option<&'static str> {
     match v { "anthropic" | "claude" | "claude-code" => Some("claude-code"), "openai" | "codex" => Some("codex"), "google" | "gemini" | "gemini-cli" => Some("gemini-cli"), _ => None }
 }
 /// The vendor whose key a harness takes, in words: "Anthropic", "OpenAI", "Google".
-pub fn vendor_name(harness: &str) -> &'static str { match harness { "codex" => "OpenAI", "gemini-cli" => "Google", _ => "Anthropic" } }
+pub fn vendor_name(harness: &str) -> &'static str { match harness { "codex" => "OpenAI", "gemini-cli" => "Google", "grok" => "xAI", _ => "Anthropic" } }
 /// The calls an API key may go on, on its API host: the model calls each CLI makes, and nothing else — never key
 /// management, files, batches, fine-tuning, billing or another model family's endpoints. `path` has no query.
 ///   Claude Code with ANTHROPIC_API_KEY: POST /v1/messages (+ count_tokens).
@@ -138,25 +73,146 @@ pub fn key_shape(harness: &str, key: &str) -> std::result::Result<(), String> {
     }
 }
 
-/* ---------------------------------------------------------------- the slot's own folder */
+/* ---------------------------------------------------------------- a general key: OpenRouter, Overblast, any compatible API */
 
-/// A slot's private folder (0700): CODEX_HOME for a Codex slot, GEMINI_CLI_HOME for a Gemini one. Never the person's own
-/// ~/.codex or ~/.gemini.
-pub fn home(base: &Path, slot: &str) -> PathBuf { base.join("slots").join(slot) }
-pub fn codex_auth(home: &Path) -> PathBuf { home.join("auth.json") }
-pub fn gemini_creds(home: &Path) -> PathBuf { home.join(".gemini").join("oauth_creds.json") }
-pub fn gemini_client(home: &Path) -> PathBuf { home.join("client.json") }
-/// Whether the sign-in's files are there.
-pub fn signed_in(harness: &str, home: &Path) -> bool {
-    match harness { "codex" => codex_auth(home).is_file(), "gemini-cli" => gemini_creds(home).is_file() && gemini_client(home).is_file(), _ => false }
+/// A key for a service that serves many models (decided 2 Dec 2026): the person picks which harness runs on it — Pi by
+/// default, or Claude Code or Codex where the service speaks their API — and the one model it uses. The broker sends it
+/// to that service's host only, on the model calls of the one API the harness speaks, in `Authorization: Bearer` (and
+/// `x-api-key` for the Messages API). Sponsored Tokens is never one: its answers carry a footer that must stay, so it is
+/// for chat on the web only.
+pub struct General { pub id: &'static str, pub name: &'static str, pub base: &'static str, pub prefixes: &'static [&'static str], pub apis: &'static [&'static str] }
+pub const OPENROUTER: General = General { id: "openrouter", name: "OpenRouter", base: "https://openrouter.ai/api", prefixes: &["sk-or-"], apis: &["chat", "messages", "responses"] };
+pub const OVERBLAST: General = General { id: "overblast", name: "Overblast", base: "https://ai.overblast.app", prefixes: &["ob_live_", "ob_test_"], apis: &["chat", "messages", "responses"] };
+/// `custom`: any service with an OpenAI- or Anthropic-compatible API, at the https address the person gives.
+pub const CUSTOM: General = General { id: "custom", name: "Custom", base: "", prefixes: &[], apis: &["chat", "messages", "responses"] };
+pub const GENERALS: [&General; 3] = [&OPENROUTER, &OVERBLAST, &CUSTOM];
+pub fn general(id: &str) -> Option<&'static General> { GENERALS.into_iter().find(|g| g.id == id) }
+/// The harnesses a general key may run: Pi (any of the three APIs), Claude Code (Messages), Codex (Responses).
+pub const GENERAL_HARNESSES: [&str; 3] = ["pi", "claude-code", "codex"];
+/// The API a harness speaks on a general key; Pi speaks the one the person chose (Chat Completions by default).
+pub fn api_for(harness: &str, chosen: Option<&str>) -> std::result::Result<&'static str, String> {
+    match harness {
+        "claude-code" => Ok("messages"),
+        "codex" => Ok("responses"),
+        "pi" => match chosen.unwrap_or("chat") { "chat" => Ok("chat"), "messages" => Ok("messages"), "responses" => Ok("responses"), a => Err(format!("the API is chat, messages or responses, not {a:?}")) },
+        "gemini-cli" => Err("the Gemini CLI speaks Google's API only; use Pi, Claude Code or Codex with this key".into()),
+        h => Err(format!("unknown harness {h:?}: pi, claude-code or codex")),
+    }
 }
-pub fn make_private_dir(d: &Path) -> Result<()> {
-    #[cfg(unix)]
-    { use std::os::unix::fs::DirBuilderExt; std::fs::DirBuilder::new().recursive(true).mode(0o700).create(d)?; use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700))?; }
-    #[cfg(not(unix))]
-    std::fs::create_dir_all(d)?;
+/// Pi's name for an API in its models.json.
+pub fn pi_api(api: &str) -> &'static str { match api { "messages" => "anthropic-messages", "responses" => "openai-responses", _ => "openai-completions" } }
+
+/// A custom service's address: `https://<public host name>[/<path>]`, no port, user, query or fragment; a trailing `/v1`
+/// is dropped (the harness adds it). Returns the host and the path before `/v1` ("" or "/api"). Never a local or private
+/// name, never an IP address: this key leaves only for the service the person named.
+pub fn base_parts(url: &str) -> std::result::Result<(String, String), String> {
+    let rest = url.trim().strip_prefix("https://").ok_or("the address starts with https://")?;
+    let (host, path) = match rest.find('/') { Some(i) => (&rest[..i], &rest[i..]), None => (rest, "") };
+    let host = host.to_ascii_lowercase();
+    let label_ok = |l: &str| !l.is_empty() && l.len() <= 63 && !l.starts_with('-') && !l.ends_with('-') && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if host.len() > 253 || !host.contains('.') || !host.split('.').all(label_ok) { return Err("the address needs a host name like api.example.com, with no port or user".into()); }
+    // A last part that starts with a digit (`127.1`, `10.0.0.0x1`) is read as an IP address; no public name ends so.
+    if host.split('.').next_back().is_some_and(|t| t.starts_with(|c: char| c.is_ascii_digit())) { return Err("give the service's host name, not an IP address".into()); }
+    if ["localhost", "local", "internal", "lan", "home", "arpa", "test", "invalid", "example"].iter().any(|t| host == *t || host.ends_with(&format!(".{t}"))) {
+        return Err("the address must be a public service, not a local or private name".into());
+    }
+    let path = path.trim_end_matches('/');
+    let path = path.strip_suffix("/v1").unwrap_or(path);
+    if path.len() > 100 || !path.split('/').skip(1).all(|seg| !seg.is_empty() && seg != "." && seg != ".." && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))) {
+        return Err("the address's path can hold only letters, digits and - . _ ~".into());
+    }
+    Ok((host, path.to_string()))
+}
+/// A client for a custom service: its name is looked up here at every connection and refused when any answer is this
+/// computer, its network or otherwise not a public address, and the connection goes to the addresses that were checked. No
+/// redirect is followed. Straight out, never through a company proxy, which would look the name up itself
+/// (`through_proxy`).
+pub fn public_client() -> reqwest::Result<reqwest::Client> {
+    struct Public;
+    impl reqwest::dns::Resolve for Public {
+        fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+            Box::pin(async move {
+                let found: Vec<std::net::SocketAddr> = tokio::net::lookup_host((name.as_str(), 443)).await?.collect();
+                let ips: Vec<std::net::IpAddr> = found.iter().map(|a| a.ip()).collect();
+                if !all_public(&ips) { return Err("its address isn't a public one".into()); }
+                Ok(Box::new(found.into_iter()) as reqwest::dns::Addrs)
+            })
+        }
+    }
+    crate::tls::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).connect_timeout(std::time::Duration::from_secs(20)).dns_resolver(std::sync::Arc::new(Public)).build()
+}
+/// Whether there is at least one address and every one is public: not local (sims.rs `answers_local`), not this computer's
+/// own, not multicast, reserved or an IPv4 address wrapped in 6to4 or Teredo.
+pub fn all_public(ips: &[std::net::IpAddr]) -> bool {
+    use std::net::IpAddr;
+    let odd = |ip: &IpAddr| match ip {
+        IpAddr::V4(a) => { let o = a.octets(); a.is_multicast() || o[0] >= 240 || o[..3] == [192, 0, 0] }
+        IpAddr::V6(a) => { let s = a.segments(); a.is_multicast() || s[0] == 0x2002 || (s[0] == 0x2001 && s[1] == 0) || a.to_ipv4_mapped().is_some() }
+    };
+    let own = crate::sandbox::own_ips();
+    !ips.is_empty() && !crate::sims::answers_local(ips) && !ips.iter().any(|ip| odd(ip) || own.contains(ip))
+}
+/// Whether this computer reaches `host` through a company proxy: a custom service's address can't be checked there, so its
+/// key doesn't go.
+pub fn through_proxy(host: &str) -> bool { crate::proxy::conf().for_target(true, host).is_some() }
+pub const THROUGH_PROXY: &str = "a custom service can't be used through this network's web proxy: its address can't be checked from here";
+/// The calls a general key may go on, below its base path: the model calls of its one API, nothing else.
+pub fn general_allowed(api: &str, base_path: &str, method: &str, path: &str) -> bool {
+    let Some(rest) = path.strip_prefix(base_path) else { return false };
+    match api {
+        "messages" => method == "POST" && ["/v1/messages", "/v1/messages/count_tokens"].contains(&rest),
+        "responses" => (method == "POST" && ["/v1/responses", "/v1/responses/compact"].contains(&rest)) || (method == "GET" && rest == "/v1/models"),
+        "chat" => (method == "POST" && rest == "/v1/chat/completions") || (method == "GET" && rest == "/v1/models"),
+        _ => false,
+    }
+}
+pub fn general_words(api: &str) -> &'static str {
+    match api {
+        "messages" => "the Messages API only (POST /v1/messages)",
+        "responses" => "the Responses API only (POST /v1/responses, GET /v1/models)",
+        _ => "the Chat Completions API only (POST /v1/chat/completions, GET /v1/models)",
+    }
+}
+/// A general key's shape: printable, no spaces, and the service's own prefix where it has one.
+pub fn general_key_shape(g: &General, key: &str) -> std::result::Result<(), String> {
+    if !(8..=512).contains(&key.len()) || !key.bytes().all(|b| b.is_ascii_graphic()) { return Err(format!("that doesn't look like an {} API key", g.name)); }
+    if key.starts_with("sk-ant-oat") { return Err("that is a Claude plan token, not an API key".into()); }
+    if !g.prefixes.is_empty() && !g.prefixes.iter().any(|p| key.starts_with(p)) { return Err(format!("an {} key starts with {}", g.name, g.prefixes.join(" or "))); }
     Ok(())
 }
+/// A model name for a general key: what the service calls it, like anthropic/claude-sonnet-4.5 or gpt-5.
+pub fn general_model_ok(m: &str) -> bool { !m.is_empty() && m.len() <= 128 && !m.starts_with('-') && !m.split(':').skip(1).any(|x| x.eq_ignore_ascii_case("online")) && m.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._:/@".contains(&b)) }
+
+/* ---------------------------------------------------------------- a service key: Prson */
+
+/// A key for a service a job's code calls (not a model): kept here, added by the broker on that service's host only, and
+/// only for this person's own work on this machine (a job on one of its slots). Prson's org API keys (decided 2 Dec 2026).
+pub struct Service { pub id: &'static str, pub name: &'static str, pub host: &'static str, pub secret: &'static str, pub prefixes: &'static [&'static str], pub env_url: &'static str, pub env_key: &'static str, pub placeholder: &'static str }
+pub const PRSON: Service = Service { id: "prson", name: "Prson", host: "api.prson.net", secret: "PRSON_KEY", prefixes: &["prs_live_", "prs_test_", "prs_sandbox_"],
+    env_url: "PRSON_API_URL", env_key: "PRSON_API_KEY", placeholder: "prs_live_pavilion_placeholder" };
+pub const SERVICES: [&Service; 1] = [&PRSON];
+pub fn service(id: &str) -> Option<&'static Service> { SERVICES.into_iter().find(|s| s.id == id) }
+pub fn service_by_secret(secret: &str) -> Option<&'static Service> { SERVICES.into_iter().find(|s| s.secret == secret) }
+/// Whether a Prson key may go on this path: a list of what a person's own work does there (tasks, verifications and what
+/// they are made from), read from Prson's API on 8 Dec 2026. Never `/mcp`: its tools also manage webhooks and top-ups.
+/// Only plain paths: an encoded, doubled or dotted part could be read otherwise at the service.
+pub fn service_path_ok(path: &str) -> bool {
+    const BELOW: [&str; 5] = ["/v1/tasks", "/v1/verifications", "/v1/coverage", "/v1/recipes", "/v1/places"];
+    const ONLY: [&str; 4] = ["/v1/notify", "/v1/catalog", "/v1/config", "/v1/company/public-key"];
+    if !path.bytes().all(|b| b.is_ascii_alphanumeric() || b"/-._~:@".contains(&b)) || path.split('/').skip(1).any(|x| x.is_empty() || x.chars().all(|c| c == '.')) { return false; }
+    ONLY.contains(&path) || BELOW.iter().any(|b| path.strip_prefix(b).is_some_and(|r| r.is_empty() || r.starts_with('/')))
+}
+pub fn service_key_shape(s: &Service, key: &str) -> std::result::Result<(), String> {
+    if !(16..=256).contains(&key.len()) || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') || !s.prefixes.iter().any(|p| key.starts_with(p)) {
+        return Err(format!("a {} key starts with {}", s.name, s.prefixes.join(", ")));
+    }
+    Ok(())
+}
+
+/* ---------------------------------------------------------------- the slot's own folder */
+
+/// Where 0.4.0 and before kept a plan's sign-in: only deleted now (accounts.rs `drop_old_logins`).
+pub fn home(base: &Path, slot: &str) -> PathBuf { base.join("slots").join(slot) }
 /// Removes a slot's folder, each file overwritten first. Links are removed, never followed (audit of 7 Dec 2026): a
 /// vendor's CLI may keep links to its own program in there, and what they point at isn't the slot's. The same for a
 /// file with a second name somewhere else (a hard link), and for anything that isn't a plain file (a pipe would hang).
@@ -181,69 +237,6 @@ pub fn scrub(d: &Path) {
     let _ = std::fs::remove_dir_all(d);
 }
 
-/// What a sign-in left: checked before the slot is kept. A Codex slot is a ChatGPT plan login (an API key belongs in the
-/// pavilion's vault); a Gemini slot is a Google login with a refresh token.
-pub fn check_signed_in(harness: &str, home: &Path) -> Result<()> {
-    match harness {
-        "codex" => {
-            let v = read_json(&codex_auth(home)).map_err(|_| anyhow!("`codex login` finished without writing auth.json here; nothing was kept"))?;
-            if v["OPENAI_API_KEY"].as_str().is_some_and(|k| !k.is_empty()) || v["auth_mode"].as_str().is_some_and(|m| m.eq_ignore_ascii_case("apikey")) {
-                bail!("that was an API-key login: a slot is your ChatGPT plan's own sign-in. An API key goes in the pavilion's vault instead (Settings › Model accounts); nothing was kept");
-            }
-            if v["tokens"]["refresh_token"].as_str().unwrap_or("").is_empty() || v["tokens"]["access_token"].as_str().unwrap_or("").is_empty() {
-                bail!("`codex login` left no ChatGPT sign-in here; nothing was kept");
-            }
-            Ok(())
-        }
-        "gemini-cli" => {
-            let v = read_json(&gemini_creds(home)).map_err(|_| anyhow!("the Gemini CLI finished without a Google sign-in here (no oauth_creds.json); choose \"Login with Google\" and sign in, then /quit. Nothing was kept"))?;
-            if v["refresh_token"].as_str().unwrap_or("").is_empty() { bail!("the Gemini CLI's sign-in has no refresh token; nothing was kept"); }
-            if !gemini_client(home).is_file() { bail!("the Gemini CLI's sign-in client wasn't read; nothing was kept"); }
-            Ok(())
-        }
-        _ => bail!("{harness} keeps its token in accounts.json"),
-    }
-}
-
-/// The Gemini CLI's own OAuth client (an installed-app client: Google's flow needs it to refresh), read from the CLI
-/// installed on this machine, so it is the same one that signed in. Kept in the slot's folder.
-pub fn find_gemini_client() -> Result<(String, String)> {
-    if let (Ok(i), Ok(s)) = (std::env::var("PAVILION_GEMINI_CLIENT_ID"), std::env::var("PAVILION_GEMINI_CLIENT_SECRET")) { return Ok((i, s)); }
-    let exe = std::env::var("PATH").unwrap_or_default().split(':').map(|d| Path::new(d).join("gemini")).find(|p| p.exists())
-        .ok_or_else(|| anyhow!("the Gemini CLI isn't installed on this machine (npm install -g @google/gemini-cli)"))?;
-    let real = std::fs::canonicalize(&exe)?;
-    let bundle = real.parent().ok_or_else(|| anyhow!("can't find the Gemini CLI's files"))?;
-    for e in std::fs::read_dir(bundle)?.flatten() {
-        let p = e.path();
-        if p.extension().and_then(|x| x.to_str()) != Some("js") { continue; }
-        let Ok(text) = std::fs::read_to_string(&p) else { continue };
-        let pick = |k: &str| text.find(k).and_then(|i| { let r = &text[i + k.len()..]; r.find('"').map(|j| r[..j].to_string()) });
-        if let (Some(id), Some(secret)) = (pick("OAUTH_CLIENT_ID = \""), pick("OAUTH_CLIENT_SECRET = \"")) {
-            if id.ends_with(".apps.googleusercontent.com") && !secret.is_empty() { return Ok((id, secret)); }
-        }
-    }
-    bail!("couldn't read the Gemini CLI's sign-in client from {}; update the Gemini CLI and try again", bundle.display())
-}
-
-fn read_json(p: &Path) -> Result<Value> { Ok(serde_json::from_slice(&Zeroizing::new(std::fs::read(p)?))?) }
-fn write_json(p: &Path, v: &Value) -> Result<()> {
-    if let Some(d) = p.parent() { make_private_dir(d)?; }
-    crate::state::write_private(&p.to_path_buf(), &Zeroizing::new(serde_json::to_vec_pretty(v)?))
-}
-
-/* ---------------------------------------------------------------- the current token, refreshed here */
-
-/// What the broker adds to a call: the bearer token and, for Codex, the account id header.
-pub struct Cred { pub bearer: Zeroizing<String>, pub account: Option<String> }
-#[derive(Debug)]
-pub enum AuthErr { SignedOut(String), Other(String) }
-
-/// A JWT's `exp`, in ms (the signature is not ours to check: it is our own token, read from our own file).
-pub fn jwt_exp_ms(jwt: &str) -> Option<u64> {
-    let p = jwt.split('.').nth(1)?;
-    let bytes = URL_SAFE_NO_PAD.decode(p.trim_end_matches('=')).ok()?;
-    serde_json::from_slice::<Value>(&bytes).ok()?["exp"].as_u64().map(|s| s * 1000)
-}
 /// ISO 8601 / RFC 3339 in UTC to the second, as Codex writes `last_refresh`.
 pub fn rfc3339(ms: u64) -> String { format!("{}:{:02}Z", crate::accounts::iso(ms), ms / 1000 % 60) }
 pub(crate) fn rfc3339_ms(s: &str) -> Option<u64> {
@@ -256,110 +249,6 @@ pub(crate) fn rfc3339_ms(s: &str) -> Option<u64> {
     let days = era * 146_097 + doe - 719_468;
     u64::try_from(((days * 86_400) + h * 3600 + mi * 60 + se) * 1000).ok()
 }
-
-/// Test-only: where the refresh calls go (a stand-in), never the real endpoints.
-#[cfg(test)]
-pub(crate) static TEST_TOKEN_URL: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-fn token_url(real: &str) -> String {
-    #[cfg(test)]
-    if let Some(u) = TEST_TOKEN_URL.lock().unwrap_or_else(|e| e.into_inner()).clone() { return u; }
-    real.to_string()
-}
-/// One refresh at a time on this machine: two jobs' brokers never spend one refresh token twice.
-static REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-fn now_ms() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0) }
-
-/// The slot's current credential, refreshed here first when it is near its end (or `force`, after a 401). A refused
-/// refresh (400/401: the sign-in was revoked or expired) is `SignedOut`: the person signs in again on this machine.
-pub async fn credential(harness: &str, home: &Path, force: bool) -> Result<Cred, AuthErr> {
-    let _one = REFRESH.lock().await;
-    let http = crate::tls::builder().redirect(reqwest::redirect::Policy::none()).timeout(std::time::Duration::from_secs(30)).build().map_err(|e| AuthErr::Other(e.to_string()))?;
-    let now = now_ms();
-    match harness {
-        "codex" => {
-            let p = codex_auth(home);
-            let mut v = read_json(&p).map_err(|_| AuthErr::SignedOut("this Codex slot's sign-in isn't on this machine".into()))?;
-            let access = v["tokens"]["access_token"].as_str().unwrap_or("").to_string();
-            let due = force || match jwt_exp_ms(&access) {
-                Some(exp) => exp <= now + REFRESH_BEFORE_MS,
-                None => v["last_refresh"].as_str().and_then(rfc3339_ms).map_or(true, |t| now.saturating_sub(t) > CODEX_STALE_MS),
-            };
-            if due {
-                let rt = Zeroizing::new(v["tokens"]["refresh_token"].as_str().unwrap_or("").to_string());
-                if rt.is_empty() { return Err(AuthErr::SignedOut("this Codex slot has no refresh token".into())); }
-                let r = http.post(token_url(CODEX_TOKEN_URL)).json(&json!({ "client_id": CODEX_CLIENT_ID, "grant_type": "refresh_token", "refresh_token": rt.as_str() }))
-                    .send().await.map_err(|e| AuthErr::Other(format!("couldn't reach OpenAI to refresh: {}", e.without_url())))?;
-                let st = r.status().as_u16();
-                if st == 400 || st == 401 { return Err(AuthErr::SignedOut(format!("OpenAI refused this Codex slot's refresh ({st}): sign in again on this machine"))); }
-                if st != 200 { return Err(AuthErr::Other(format!("OpenAI's refresh answered {st}"))); }
-                let n: Value = r.json().await.map_err(|_| AuthErr::Other("OpenAI's refresh answer wasn't JSON".into()))?;
-                for k in ["id_token", "access_token", "refresh_token"] { if let Some(t) = n[k].as_str().filter(|t| !t.is_empty()) { v["tokens"][k] = json!(t); } }
-                v["last_refresh"] = json!(rfc3339(now));
-                write_json(&p, &v).map_err(|e| AuthErr::Other(e.to_string()))?;
-            }
-            let bearer = Zeroizing::new(v["tokens"]["access_token"].as_str().unwrap_or("").to_string());
-            if bearer.is_empty() { return Err(AuthErr::SignedOut("this Codex slot has no access token".into())); }
-            Ok(Cred { bearer, account: v["tokens"]["account_id"].as_str().map(String::from) })
-        }
-        "gemini-cli" => {
-            let p = gemini_creds(home);
-            let mut v = read_json(&p).map_err(|_| AuthErr::SignedOut("this Gemini slot's sign-in isn't on this machine".into()))?;
-            let due = force || v["access_token"].as_str().unwrap_or("").is_empty() || v["expiry_date"].as_u64().map_or(true, |e| e <= now + REFRESH_BEFORE_MS);
-            if due {
-                let c = read_json(&gemini_client(home)).map_err(|_| AuthErr::SignedOut("this Gemini slot has no sign-in client; add it again".into()))?;
-                let rt = Zeroizing::new(v["refresh_token"].as_str().unwrap_or("").to_string());
-                if rt.is_empty() { return Err(AuthErr::SignedOut("this Gemini slot has no refresh token".into())); }
-                let form = [("client_id", c["client_id"].as_str().unwrap_or("")), ("client_secret", c["client_secret"].as_str().unwrap_or("")), ("refresh_token", rt.as_str()), ("grant_type", "refresh_token")];
-                let body = form.iter().map(|(k, v)| format!("{k}={}", urlenc(v))).collect::<Vec<_>>().join("&");
-                let r = http.post(token_url(GOOGLE_TOKEN_URL)).header("content-type", "application/x-www-form-urlencoded").body(body)
-                    .send().await.map_err(|e| AuthErr::Other(format!("couldn't reach Google to refresh: {}", e.without_url())))?;
-                let st = r.status().as_u16();
-                if st == 400 || st == 401 { return Err(AuthErr::SignedOut(format!("Google refused this Gemini slot's refresh ({st}): sign in again on this machine"))); }
-                if st != 200 { return Err(AuthErr::Other(format!("Google's refresh answered {st}"))); }
-                let n: Value = r.json().await.map_err(|_| AuthErr::Other("Google's refresh answer wasn't JSON".into()))?;
-                let Some(at) = n["access_token"].as_str().filter(|t| !t.is_empty()) else { return Err(AuthErr::Other("Google's refresh gave no access token".into())) };
-                v["access_token"] = json!(at);
-                v["expiry_date"] = json!(now + n["expires_in"].as_u64().unwrap_or(3600) * 1000);
-                for k in ["id_token", "scope", "token_type"] { if let Some(t) = n[k].as_str() { v[k] = json!(t); } }
-                if let Some(t) = n["refresh_token"].as_str().filter(|t| !t.is_empty()) { v["refresh_token"] = json!(t); }
-                write_json(&p, &v).map_err(|e| AuthErr::Other(e.to_string()))?;
-            }
-            Ok(Cred { bearer: Zeroizing::new(v["access_token"].as_str().unwrap_or("").to_string()), account: None })
-        }
-        h => Err(AuthErr::Other(format!("{h} slots keep a token, not a sign-in folder"))),
-    }
-}
-fn urlenc(s: &str) -> String {
-    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
-}
-
-/* ---------------------------------------------------------------- what the VM gets instead */
-
-/// The same placeholder for every Codex job: not a credential, never accepted anywhere.
-pub const CODEX_PLACEHOLDER: &str = "pavilion-placeholder";
-/// An unsigned stand-in token with the claims Codex reads (it decodes, never verifies): a `pro` plan, so Codex asks for
-/// no business config, and an `exp` far away, so it never tries to refresh by itself.
-fn fake_jwt(payload: Value) -> String {
-    format!("{}.{}.cGxhY2Vob2xkZXI", URL_SAFE_NO_PAD.encode(br#"{"alg":"none","typ":"JWT"}"#), URL_SAFE_NO_PAD.encode(payload.to_string()))
-}
-pub fn codex_placeholder_tokens() -> Value {
-    json!({
-        "id_token": fake_jwt(json!({ "email": "agent@cloudpavilion.invalid", "https://api.openai.com/auth": { "chatgpt_plan_type": "pro", "chatgpt_account_id": CODEX_PLACEHOLDER } })),
-        "access_token": fake_jwt(json!({ "exp": 4_102_444_800u64 })),
-        "refresh_token": CODEX_PLACEHOLDER,
-    })
-}
-/// The VM's `$CODEX_HOME/auth.json`: a ChatGPT login made of placeholders. Base64 for the job's environment.
-pub fn codex_placeholder_auth_b64(now: u64) -> String {
-    let mut t = codex_placeholder_tokens();
-    t["account_id"] = json!(CODEX_PLACEHOLDER);
-    STANDARD.encode(json!({ "auth_mode": "chatgpt", "OPENAI_API_KEY": null, "tokens": t, "last_refresh": rfc3339(now) }).to_string())
-}
-/// What the broker answers a Codex VM's refresh with, after refreshing the real token here.
-pub fn codex_placeholder_refresh() -> Value { codex_placeholder_tokens() }
-/// The Gemini CLI's access token in the VM.
-pub const GEMINI_PLACEHOLDER: &str = "ya29.pavilion-placeholder";
 
 /* ---------------------------------------------------------------- limits the provider stated in its answer */
 
@@ -380,10 +269,6 @@ pub fn limit_until(harness: &str, body: &[u8], now: u64) -> Option<u64> {
         _ => None,
     }
 }
-
-/// A stand-in token with this `exp`, for tests.
-#[cfg(test)]
-pub(crate) fn tests_jwt(exp_s: u64) -> String { fake_jwt(json!({ "exp": exp_s })) }
 
 #[cfg(test)]
 mod tests {
@@ -433,39 +318,6 @@ mod tests {
         assert!(key_shape("codex", "sk-short").is_err());
     }
 
-    /// The swap's allowlists: each provider's exact calls; nothing else, and never another provider's.
-    #[test]
-    fn each_slot_reaches_its_own_calls_only() {
-        assert!(allowed("claude-code", "POST", "/v1/messages") && allowed("claude-code", "POST", "/v1/messages/count_tokens"));
-        assert!(!allowed("claude-code", "GET", "/v1/messages") && !allowed("claude-code", "POST", "/api/oauth/profile"));
-        assert!(allowed("codex", "POST", "/backend-api/codex/responses") && allowed("codex", "POST", "/backend-api/codex/responses/compact") && allowed("codex", "GET", "/backend-api/codex/models"));
-        for (m, p) in [("GET", "/backend-api/codex/responses"), ("POST", "/backend-api/wham/usage"), ("GET", "/backend-api/wham/config/bundle"), ("POST", "/backend-api/codex/models"),
-            ("POST", "/v1/messages"), ("POST", "/backend-api/codex/responses/../../accounts"), ("POST", "/oauth/token")] {
-            assert!(!allowed("codex", m, p), "{m} {p}");
-        }
-        assert!(allowed("gemini-cli", "POST", "/v1internal:streamGenerateContent") && allowed("gemini-cli", "POST", "/v1internal:loadCodeAssist"));
-        for (m, p) in [("POST", "/v1internal:onboardUser"), ("POST", "/v1internal:recordCodeAssistMetrics"), ("POST", "/v1internal:setCodeAssistGlobalUserSetting"),
-            ("GET", "/v1internal:generateContent"), ("POST", "/v1/models/gemini:generateContent"), ("POST", "/v1internal/operations/x")] {
-            assert!(!allowed("gemini-cli", m, p), "{m} {p}");
-        }
-        assert!(!allowed("other", "POST", "/v1/messages"));
-        assert_eq!(by_secret("CODEX_SLOT").map(|p| p.host), Some("chatgpt.com"));
-        assert_eq!(by_harness("gemini-cli").map(|p| p.secret), Some("GEMINI_SLOT"));
-        assert!(by_secret("ANTHROPIC_API_KEY").is_none());
-    }
-
-    #[test]
-    fn placeholders_load_as_codex_reads_them_and_hold_nothing() {
-        let a: Value = serde_json::from_slice(&STANDARD.decode(codex_placeholder_auth_b64(1_763_208_000_000)).unwrap()).unwrap();
-        assert_eq!(a["auth_mode"], "chatgpt"); assert!(a["OPENAI_API_KEY"].is_null());
-        assert_eq!(a["last_refresh"], "2025-11-15T12:00:00Z");
-        let id = a["tokens"]["id_token"].as_str().unwrap();
-        assert_eq!(id.split('.').filter(|p| !p.is_empty()).count(), 3, "three non-empty parts, as Codex wants");
-        let claims: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(id.split('.').nth(1).unwrap()).unwrap()).unwrap();
-        assert_eq!(claims["https://api.openai.com/auth"]["chatgpt_plan_type"], "pro");
-        assert_eq!(jwt_exp_ms(a["tokens"]["access_token"].as_str().unwrap()), Some(4_102_444_800_000), "far away: Codex never refreshes by itself");
-    }
-
     #[test]
     fn limits_from_the_bodies_providers_send() {
         let now = 1_000_000;
@@ -478,10 +330,32 @@ mod tests {
     }
 
     #[test]
+    fn a_service_key_manages_nothing() {
+        for ok in ["/v1/tasks", "/v1/tasks/tsk_aKeyOrgX/results", "/v1/verifications/ver_1", "/v1/recipes/website-owner", "/v1/company/public-key"] { assert!(service_path_ok(ok), "{ok}"); }
+        for bad in ["/mcp", "/mcp/verify", "/mcp/agents", "/v1/org/webhooks", "/v1/org/topups", "/v1/org", "/v1/keys", "/v1/dev/apps/a/keys", "/v1/tasksx", "/V1/tasks", "/v1/tasks/../org", "/v1/tasks/./x", "/v1/tasks//x", "/v1/tasks/", "/v1/tasks/%2e%2e/org",
+            "/v1/tasks\\x", "/v1/company/public-key/x", "/v1", "/", ""] { assert!(!service_path_ok(bad), "{bad}"); }
+    }
+    /// A custom service's address: a public name, and public addresses behind it at every connection.
+    #[test]
+    fn a_custom_service_is_a_public_one_behind_its_name_too() {
+        for bad in ["https://127.1", "https://10.0.0.0x1", "https://0x7f.0x1/v1", "https://api.example.org.", "https://a.local", "https://router.lan/v1"] { assert!(base_parts(bad).is_err(), "{bad}"); }
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        assert!(all_public(&[ip("104.18.2.115"), ip("2606:4700::6812:273")]));
+        for bad in ["127.0.0.1", "10.1.2.3", "172.16.0.9", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "224.0.0.1", "255.255.255.255", "240.0.0.1", "::1", "fe80::1", "fd00::1", "ff02::1", "::ffff:10.0.0.1", "2002:a00:1::", "64:ff9b::a00:1"] {
+            assert!(!all_public(&[ip(bad)]), "{bad}");
+            assert!(!all_public(&[ip("104.18.2.115"), ip(bad)]), "one of two: {bad}");
+        }
+        assert!(!all_public(&[]));
+        // Through the client itself: a name that leads to this computer gets no connection.
+        let e = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async { public_client().unwrap().get("https://localhost/v1/models").send().await.unwrap_err() });
+        let mut words = vec![]; let mut at: &dyn std::error::Error = &e; while let Some(s) = at.source() { words.push(s.to_string()); at = s; }
+        assert!(words.iter().any(|w| w.contains("isn't a public one")), "{words:?}");
+    }
+
+    #[test]
     fn times() {
         assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
         assert_eq!(rfc3339_ms("2025-11-15T12:00:00.5Z"), Some(1_763_208_000_000));
         assert_eq!(rfc3339_ms(&rfc3339(1_763_208_042_000)), Some(1_763_208_042_000));
-        assert_eq!(urlenc("a b/+="), "a%20b%2F%2B%3D");
     }
 }

@@ -4,10 +4,12 @@
 # Also two made-up test values, allowed by their exact text only (3 Dec 2026): the key "sk-proj-SECRETSECRETSECRET123"
 # (src/accounts_app.rs, the list must never show it) and a stand-in LiveKit token whose signature is "sig"
 # (src/live_agent.rs tests: header {"alg":"HS256"}, payload {"video":{}}), and those tests' room name lv_0123456789abcdef0123.
+# And the call-room vectors (11 Dec 2026): made by gate/test/live-room-vectors.test.ts from Ed25519 seeds 11…11 and 22…22
+# and the LiveKit key APItest / a-test-secret, so its tokens and signatures protect nothing.
 [extend]
 useDefault = true
 
 [allowlist]
 description = "test fixtures"
-paths = ['''src/devices/standards/testdata/cast-key\.pem''', '''test/iot-vectors\.json''']
+paths = ['''src/devices/standards/testdata/cast-key\.pem''', '''test/iot-vectors\.json''', '''test/live-room-vectors\.json''']
 regexes = ['''^lv_0123456789abcdef0123$''', '''sk-proj-SECRETSECRETSECRET123''', '''eyJhbGciOiJIUzI1NiJ9\.eyJ2aWRlbyI6e319\.c2ln''']

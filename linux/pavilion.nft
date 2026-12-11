@@ -1,19 +1,29 @@
 # Cloud Pavilion: job sandboxes may reach ONLY the node's brokers on this machine (docs/DESIGN.md; the twin of
 # pf/pavilion.conf on macOS). Every job gets its own network in 10.89.0.0/16 (rootful Podman bridges, podman* or
-# cni-podman*); brokers listen on 47100-47199. Loaded by firewall.sh; `nft list table inet pavilion` shows it.
+# cni-podman*); brokers listen on 47100-47199. Loaded by firewall.sh; `nft list table inet pavilion` shows it;
+# firewall-test.sh tries it in a throwaway container.
+#
+# The rules below go by a packet's sender address, and root in a sandbox can write any address there. So first, on every
+# container bridge: a packet whose sender this machine wouldn't answer over that same bridge is dropped (`fib saddr . iif
+# oif missing`). What is left from a job's bridge really is from 10.89.0.0/16. Your own containers send from their own
+# addresses and notice nothing.
 table inet pavilion {
   chain input {
     type filter hook input priority -10; policy accept;
-    # The broker, from a job network.
-    ip saddr 10.89.0.0/16 tcp dport 47100-47199 accept
-    # Everything else from a job network: this machine's services, its DNS (aardvark), its LAN address.
-    ip saddr 10.89.0.0/16 drop
     # IPv6 from container bridges to this machine (link-local and unique-local reach host services otherwise).
     iifname "podman*" meta nfproto ipv6 drop
     iifname "cni-podman*" meta nfproto ipv6 drop
+    iifname "podman*" fib saddr . iif oif missing drop
+    iifname "cni-podman*" fib saddr . iif oif missing drop
+    # The broker, from a job network, on that network's own gateway address.
+    ip saddr 10.89.0.0/16 tcp dport 47100-47199 fib daddr . iif type local accept
+    # Everything else from a job network: this machine's services, its DNS (aardvark), its LAN address.
+    ip saddr 10.89.0.0/16 drop
   }
   chain forward {
     type filter hook forward priority -10; policy accept;
+    iifname "podman*" fib saddr . iif oif missing drop
+    iifname "cni-podman*" fib saddr . iif oif missing drop
     # Job networks are internal; nothing from them is forwarded anywhere, including other job networks.
     ip saddr 10.89.0.0/16 drop
     ip daddr 10.89.0.0/16 drop

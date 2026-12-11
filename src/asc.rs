@@ -34,7 +34,7 @@ impl Asc {
         let gate_path = format!("/p/{}/node/egress/{}/{HOST}{path}", self.pavilion, self.grant);
         let bytes = body.map(|b| b.to_string().into_bytes()).unwrap_or_default();
         let mut rb = self.http.request(method.parse()?, format!("{}{gate_path}", self.gate.trim_end_matches('/')));
-        for (k, v) in crate::signing::signed_headers(&self.key, &host, method, &gate_path, &bytes) { rb = rb.header(k, v); }
+        for (k, v) in crate::signing::egress_headers(&self.key, &host, method, &gate_path, &bytes) { rb = rb.header(k, v); }
         if body.is_some() { rb = rb.header("content-type", "application/json").body(bytes); }
         let r = rb.send().await.map_err(|e| anyhow!("the pavilion didn't answer: {e}"))?;
         let st = r.status().as_u16();

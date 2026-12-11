@@ -53,6 +53,8 @@ async fn send(gate: &str, path: &str, signer: &SigningKey, body: &[u8]) -> Resul
 /// Does this node's key move if it has one to do. Returns what to say, if anything.
 pub async fn run(st: &crate::state::State) -> Option<String> {
     let (old, new) = match crate::state::rekey_plan() { Ok(Some(p)) => p, Ok(None) => return None, Err(e) => return Some(format!("the key stays in its file for now: {e}")) };
+    // The old key's word that the new one follows it, for viewers who remember the old one (key_moves.rs).
+    if let Err(e) = crate::key_moves::note(st, &old, &new) { eprintln!("key: couldn't keep the old key's word for the new one ({e:#}): viewers will be told of a new key"); }
     let path = format!("/p/{}/node/rekey", st.pavilion);
     let b = serde_json::to_vec(&body(&st.pavilion, &st.machine, &old, &new)).unwrap_or_default();
     // The old key first; if the pavilion no longer knows it, it may have taken the new one already (a move cut short).

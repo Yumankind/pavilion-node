@@ -258,6 +258,8 @@ fn capabilities(gpus: &Value, tools: &Value, models: &Value, sandboxes: &Value, 
         c.push("agent-jobs:merge".into()); }
     // `jobs:keep`: the files of a job without a repository go back to the pavilion (keep.rs).
     if c.iter().any(|x| x.starts_with("sandbox:")) { c.push("jobs:keep".into()); }
+    // `jobs:show`: an agent job's pictures, saved in /pavilion/show, go with its result (show.rs).
+    if c.iter().any(|x| x.starts_with("sandbox:")) { c.push("jobs:show".into()); }
     for h in agent_harnesses { c.push(format!("agent-jobs:{h}")); }
     c.sort(); c.dedup(); c
 }
@@ -287,7 +289,9 @@ pub async fn collect() -> Value {
     let m = local_models(&runtimes);
     let relay = crate::relay::settings_from(&cfg);
     let agent = crate::agent::resolved().await;
-    let harnesses: Vec<&str> = agent.as_ref().map(|(_, h)| h.clone()).unwrap_or_default();
+    let mut harnesses: Vec<&str> = agent.as_ref().map(|(_, h)| h.clone()).unwrap_or_default();
+    // Pi has an image of its own (agent.rs `PI_IMAGE`).
+    if !harnesses.is_empty() && !harnesses.contains(&"pi") && crate::agent::image_for("pi").await.is_some() { harnesses.push("pi"); }
     let mut caps = capabilities(&g, &t, &m, &sb, &harnesses); caps.extend(caps_hw);
     // macOS VMs (sandbox/macos_vm.rs, MACHINES.md §13c): the helper and at least one ready Xcode image. The router
     // places `sandbox: macos-vm` work only where this is reported, and counts `macos_vms` on the live line.
@@ -340,7 +344,7 @@ pub async fn collect() -> Value {
         "orders": crate::state::load().map(|st| crate::orders::Policy::now(&st).describe()).unwrap_or(Value::Null),
         // Who may use it (access.rs, docs/MACHINE-ACCESS.md §7): the allow list it holds, {version, kind, paused, damaged}.
         "access": crate::access::describe_now(),
-        "self_update": crate::selfupdate::status(),
+        "self_update": crate::packages::without_names(crate::selfupdate::status()),
         // After an automatic rollback of a bad update (rollback.rs): {from, to, why, at}, from the bad version to the one
         // put back; null otherwise, and again once a later update passes its trial.
         "update_rolled_back": crate::rollback::report(),
@@ -348,6 +352,13 @@ pub async fn collect() -> Value {
         // used when it can't, and whether the console may switch it on here (the ceiling's `h264:` line).
         "h264": crate::openh264::state(),
     });
+    // Stills and the window list sealed to the viewer (one_shot.rs), and who this computer shows its screens to (viewer.rs).
+    v["sealed_stills"] = json!(1);
+    v["screens"] = json!(crate::viewer::rule().word());
+    if let Ok(st) = crate::state::load() {
+        v["link"] = crate::link_sign::describe(&st); // whether the pavilion signs its other messages to this machine (link_sign.rs)
+        v["key_moves"] = json!(crate::key_moves::list(&st)); // each past key's word for the next (key_moves.rs)
+    }
     // Whether it was installed supervised (ceiling.rs, MACHINE-ACCESS.md §14). The Gate keeps what was said at the join.
     v["supervised"] = json!(crate::ceiling::supervised());
     // Private destinations (private_net.rs, docs/PRIVATE-NETWORKS.md): the host:port pairs this computer's ceiling lists

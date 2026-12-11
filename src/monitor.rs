@@ -142,6 +142,73 @@ static STREAMS: AtomicUsize = AtomicUsize::new(0);
 pub fn stream_opened() { STREAMS.fetch_add(1, Ordering::SeqCst); }
 pub fn stream_closed() { STREAMS.fetch_sub(1, Ordering::SeqCst); }
 
+/// Whose a sandbox is, for people to read: a person's Steward sandbox is named by a hash (roles.rs `box_name`), so
+/// `run` notes the name the signed list gave for its last turn ("Ana's Steward"). Kept in memory only.
+static BOXES: Mutex<Option<std::collections::BTreeMap<String, String>>> = Mutex::new(None);
+const BOXES_MAX: usize = 64;
+pub fn name_box(sandbox: &str, label: &str) {
+    let mut g = BOXES.lock().unwrap_or_else(|p| p.into_inner());
+    let m = g.get_or_insert_with(Default::default);
+    if m.len() >= BOXES_MAX && !m.contains_key(sandbox) { if let Some(k) = m.keys().next().cloned() { m.remove(&k); } }
+    m.insert(short(sandbox, 64), short(label, 80));
+}
+
+/* ---------------------------------------------------------------- the last hour, for graphs */
+
+/// The last hour of this computer's health, sampled by `run` every 10 s, so the monitor, its menu and `top` draw
+/// graphs the moment they open. In memory only; each series is one number (or null) per sample, oldest first, the
+/// last one taken at `end`.
+const HIST_EVERY: Duration = Duration::from_secs(10);
+const HIST_KEEP: usize = 360;
+pub const SERIES: [&str; 8] = ["cpu_pct", "memory_used_pct", "swap_used_mib", "rx_bytes_per_s", "tx_bytes_per_s", "vms_running", "vm_memory_mib", "vm_disk_free_mib"];
+
+#[derive(Default)]
+pub struct History { end_ms: u64, s: Vec<VecDeque<Option<f64>>> }
+impl History {
+    pub fn push(&mut self, at_ms: u64, vals: [Option<f64>; SERIES.len()]) {
+        if self.s.len() != SERIES.len() { self.s = vec![VecDeque::with_capacity(HIST_KEEP); SERIES.len()]; }
+        for (q, v) in self.s.iter_mut().zip(vals) {
+            q.push_back(v.filter(|x| x.is_finite()).map(|x| (x * 10.0).round() / 10.0));
+            while q.len() > HIST_KEEP { q.pop_front(); }
+        }
+        self.end_ms = at_ms;
+    }
+    pub fn json(&self) -> Value {
+        if self.end_ms == 0 { return Value::Null; }
+        let mut m = serde_json::Map::new();
+        m.insert("every_s".into(), json!(HIST_EVERY.as_secs()));
+        m.insert("end".into(), json!(iso(self.end_ms)));
+        for (n, q) in SERIES.iter().zip(&self.s) { m.insert((*n).into(), json!(q)); }
+        Value::Object(m)
+    }
+}
+static HIST: Mutex<Option<History>> = Mutex::new(None);
+
+/// One sample: CPU and network as rates since the last one, memory and the VM drive from the guard's sample, the VMs.
+async fn sample_history(last: &mut Option<(u64, Option<(u64, u64)>, Option<(u64, u64)>)>) {
+    let (cpu, net, now) = (cpu_ticks(), net_bytes(), now_ms());
+    let (vms, _) = vms().await;
+    let s = guard::sample();
+    let (cpu_pct, rx, tx) = match last.take() {
+        Some((at, pc, pn)) => {
+            let ms = now.saturating_sub(at);
+            let c = match (cpu, pc) { (Some((b, t)), Some((pb, pt))) if t > pt => Some(b.saturating_sub(pb) as f64 * 100.0 / (t - pt) as f64), _ => None };
+            let (r, t) = match (net, pn) { (Some((r, t)), Some((pr, pt))) => (rate(r, pr, ms).map(|x| x as f64), rate(t, pt, ms).map(|x| x as f64)), _ => (None, None) };
+            (c, r, t)
+        }
+        None => (None, None, None),
+    };
+    *last = Some((now, cpu, net));
+    let running: Vec<&Vm> = vms.iter().filter(|v| v.state == "running").collect();
+    let vm_mem = running.iter().filter_map(|v| v.memory_used_mib).map(|m| m as f64).reduce(|a, b| a + b);
+    let vals = [cpu_pct, Some(100.0 - s.mem_free_pct as f64), Some(s.swap_used_mib as f64), rx, tx, Some(running.len() as f64),
+        vm_mem.or(Some(0.0)), (!s.storage_missing).then_some(s.disk_free_mib as f64)];
+    HIST.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(History::default).push(now, vals);
+    // Keep the computer awake if its person chose so (awake.rs): "working" counts sandboxes, work and model calls.
+    let busy = !running.is_empty() || book(|b| b.now.iter().any(|w| w.state == "running")) || crate::relay::global().running() > 0;
+    crate::platform::awake::tick(busy);
+}
+
 fn when(ms: u64) -> Value { if ms == 0 { Value::Null } else { json!(iso(ms)) } }
 fn work_json(w: &Work, now: u64) -> Value {
     json!({ "kind": w.kind, "id": w.id, "what": w.what, "state": w.state, "started": when(w.started_ms), "ended": w.ended_ms.map(when),
@@ -160,12 +227,18 @@ fn live_now(started_ms: u64) -> Value {
     let gate_host = crate::state::load().ok().and_then(|s| reqwest::Url::parse(&s.gate).ok()).and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
     json!({
         "pid": std::process::id(), "version": env!("CARGO_PKG_VERSION"), "since": iso(started_ms), "at": iso(now), "at_ms": now,
+        "pause_here": true, // this node minds Pause here (access.rs); 0.4.0 was built both without and with it
         "gate": { "host": gate_host, "connected": link.connected, "since": when(link.since_ms), "error": link.error },
         "guard": guard.map(|(l, why, g)| json!({ "level": l, "why": why, "swap_growth_mib_per_min": (g * 10.0).round() / 10.0 })),
         "work": { "running": running, "waiting": waiting, "recent": recent },
         "streams": STREAMS.load(Ordering::SeqCst),
         "model_calls": crate::relay::global().running(),
+        "awake": crate::platform::awake::holding(),
+        // What this running node last found about updates (its own check, a trial, a release held back).
+        "updates": crate::selfupdate::status(),
         "accounts": crate::accounts::current(),
+        "history": HIST.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map(History::json).unwrap_or(Value::Null),
+        "boxes": BOXES.lock().unwrap_or_else(|p| p.into_inner()).clone().unwrap_or_default(),
     })
 }
 
@@ -203,6 +276,10 @@ pub fn spawn_writer() {
             if let Err(e) = write_live(&live_now(started)) { if !said { eprintln!("monitor: writing {}: {e}", live_file().display()); said = true; } }
             tokio::time::sleep(EVERY).await;
         }
+    });
+    tokio::spawn(async move {
+        let mut last = None;
+        loop { sample_history(&mut last).await; tokio::time::sleep(HIST_EVERY).await; }
     });
 }
 pub fn clear() { let _ = std::fs::remove_file(live_file()); }
@@ -332,6 +409,7 @@ pub fn classify(name: &str, job_label: Option<&str>) -> Option<(&'static str, St
     else if rest.starts_with("media-warm-") { ("talk", "Talk mode".to_string()) }
     else if let Some(j) = label.strip_prefix("media-") { ("media", j.to_string()) }
     else if rest.starts_with("media-") { ("media", rest.trim_start_matches("media-").rsplit_once('-').map_or(rest, |(j, _)| j).to_string()) }
+    else if rest.starts_with("plan-") { ("other", "AI subscription".to_string()) }
     else if rest.starts_with("probe-") { ("probe", "exposure check".to_string()) }
     else if let Some(j) = label.strip_prefix("warm-") { ("warm", j.to_string()) }
     else if rest.starts_with('w') && !rest.starts_with("w-") && label.is_empty() { ("warm", String::new()) }
@@ -490,6 +568,7 @@ pub async fn collect(prev: &mut Prev) -> Value {
     if prev.at_ms == 0 { prev.cpu = cpu_ticks(); prev.net = net_bytes(); prev.at_ms = t0; tokio::time::sleep(Duration::from_millis(300)).await; }
     let (vms, runtime) = vms().await;
     let now = now_ms();
+    let live_boxes = read_live(crate::state::run_holder()).map(|v| v["boxes"].clone());
     let ms = now.saturating_sub(prev.at_ms);
 
     let (cpu, net) = (cpu_ticks(), net_bytes());
@@ -502,7 +581,8 @@ pub async fn collect(prev: &mut Prev) -> Value {
     let vms: Vec<Value> = vms.into_iter().map(|mut v| {
         if let (Some(u), Some(pu)) = (v.cpu_usec, prev.vm_cpu.get(&v.name)) { if ms > 0 && u >= *pu { v.cpu_pct = Some(((u - pu) as f64 / ms as f64).round() / 10.0); } }
         if let Some(u) = v.cpu_usec { prev.vm_cpu.insert(v.name.clone(), u); }
-        json!({ "name": v.name, "kind": v.kind, "serves": v.serves, "state": v.state, "started": v.started_ms.map(iso),
+        let who = live_boxes.as_ref().and_then(|b| b[&v.name].as_str().map(String::from));
+        json!({ "name": v.name, "kind": v.kind, "serves": v.serves, "who": who, "state": v.state, "started": v.started_ms.map(iso),
             "uptime_s": v.started_ms.map(|s| now.saturating_sub(s) / 1000), "cpus": v.cpus, "cpu_pct": v.cpu_pct,
             "memory_limit_mib": v.memory_limit_mib, "memory_used_mib": v.memory_used_mib })
     }).collect();
@@ -529,6 +609,8 @@ pub async fn collect(prev: &mut Prev) -> Value {
             "live": live.is_some(),
             "live_note": if live.is_some() { Value::Null } else if holder.is_some() { json!("the running node is older and doesn't share its work; update it to see work, streams and the Gate link") } else if joined.is_none() { json!("this computer hasn't joined a pavilion: pavilion-node join") } else { json!("the node isn't running: start it with pavilion-node service start") },
             "run_version": state("version"),
+            // The running node is from before this program: what this one writes for it (Pause here) it may not know.
+            "run_older": run_older_from(holder.is_some(), live.as_ref()),
             "paused": crate::state::paused(),
             "cpu_pct": node_usage.map(|u| u.0),
             "memory_mib": node_usage.map(|u| u.1),
@@ -553,6 +635,11 @@ pub async fn collect(prev: &mut Prev) -> Value {
         "model_calls": state("model_calls"),
         "accounts": live.as_ref().map(|v| v["accounts"].clone()).unwrap_or_else(crate::accounts::current),
         "ceiling": ceiling(),
+        // Who may use this machine, read from its own files (access.rs): the signed list, the pause of the person at
+        // it, the last uses. Names and key ids only: no signatures, no public keys.
+        "access": crate::access::view_now(),
+        // The last hour, sampled by `run` every 10 s (null when the node isn't running or is older).
+        "history": state("history"),
         "took_ms": now_ms() - t0,
     })
 }
@@ -574,24 +661,141 @@ pub async fn status_json(follow: bool) -> anyhow::Result<()> {
     }
 }
 
+/// `pavilion-node settings [--json]`: the state of what the person at this computer can change here without an
+/// administrator (docs/MACHINES.md §5d), for the monitor's Settings page: whether it starts by itself, the machine-wide
+/// pause, updates, VM storage, the models and where they live, H.264, the CLI tools it offers. It only reads; each
+/// change is its own command (`service`, `pause`, `update`, `storage`, `models`, `h264`, `cli-tools`).
+pub fn settings() -> Value {
+    let s = guard::sample();
+    let st = crate::media::catalog::storage();
+    let models: Vec<Value> = crate::media::catalog::report(&crate::media::catalog::catalog()).as_array().cloned().unwrap_or_default().into_iter()
+        .map(|m| json!({ "id": m["id"], "tasks": m["tasks"], "size_gb": m["size_gb"], "available": m["available"], "verified": m["verified"],
+            "missing": m["missing"], "license": m["license"], "commercial": m["commercial"], "gated": m["gated"], "platform": m["platform"] }))
+        .collect();
+    #[cfg(unix)]
+    let (service, startup) = (crate::platform::service::state(), crate::platform::service::startup());
+    #[cfg(not(unix))]
+    let (service, startup) = (Value::Null, Value::Null);
+    let live = read_live(crate::state::run_holder()).unwrap_or(Value::Null);
+    json!({
+        "schema": 1,
+        "version": env!("CARGO_PKG_VERSION"),
+        "service": service,
+        "startup": startup,
+        "keep_awake": crate::platform::awake::state(&live),
+        "ceiling": crate::ceiling::editor(),
+        "paused": crate::state::paused(),
+        "updates": updates_now(&live),
+        "vm_storage": { "path": s.storage, "free_mib": s.disk_free_mib, "total_mib": s.disk_total_mib, "missing": s.storage_missing },
+        "models": { "storage": crate::media::catalog::storage_report(&st), "list": models },
+        "h264": crate::openh264::state(),
+        "cli_tools": crate::cli::inventory(),
+        "lan_discovery": crate::state::config()["lan_discovery"] == "on",
+    })
+}
+/// Updates as the Settings page shows them: the level from the ceiling (read here), what the running node last found
+/// (its own check: latest, checked_at, error, a trial, a release held back), and whether it installs by itself.
+fn updates_now(live: &Value) -> Value {
+    let mut u = crate::selfupdate::status();
+    if let Some(run) = live["updates"].as_object() {
+        for k in ["current", "latest", "checked_at", "error", "below_minimum", "trial", "held_back", "rollback"] {
+            if u.get(k).map_or(true, |v| v.is_null()) { if let Some(v) = run.get(k) { u[k] = v.clone(); } }
+        }
+    }
+    u["auto"] = json!(u["on"].as_bool().unwrap_or(false));
+    u
+}
+pub fn settings_cli(args: &[String]) -> anyhow::Result<()> {
+    let v = settings();
+    println!("{}", if args.iter().any(|a| a == "--json") { v.to_string() } else { serde_json::to_string_pretty(&v)? });
+    Ok(())
+}
+
 /// `pavilion-node top`: the same, drawn in the terminal every 2 s. Ctrl-C ends it.
 pub async fn top() -> anyhow::Result<()> {
     use std::io::{IsTerminal, Write};
     let tty = std::io::stdout().is_terminal();
     let mut prev = Prev::default();
+    // Keys, when both ends are a terminal: p pauses this machine for people's work here, r lifts that pause, q quits.
+    // Pausing only narrows (access.rs `HerePause`); nothing typed here can widen who may use the machine.
+    let (ktx, mut keys) = tokio::sync::mpsc::unbounded_channel::<u8>();
+    let raw = tty && std::io::stdin().is_terminal() && keys::raw_on();
     if tty {
         print!("\x1b[?1049h\x1b[?25l");
-        tokio::spawn(async { let _ = tokio::signal::ctrl_c().await; print!("\x1b[?25h\x1b[?1049l"); let _ = std::io::stdout().flush(); std::process::exit(0); });
+        tokio::spawn(async { let _ = tokio::signal::ctrl_c().await; keys::raw_off(); print!("\x1b[?25h\x1b[?1049l"); let _ = std::io::stdout().flush(); std::process::exit(0); });
     }
+    if raw {
+        std::thread::spawn(move || { use std::io::Read; let mut b = [0u8; 1]; while matches!(std::io::stdin().read(&mut b), Ok(1)) { if ktx.send(b[0]).is_err() { break; } } });
+    }
+    let mut said = String::new();
     loop {
         let t = std::time::Instant::now();
         let v = collect(&mut prev).await;
         let width = term_width().unwrap_or(100).clamp(60, 160);
-        let text = render(&v, width, tty);
+        let mut text = render(&v, width, tty);
+        if !said.is_empty() { text = format!("{text}\n\x1b[1m{said}\x1b[0m"); }
         let mut out = std::io::stdout().lock();
         if tty { write!(out, "\x1b[H\x1b[2J{text}")?; } else { writeln!(out, "{text}")?; return Ok(()); }
         out.flush()?;
-        if let Some(rest) = EVERY.checked_sub(t.elapsed()) { tokio::time::sleep(rest).await; }
+        drop(out);
+        let rest = EVERY.checked_sub(t.elapsed()).unwrap_or_default();
+        tokio::select! {
+            _ = tokio::time::sleep(rest) => { said.clear(); }
+            Some(k) = keys.recv() => {
+                let r = match k {
+                    b'p' | b'P' => Some(crate::access::set_paused_here_at(&crate::state::dir().join("access-pause.json"), true, "paused from pavilion-node top", crate::orders::now_ms())
+                        .map(|_| "Paused here: no new Steward turns, agent jobs or host roles. A running turn finishes. r resumes.")),
+                    b'r' | b'R' => Some(crate::access::set_paused_here_at(&crate::state::dir().join("access-pause.json"), false, "", 0)
+                        .map(|was| if was { "Resumed: who may use it is again what its owner signed." } else { "It wasn't paused here." })),
+                    b'q' | b'Q' => { keys::raw_off(); print!("\x1b[?25h\x1b[?1049l"); std::io::stdout().flush()?; return Ok(()); }
+                    _ => None,
+                };
+                if let Some(r) = r { said = match r { Ok(m) => m.to_string(), Err(e) => format!("Couldn't: {e}") }; }
+            }
+        }
+    }
+}
+
+/// The terminal's keys one at a time with no echo, for `top`; put back as it was on the way out.
+mod keys {
+    #[cfg(unix)]
+    static WAS: std::sync::Mutex<Option<libc::termios>> = std::sync::Mutex::new(None);
+    #[cfg(unix)]
+    pub fn raw_on() -> bool {
+        // SAFETY: termios calls on stdin's own descriptor with a struct the call fills.
+        unsafe {
+            let mut t: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(0, &mut t) != 0 { return false; }
+            let mut q = t;
+            q.c_lflag &= !(libc::ICANON | libc::ECHO); // keep ISIG: Ctrl-C still ends it
+            q.c_cc[libc::VMIN] = 1;
+            q.c_cc[libc::VTIME] = 0;
+            if libc::tcsetattr(0, libc::TCSANOW, &q) != 0 { return false; }
+            *WAS.lock().unwrap_or_else(|p| p.into_inner()) = Some(t);
+            true
+        }
+    }
+    #[cfg(unix)]
+    pub fn raw_off() { if let Some(t) = WAS.lock().unwrap_or_else(|p| p.into_inner()).take() { unsafe { libc::tcsetattr(0, libc::TCSANOW, &t); } } }
+    #[cfg(windows)]
+    static WAS: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
+    #[cfg(windows)]
+    pub fn raw_on() -> bool {
+        use windows_sys::Win32::System::Console::{GetConsoleMode, GetStdHandle, SetConsoleMode, ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, STD_INPUT_HANDLE};
+        // SAFETY: the console calls take stdin's own handle and a mode word.
+        unsafe {
+            let h = GetStdHandle(STD_INPUT_HANDLE);
+            let mut mode = 0u32;
+            if GetConsoleMode(h, &mut mode) == 0 { return false; }
+            if SetConsoleMode(h, mode & !(ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT)) == 0 { return false; }
+            *WAS.lock().unwrap_or_else(|p| p.into_inner()) = Some(mode);
+            true
+        }
+    }
+    #[cfg(windows)]
+    pub fn raw_off() {
+        use windows_sys::Win32::System::Console::{GetStdHandle, SetConsoleMode, STD_INPUT_HANDLE};
+        if let Some(m) = WAS.lock().unwrap_or_else(|p| p.into_inner()).take() { unsafe { SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), m); } }
     }
 }
 
@@ -610,6 +814,22 @@ fn bytes_rate(b: u64) -> String { if b >= 1 << 20 { format!("{:.1} MiB/s", b as 
 fn dur(s: u64) -> String { if s >= 86_400 { format!("{}d {}h", s / 86_400, s % 86_400 / 3600) } else if s >= 3600 { format!("{}h {:02}m", s / 3600, s % 3600 / 60) } else if s >= 60 { format!("{}m {:02}s", s / 60, s % 60) } else { format!("{s}s") } }
 /// A bar of `w` cells, `pct` full.
 fn bar(pct: f64, w: usize) -> String { let n = ((pct.clamp(0.0, 100.0) / 100.0) * w as f64).round() as usize; format!("{}{}", "█".repeat(n), "·".repeat(w - n)) }
+/// The last hour as one line of block characters, `w` wide: each character the highest sample in its stretch, scaled to
+/// `top` (or the highest value); a gap where nothing was sampled.
+pub fn spark(v: &Value, w: usize, top: Option<f64>) -> Option<String> {
+    let a: Vec<Option<f64>> = v.as_array()?.iter().map(|x| x.as_f64()).collect();
+    if a.len() < 2 || w == 0 { return None; }
+    let hi = top.unwrap_or_else(|| a.iter().flatten().cloned().fold(0.0, f64::max)).max(1e-9);
+    const BLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let n = w.min(a.len());
+    Some((0..n).map(|i| {
+        let (from, to) = (i * a.len() / n, ((i + 1) * a.len() / n).max(i * a.len() / n + 1));
+        match a[from..to].iter().flatten().cloned().reduce(f64::max) {
+            Some(x) => BLOCKS[((x / hi).clamp(0.0, 1.0) * 7.0).round() as usize],
+            None => ' ',
+        }
+    }).collect())
+}
 fn clip(s: &str, n: usize) -> String { if s.chars().count() <= n { s.to_string() } else { s.chars().take(n.saturating_sub(1)).collect::<String>() + "…" } }
 
 fn strip_controls(v: &mut Value) {
@@ -667,6 +887,13 @@ pub fn render(v: &Value, width: usize, color: bool) -> String {
         let missing = if d["missing"] == true { c("31", " NOT MOUNTED") } else { String::new() };
         o.push(format!("{:<9}{}  {} free of {}{floor}{missing}  {}", "Disk", bar(used, bw), mib(free), mib(total), dim(&clip(&format!("{uses} · {}", d["path"].as_str().unwrap_or("")), 50))));
     }
+    // The last hour, when the running node keeps it (every 10 s).
+    let hist = &v["history"];
+    let sw = width.saturating_sub(24).min(60);
+    let mins = hist["cpu_pct"].as_array().map(|a| a.len() as u64 * hist["every_s"].as_u64().unwrap_or(10) / 60).unwrap_or(0);
+    for (label, key, top) in [("CPU", "cpu_pct", Some(100.0)), ("Memory", "memory_used_pct", Some(100.0)), ("Net in", "rx_bytes_per_s", None), ("Net out", "tx_bytes_per_s", None)] {
+        if let Some(line) = spark(&hist[key], sw, top) { o.push(format!("{:<9}{}  {}", label, c("36", &line), dim(&format!("last {mins} min")))); }
+    }
     let n = &h["network"];
     o.push(format!("{:<9}{}", "Network", if n.is_null() { dim("—") } else { format!("↓ {}  ↑ {}", n["rx_bytes_per_s"].as_u64().map(bytes_rate).unwrap_or("—".into()), n["tx_bytes_per_s"].as_u64().map(bytes_rate).unwrap_or("—".into())) }));
     o.push(format!("{:<9}{}", "Node", match (node["cpu_pct"].as_f64(), node["memory_mib"].as_u64()) { (Some(cp), Some(mm)) => format!("{cp:.1}% CPU · {}", mib(mm)), _ => dim("—") }));
@@ -718,12 +945,110 @@ pub fn render(v: &Value, width: usize, color: bool) -> String {
     let screen = if sc["control"] == true { "watch + control" } else if sc["watch"] == true { "watch" } else { "off" };
     let devices = ce["devices"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", ")).filter(|s| !s.is_empty()).unwrap_or("none".into());
     o.push(format!("{:<9}{} · devices {devices} · screen {screen}{}", "Ceiling", clip(ce["jobs"]["text"].as_str().unwrap_or(""), 60), if ce["present"] == true { String::new() } else { dim(" · no ceiling file") }));
-    o.push(dim("Ctrl-C to quit · read only"));
+    o.push(rule.clone());
+    access_lines(&v["access"], width, &c, &mut o);
+    o.push(dim(if color { "p pause here · r resume · q quit" } else { "pavilion-node access pause | resume" }));
     o.join("\n")
+}
+
+/// Who may use this machine (access.rs `view`): the signed list, the pause here, the last uses.
+fn access_lines(a: &Value, width: usize, c: &dyn Fn(&str, &str) -> String, o: &mut Vec<String>) {
+    let dim = |s: &str| c("2", s);
+    let name = |k: &Value| k["name"].as_str().map(String::from).unwrap_or_else(|| format!("key {}", clip(k["id"].as_str().unwrap_or("?"), 8)));
+    let rule = |r: &Value| match r["who"].as_str() {
+        Some("me") => "only its owner".to_string(),
+        Some("people") => r["people"].as_array().map(|p| p.iter().map(name).collect::<Vec<_>>().join(", ")).unwrap_or_default(),
+        Some("role") => format!("{}s and up", r["role"].as_str().unwrap_or("?")),
+        _ => "—".into(),
+    };
+    let l = &a["list"];
+    let head = if a.is_null() { dim("—") } else if let Some(d) = a["damaged"].as_str() { c("31", &clip(&format!("list can't be read: {d} · nothing runs"), width.saturating_sub(16))) }
+        else if l.is_null() { dim("no signed list yet: Steward turns only from the owner who confirmed it") }
+        else { format!("{} · list v{} · signed {}{}", if l["kind"] == "personal" { "Personal" } else { "Team" }, l["version"], l["issued"].as_str().unwrap_or("?").get(..10).unwrap_or("?"),
+            if l["paused"] == true { c("33", " · PAUSED by its owner") } else { String::new() }) };
+    o.push(format!("{}  {head}", c("1", "Who may use it")));
+    if let Some(h) = a["paused_here"].as_object() {
+        let since = h.get("since").and_then(Value::as_str).and_then(|s| s.get(11..19)).unwrap_or("?");
+        let why = h.get("why").and_then(Value::as_str).map(|w| format!(" · {w}")).unwrap_or_default();
+        o.push(format!("  {} {}", c("33", "■ PAUSED here"), dim(&clip(&format!("since {since}{why} · no new Steward turns, agent jobs or host roles"), width.saturating_sub(16)))));
+    }
+    if l.is_object() {
+        let owners = if l["owners"] == "pavilion" { "the pavilion's owners".to_string() } else { l["owners"].as_array().map(|x| x.iter().map(name).collect::<Vec<_>>().join(", ")).unwrap_or_default() };
+        o.push(format!("  {:<14}{}", "Owners", clip(&owners, width.saturating_sub(16))));
+        o.push(format!("  {:<14}{}", "Stewards", clip(&rule(&l["steward"]), width.saturating_sub(16))));
+        o.push(format!("  {:<14}{}{}", "Agent jobs", clip(&rule(&l["agent"]), width.saturating_sub(40)), if l["agent"]["gate_word"] == true { dim(" · and on the pavilion's word") } else { String::new() }));
+        o.push(format!("  {:<14}{}", "Orchestrators", if l["orchestrators"] == true { "yes" } else { "no" }));
+    }
+    let uses = a["uses"].as_array().cloned().unwrap_or_default();
+    if !uses.is_empty() { o.push(dim("  used by")); }
+    for u in uses.iter().take(5) {
+        let ok = u["ok"] == true;
+        let who = u["who"].as_str().map(String::from).or_else(|| u["key"].as_str().map(|k| format!("key {}", clip(k, 8)))).unwrap_or_else(|| "unsigned".into());
+        o.push(format!("  {} {} {:<7} {}{}", if ok { c("32", "✓") } else { c("31", "✕") }, dim(u["at"].as_str().and_then(|s| s.get(11..19)).unwrap_or("")), u["use"].as_str().unwrap_or(""), clip(&who, 30),
+            u["why"].as_str().map(|w| dim(&clip(&format!(" · {w}"), width.saturating_sub(50)))).unwrap_or_default()));
+    }
+}
+
+/// Whether the node running now may not mind Pause here: it doesn't say it does, or its version is before this program's.
+pub fn run_older() -> bool { let h = crate::state::run_holder(); run_older_from(h.is_some(), read_live(h).as_ref()) }
+fn run_older_from(held: bool, live: Option<&Value>) -> bool {
+    let n = |v: &str| v.split(['-', '+']).next().unwrap_or("").split('.').map(|x| x.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
+    match live { None => held, Some(l) => l["pause_here"] != true || l["version"].as_str().map_or(true, |v| n(v) < n(env!("CARGO_PKG_VERSION"))) }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_older_running_node_is_told_apart() {
+        let me = env!("CARGO_PKG_VERSION");
+        for (held, live, yes) in [(false, None, false), (true, None, true), (true, Some(json!({ "version": me })), true), (true, Some(json!({ "version": me, "pause_here": true })), false),
+            (true, Some(json!({ "version": "0.3.9", "pause_here": true })), true), (true, Some(json!({ "version": "99.0.0", "pause_here": true })), false)] { assert_eq!(run_older_from(held, live.as_ref()), yes, "{live:?}"); }
+    }
+    #[test]
+    fn the_settings_page_reads_what_it_needs_and_nothing_secret() {
+        let v = settings();
+        for k in ["service", "paused", "updates", "vm_storage", "models", "h264", "cli_tools", "lan_discovery", "version"] { assert!(v.get(k).is_some(), "{k}"); }
+        assert!(v["models"]["list"].is_array() && v["models"]["storage"]["path"].is_string());
+        let t = v.to_string();
+        for secret in ["token", "private", "secret", "password"] { assert!(!t.to_lowercase().contains(secret), "{secret}"); }
+    }
+
+    #[test]
+    fn the_last_hour_draws_as_one_line_in_the_terminal() {
+        let v = json!([0.0, 50.0, null, 100.0]);
+        assert_eq!(spark(&v, 4, Some(100.0)).unwrap(), "▁▅ █");
+        assert_eq!(spark(&v, 2, Some(100.0)).unwrap(), "▅█", "the highest of each stretch");
+        assert!(spark(&json!([1.0]), 10, None).is_none() && spark(&Value::Null, 10, None).is_none());
+        assert_eq!(spark(&json!([5.0, 10.0]), 2, None).unwrap(), "▅█", "scaled to the highest when no top");
+    }
+
+    #[test]
+    fn the_last_hour_keeps_its_length_and_its_order() {
+        let mut h = History::default();
+        assert!(h.json().is_null(), "nothing sampled yet");
+        for i in 0..(HIST_KEEP + 5) {
+            let x = i as f64;
+            h.push(1_000 + i as u64 * 10_000, [Some(x), Some(50.04), None, Some(f64::NAN), Some(1.0), Some(2.0), Some(0.0), Some(9000.0)]);
+        }
+        let j = h.json();
+        assert_eq!(j["every_s"], 10);
+        for n in SERIES { assert_eq!(j[n].as_array().unwrap().len(), HIST_KEEP, "{n}"); }
+        assert_eq!(j["cpu_pct"][0], 5.0, "the oldest are dropped first");
+        assert_eq!(j["cpu_pct"][HIST_KEEP - 1], (HIST_KEEP + 4) as f64);
+        assert_eq!(j["memory_used_pct"][0], 50.0, "one decimal");
+        assert!(j["swap_used_mib"][0].is_null() && j["rx_bytes_per_s"][0].is_null(), "unknown and not-a-number are null");
+        assert_eq!(j["end"], iso(1_000 + (HIST_KEEP as u64 + 4) * 10_000));
+    }
+
+    #[test]
+    fn a_sandbox_is_named_for_whose_it_is_and_the_names_stay_few() {
+        for i in 0..(BOXES_MAX + 10) { name_box(&format!("pav-role-steward-{i:016x}"), &format!("P{i}'s Steward")); }
+        name_box("pav-role-steward-x", &"A".repeat(500));
+        let m = BOXES.lock().unwrap().clone().unwrap();
+        assert!(m.len() <= BOXES_MAX);
+        assert!(m["pav-role-steward-x"].chars().count() <= 80);
+    }
+
     use super::*;
 
     #[test]
@@ -860,5 +1185,17 @@ bridge100  1500  <Link#20>   aa:bb:cc:dd:ee:00      5     0        500        5 
         let evil = json!({ "node": { "name": "a\x1b]0;x\x07b" }, "guard": { "level": "green", "why": "\x1b[2J" } });
         assert!(!render(&evil, 80, false).contains('\x1b'));
         assert_eq!(render(&evil, 80, true).matches('\x1b').count(), render(&json!({ "node": { "name": "a b" }, "guard": { "level": "green", "why": " " } }), 80, true).matches('\x1b').count(), "only our own colours");
+        // Who may use it: the list read out, the pause here, the uses; a name from the list can't carry an escape.
+        let a = json!({ "list": { "version": 3, "issued": "2026-12-02T10:00:00Z", "kind": "personal", "owners": [{ "id": "4YQH0RjxMbVmnTFPwvUlD6", "name": "Bruno’s laptop" }],
+            "steward": { "who": "people", "people": [{ "id": "H8C3Gy98B6QnrGgfP81ui1", "name": "Ana\x1b[31m" }] }, "agent": { "who": "role", "role": "operator", "gate_word": true }, "orchestrators": false, "paused": false },
+            "paused_here": { "since": "2026-12-02T12:01:00Z", "why": "lunch" }, "pinned": [],
+            "uses": [{ "at": "2026-12-02T11:59:00Z", "use": "steward", "who": "Ana", "ok": true }, { "at": "2026-12-02T12:02:00Z", "use": "agent", "who": null, "key": "H8C3Gy98B6Qn", "ok": false, "why": "paused at the machine by the person there" }] });
+        let t = render(&json!({ "access": a }), 120, false);
+        for want in ["Who may use it  Personal · list v3 · signed 2026-12-02", "PAUSED here", "since 12:01:00 · lunch", "Bruno’s laptop", "Stewards      Ana", "operators and up", "pavilion's word", "Orchestrators no", "11:59:00 steward Ana", "key H8C3Gy9…", "paused at the machine"] {
+            assert!(t.contains(want), "{want} missing in\n{t}");
+        }
+        assert!(!t.contains('\x1b'));
+        assert!(render(&json!({ "access": { "list": null, "damaged": null, "uses": [] } }), 100, false).contains("no signed list yet"));
+        assert!(render(&json!({ "access": { "damaged": "access.json isn't JSON" } }), 100, false).contains("nothing runs"));
     }
 }

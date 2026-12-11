@@ -12,7 +12,8 @@
 # can take screenshots of what it built (`chromium --headless --screenshot`, or puppeteer-core/playwright-core from the
 # package door pointed at /usr/bin/chromium; neither downloads a browser of its own here).
 #
-# Build it with `node/images/dev/build.sh` (it checks disk first, and builds from a small context holding only this file
+# A computer without it builds it at the first sign-in (`pavilion-node agent-image`, node/src/agent_image.rs), with the
+# versions pinned below: plan_box.rs was proved with them. Inside this repository, build it with `node/images/dev/build.sh` (it checks disk first, and builds from a small context holding only this file
 # and the Gate's package.json and pnpm-lock.yaml).
 # The node looks for `pavilion-dev:3`, then `:2` (or `agent_image` in its config.json; an older `pavilion-dev:1` is used
 # for Claude work only) and reports `agent-jobs` and `agent-jobs:<harness>` for each CLI below once it is there.
@@ -33,12 +34,11 @@ ENV CHROME_PATH=/usr/bin/chromium \
     PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
 
 # Claude Code, the official package, unmodified. Its sign-in is never baked in.
-ARG CLAUDE_CODE_VERSION=latest
+ARG CLAUDE_CODE_VERSION=2.1.334
 RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" && npm cache clean --force
 
-# The Codex CLI and the Gemini CLI, the official packages, unmodified. Neither sign-in is baked in: a Codex job gets a
-# placeholder auth.json and a Gemini job a placeholder access token, and the node's broker adds the member's own
-# credential on the way out (node/src/slot_auth.rs). 0.153.4 and 0.54.4 are the versions whose endpoints were checked.
+# The Codex CLI and the Gemini CLI, the official packages, unmodified. Neither sign-in is baked in: a plan is
+# signed in inside its own VM (docs/SUBSCRIPTIONS.md), and an API key is added by the node's broker on the way out. 0.153.4 and 0.54.4 are the versions whose endpoints were checked.
 ARG CODEX_VERSION=0.153.4
 ARG GEMINI_CLI_VERSION=0.54.4
 RUN npm install -g "@openai/codex@${CODEX_VERSION}" "@google/gemini-cli@${GEMINI_CLI_VERSION}" && npm cache clean --force
@@ -80,5 +80,5 @@ ENV HOME=/home/agent \
     DISABLE_AUTOUPDATER=1 \
     IS_SANDBOX=1
 WORKDIR /work
-LABEL pavilion.image="agent-dev" pavilion.image.version="3" pavilion.image.harnesses="claude-code,codex,gemini-cli" pavilion.image.tools="pnpm,chromium"
+LABEL pavilion.image="agent-dev" pavilion.image.version="4" pavilion.image.harnesses="claude-code,codex,gemini-cli" pavilion.image.tools="pnpm,chromium"
 CMD ["sleep", "infinity"]

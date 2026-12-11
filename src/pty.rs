@@ -92,6 +92,19 @@ pub fn spawn(program: &str, args: &[&str], env: &[(String, String)]) -> Result<P
     Ok(Pty { master, child })
 }
 
+/// One argument as Windows programs read their command line (CommandLineToArgvW's rules).
+#[cfg(any(windows, test))]
+fn quoted(a: &str) -> String {
+    let (mut out, mut slashes) = (String::from("\""), 0);
+    for c in a.chars() {
+        match c { '\\' => slashes += 1, '"' => { out.extend(std::iter::repeat('\\').take(slashes + 1)); slashes = 0; } _ => slashes = 0 }
+        out.push(c);
+    }
+    out.extend(std::iter::repeat('\\').take(slashes));
+    out.push('"');
+    out
+}
+
 #[cfg(windows)]
 pub fn spawn(program: &str, args: &[&str], env: &[(String, String)]) -> Result<Pty> { Ok(Pty { win: windows_pty::spawn(program, args, env)? }) }
 
@@ -102,8 +115,7 @@ pub fn ended(e: &std::io::Error) -> bool { e.raw_os_error() == Some(5) || e.kind
 #[cfg(windows)]
 mod windows_pty {
     //! ConPTY (Windows 10 1809 and later): CreatePseudoConsole with two pipes, the program started on it with
-    //! PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE. npm's CLIs are `.cmd` shims, so the program runs under `cmd.exe /d /c`;
-    //! its words are the node's own, never a person's.
+    //! PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE. The program is a full path, started itself: no `cmd.exe` reads its words.
     use anyhow::{anyhow, Result};
     use std::io::{Read, Write};
     use std::os::windows::io::FromRawHandle;
@@ -141,19 +153,18 @@ mod windows_pty {
             let mut si: STARTUPINFOEXW = std::mem::zeroed();
             si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
             si.lpAttributeList = list;
-            let mut line = wide(&format!("cmd.exe /d /c {program} {}", args.join(" ")));
+            let mut line = wide(&std::iter::once(&program).chain(args).map(|a| super::quoted(a)).collect::<Vec<_>>().join(" "));
             // The environment: ours, with the slot's own folders added (UTF-16, each NAME=value, ending in two zeros).
-            let mut vars: Vec<(String, String)> = std::env::vars().filter(|(k, _)| !env.iter().any(|(e, _)| e.eq_ignore_ascii_case(k)) && !k.eq_ignore_ascii_case("NoDefaultCurrentDirectoryInExePath")).collect();
+            let mut vars: Vec<(String, String)> = std::env::vars().filter(|(k, _)| !env.iter().any(|(e, _)| e.eq_ignore_ascii_case(k)) && !["WSLENV", "WSL_UTF8"].iter().any(|x| x.eq_ignore_ascii_case(k))).collect();
             vars.extend(env.iter().cloned());
-            // cmd.exe looks in the current folder before PATH unless told not to: a claude.cmd planted there won't run.
-            vars.push(("NoDefaultCurrentDirectoryInExePath".into(), "1".into()));
+            vars.push(("WSL_UTF8".into(), "1".into())); // wsl.exe's own messages; nothing of Windows' environment crosses
             let mut block: Vec<u16> = vars.iter().flat_map(|(k, v)| format!("{k}={v}").encode_utf16().chain(std::iter::once(0)).collect::<Vec<_>>()).collect();
             block.push(0);
             let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
             // It starts in the node's own folder (owner-only), never wherever the node happened to be started.
             let home = crate::state::dir();
             let cwd = if home.is_dir() { Some(wide(&home.to_string_lossy())) } else { None };
-            let ok = CreateProcessW(std::ptr::null(), line.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 0, EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+            let ok = CreateProcessW(wide(program).as_ptr(), line.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 0, EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
                 block.as_ptr() as *const core::ffi::c_void, cwd.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()), &si.StartupInfo, &mut pi);
             DeleteProcThreadAttributeList(list);
             if ok == 0 { ClosePseudoConsole(pc); return Err(anyhow!("couldn't run {program}: {}", std::io::Error::last_os_error())); }
@@ -186,6 +197,10 @@ mod windows_pty {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    #[test]
+    fn windows_arguments_are_quoted() {
+        for (a, b) in [("a b", r#""a b""#), (r#"say "hi""#, r#""say \"hi\"""#), (r"C:\x\", r#""C:\x\\""#), (r#"a\"b"#, r#""a\\\"b""#), ("", r#""""#)] { assert_eq!(quoted(a), b, "{a}"); }
+    }
     /// A program on its own terminal: it sees a terminal (not a pipe) as wide as asked, prints, and reads what is typed.
     #[test]
     fn a_program_gets_a_terminal_and_reads_what_is_typed() {

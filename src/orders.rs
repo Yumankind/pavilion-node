@@ -432,7 +432,7 @@ pub fn check_job(st: &State, env: &Value) -> Result<Option<String>, String> {
     let keys = load_list(st);
     let held = crate::access::load(st);
     let policy = Policy::from_kept(keys.clone(), ceiling_wants_signed(), st).with_mode(mode());
-    check_job_full(&policy, &held, &keys, st, env, now_ms(), &mut seen_store())
+    check_job_full(&policy, &held, crate::access::paused_here().as_ref(), &keys, st, env, now_ms(), &mut seen_store())
 }
 /// The fields an agent job's order covers, read from its envelope.
 /// A macOS VM agent job also covers its sandbox and the image it is cloned from (OPTIONAL); any other reads as before.
@@ -446,10 +446,14 @@ pub fn agent_fields(env: &Value) -> Vec<(&'static str, String)> {
 /// check_job_with, and the machine's allow list (access.rs, docs/MACHINE-ACCESS.md §7) for agent jobs: on a personal
 /// list it decides who may run them (signed by someone it allows, or with `gate_word` the Gate's word), and a local
 /// rule asking for signed agent jobs still refuses an unsigned one. No list, or a team list: check_job_with, as before.
-pub fn check_job_full(policy: &Policy, held: &crate::access::Held, keys: &Kept, st: &State, env: &Value, now: u64, seen: &mut dyn FnMut(&str, u64) -> bool) -> Result<Option<String>, String> {
+/// The local pause of the person at the machine (`here`) refuses every agent job, and work from
+/// members' own agents.
+#[allow(clippy::too_many_arguments)]
+pub fn check_job_full(policy: &Policy, held: &crate::access::Held, here: Option<&crate::access::HerePause>, keys: &Kept, st: &State, env: &Value, now: u64, seen: &mut dyn FnMut(&str, u64) -> bool) -> Result<Option<String>, String> {
     if env["kind"] == "agent" {
-        if let Some(r) = crate::access::check_agent_job(held, keys, st, &agent_fields(env), &env["order"], policy.required("agent"), now, seen) { return r; }
+        if let Some(r) = crate::access::check_agent_job(held, here, keys, st, &agent_fields(env), &env["order"], policy.required("agent"), now, seen) { return r; }
     }
+    if env["kind"] == "remote" && here.is_some() { return Err(crate::access::HERE_WORDS.into()); }
     check_job_with(policy, st, env, now, seen)
 }
 /// check_job with its rule, clock and nonce store given (the tests). Only a `command` job is checked as a command: a
@@ -526,7 +530,7 @@ pub fn status_line() -> String {
         p.list.as_ref().map(|l| format!("version {} with {} keys", l.version, l.keys.len())).unwrap_or_else(|| "none yet (only the owner who confirmed it)".into()))
         // The phone asks its owner to compare version 1's signer with this before it trusts a chain it hasn't checked
         // (H2, review of 30 Nov 2026): the Gate can't change what this machine prints.
-        + &owner_line(&st) + "\n" + crate::viewer::status_line()
+        + &owner_line(&st) + "\n" + crate::viewer::status_line() + "\n" + &crate::link_sign::status_line(&st)
 }
 /// The mode in plain words, for `pavilion-node status`.
 pub fn mode_line(m: Mode) -> String {
@@ -1056,8 +1060,8 @@ pub mod tests {
         let mut seen = |_: &str, _: u64| true;
         let open = Policy::default();
         // No list: as check_job_with.
-        assert_eq!(check_job_full(&open, &Held::None, &Kept::None, &s, &job(Value::Null), NOW, &mut seen), Ok(None));
-        assert_eq!(check_job_full(&open, &Held::None, &Kept::None, &s, &job(signed(&b, "nonce-nonce-nonce-1")), NOW, &mut seen),
+        assert_eq!(check_job_full(&open, &Held::None, None, &Kept::None, &s, &job(Value::Null), NOW, &mut seen), Ok(None));
+        assert_eq!(check_job_full(&open, &Held::None, None, &Kept::None, &s, &job(signed(&b, "nonce-nonce-nonce-1")), NOW, &mut seen),
             check_job_with(&open, &s, &job(signed(&b, "nonce-nonce-nonce-1")), NOW, &mut seen));
         // A personal list whose agent use is the owner's: the owner's signed job runs, b's and an unsigned one don't.
         let p = json!({ "v": 1, "t": "machine-access", "pavilion": "acme", "machine": "mch_one", "version": 1, "issuedAt": 1, "kind": "personal",
@@ -1065,11 +1069,20 @@ pub mod tests {
         let payload = b64(p.to_string().as_bytes());
         let sigs = json!([{ "key": o.id, "sig": b64(&o.sk.sign(format!("pavilion-access-v1\n{payload}").as_bytes()).to_bytes()) }]);
         let held = Held::List(crate::access::accept(&payload, &sigs, None, &s, &Kept::None).unwrap());
-        assert_eq!(check_job_full(&open, &held, &Kept::None, &s, &job(signed(&o, "nonce-nonce-nonce-2")), NOW, &mut seen), Ok(Some("Olga".into())));
-        assert!(check_job_full(&open, &held, &Kept::None, &s, &job(signed(&b, "nonce-nonce-nonce-3")), NOW, &mut seen).is_err());
-        assert!(check_job_full(&open, &held, &Kept::None, &s, &job(Value::Null), NOW, &mut seen).unwrap_err().contains("personal machine"));
+        assert_eq!(check_job_full(&open, &held, None, &Kept::None, &s, &job(signed(&o, "nonce-nonce-nonce-2")), NOW, &mut seen), Ok(Some("Olga".into())));
+        assert!(check_job_full(&open, &held, None, &Kept::None, &s, &job(signed(&b, "nonce-nonce-nonce-3")), NOW, &mut seen).is_err());
+        assert!(check_job_full(&open, &held, None, &Kept::None, &s, &job(Value::Null), NOW, &mut seen).unwrap_err().contains("personal machine"));
         // Other kinds aren't the list's to decide.
-        assert_eq!(check_job_full(&open, &held, &Kept::None, &s, &json!({ "kind": "command", "image": "i", "cmd": "c", "project": "p" }), NOW, &mut seen), Ok(None));
+        assert_eq!(check_job_full(&open, &held, None, &Kept::None, &s, &json!({ "kind": "command", "image": "i", "cmd": "c", "project": "p" }), NOW, &mut seen), Ok(None));
+        // Paused at the machine: no agent job, with no list, under the list, even the owner's own signed one. Commands
+        // aren't one of the people's uses: machine-wide `pause` is for those.
+        let here = crate::access::HerePause { since_ms: 1, why: String::new() };
+        for h in [&Held::None, &held] {
+            assert!(check_job_full(&open, h, Some(&here), &Kept::None, &s, &job(signed(&o, "nonce-nonce-nonce-9")), NOW, &mut seen).unwrap_err().contains(crate::access::HERE_WORDS));
+            assert!(check_job_full(&open, h, Some(&here), &Kept::None, &s, &job(Value::Null), NOW, &mut seen).is_err());
+        }
+        for here in [None, Some(&here)] { assert_eq!(check_job_full(&open, &Held::None, here, &Kept::None, &s, &json!({ "kind": "remote", "image": "i" }), NOW, &mut seen).is_err(), here.is_some(), "a member's own agent's work"); }
+        assert_eq!(check_job_full(&open, &held, Some(&here), &Kept::None, &s, &json!({ "kind": "command", "image": "i", "cmd": "c", "project": "p" }), NOW, &mut seen), Ok(None));
     }
 
     #[test]

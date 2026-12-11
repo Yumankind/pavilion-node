@@ -58,16 +58,45 @@ pub struct Warm { pub key: String, pub keep_s: u64 }
 pub fn with_broker(env: &[(String, String)], broker: &str) -> Vec<(String, String)> {
     env.iter().map(|(k, v)| (k.clone(), match v.strip_prefix("{broker}") { Some(rest) => format!("{broker}{rest}"), None => v.clone() })).collect()
 }
-/// `-e K=V` for each, as the runtime CLI takes them: arguments, never a shell.
-pub(crate) fn env_args(env: &[(String, String)], broker: &str) -> Vec<String> {
-    with_broker(env, broker).into_iter().flat_map(|(k, v)| ["-e".to_string(), format!("{k}={v}")]).collect()
+/// A variable whose value stays off the command line, where every user of this computer can read it with `ps`
+/// (docs/security-audit-2026-12-07-node.md). Only the node's own names: a value handed over in the environment of the
+/// runtime's tool must never be one that tool, or the system loading it, reads for itself (PATH, HOME, DYLD_…, LD_…).
+fn quiet(k: &str) -> bool { k.strip_prefix("PAVILION_").is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')) }
+
+/// What a sandbox's process gets as environment. `args` names the quiet ones (`-e NAME`: the runtime's tool takes the
+/// value from its own environment, which only its user and root can read) and writes the others out; `command` sets
+/// those values. Both from one list, so a name never goes without its value (it would copy this computer's own).
+#[derive(Clone, Default)]
+pub(crate) struct SandboxEnv(Vec<(String, String)>);
+impl SandboxEnv {
+    pub(crate) fn new(env: &[(String, String)], broker: &str) -> SandboxEnv { SandboxEnv(with_broker(env, broker)) }
+    pub(crate) fn add(&mut self, k: &str, v: String) { self.0.push((k.into(), v)); }
+    pub(crate) fn args(&self) -> Vec<String> { self.0.iter().flat_map(|(k, v)| ["-e".to_string(), if quiet(k) { k.clone() } else { format!("{k}={v}") }]).collect() }
+    fn hidden(&self) -> Vec<(String, String)> { self.0.iter().filter(|(k, _)| quiet(k)).cloned().collect() }
+    /// The runtime's tool with these arguments and the quiet values, and what to write to it: on Windows its environment
+    /// doesn't reach the distro, so there they arrive on stdin (sandbox/wsl.rs).
+    pub(crate) fn command(&self, cli: &str, args: &[String]) -> (Command, Option<Vec<u8>>) {
+        let hidden = self.hidden();
+        #[cfg(windows)]
+        if cli == "podman" && !hidden.is_empty() { let mut c = wsl::podman_quiet(); c.args(args); return (c, Some(wsl::quiet_lines(&hidden))); }
+        let mut c = runtime_command(cli);
+        c.args(args).envs(hidden);
+        (c, None)
+    }
 }
 
-/// `-e PAVILION_PRIVATE=a:443,b:5432` when the job has private destinations: what the sandbox may reach through its
-/// broker (names only; the route and the checks are the broker's).
-pub(crate) fn private_env_args(private: &[crate::private_net::Dest]) -> Vec<String> {
-    if private.is_empty() { return vec![]; }
-    vec!["-e".into(), format!("PAVILION_PRIVATE={}", private.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(","))]
+/// A job's own command: it travels as a quiet variable, and `sh -c` runs it as it always did, without the variable.
+const RUN_CMD: &str = r#"c=$PAVILION_CMD; unset PAVILION_CMD; exec sh -c "$c""#;
+
+/// A job's whole environment: its own, the private destinations it may reach through its broker
+/// (`PAVILION_PRIVATE=a:443,b:5432`: names only; the route and the checks are the broker's), the broker, and its command.
+fn job_env(spec: &JobSpec, broker: &str) -> SandboxEnv {
+    let mut e = SandboxEnv::new(&spec.env, broker);
+    if !spec.private.is_empty() { e.add("PAVILION_PRIVATE", spec.private.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",")); }
+    e.add("PAVILION_BROKER", broker.into());
+    e.add("PAVILION_JOB", spec.job.clone());
+    e.add("PAVILION_CMD", crate::broker::with_private_setup(&with_ssh_setup(&spec.cmd)));
+    e
 }
 
 /// Whether an image is already on this machine (the node never pulls one for an agent job).
@@ -150,9 +179,12 @@ fn cli_limit(args: &[&str]) -> Duration { if args.first() == Some(&"run") { Dura
 
 /// A program's output with at most `keep` bytes of each stream held: the last ones. A job that prints without end would
 /// otherwise fill this computer's memory (audit of 7 Dec 2026, finding 3). Past `most` the program is ended.
-pub(crate) async fn output_tail(mut c: Command, keep: usize, most: Option<Duration>) -> std::io::Result<std::process::Output> {
+pub(crate) async fn output_tail(c: Command, keep: usize, most: Option<Duration>) -> std::io::Result<std::process::Output> { output_fed(c, None, keep, most).await }
+/// The same, with something to write to the program first.
+pub(crate) async fn output_fed(mut c: Command, input: Option<Vec<u8>>, keep: usize, most: Option<Duration>) -> std::io::Result<std::process::Output> {
     use std::process::Stdio;
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    if input.is_some() { c.stdin(Stdio::piped()); }
     async fn last(mut r: impl tokio::io::AsyncRead + Unpin, keep: usize) -> std::io::Result<Vec<u8>> {
         let (mut kept, mut buf) = (Vec::new(), vec![0u8; 16 * 1024]);
         loop {
@@ -166,7 +198,9 @@ pub(crate) async fn output_tail(mut c: Command, keep: usize, most: Option<Durati
     }
     let mut child = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let (out, err) = (child.stdout.take().expect("piped"), child.stderr.take().expect("piped"));
-    let work = async { let (o, e, s) = tokio::join!(last(out, keep), last(err, keep), child.wait()); Ok(std::process::Output { status: s?, stdout: o?, stderr: e? }) };
+    let stdin = input.and_then(|b| child.stdin.take().map(|i| (i, b)));
+    let feed = async { if let Some((mut i, b)) = stdin { let _ = i.write_all(&b).await; } };
+    let work = async { let (_, o, e, s) = tokio::join!(feed, last(out, keep), last(err, keep), child.wait()); Ok(std::process::Output { status: s?, stdout: o?, stderr: e? }) };
     let Some(most) = most else { return work.await };
     match tokio::time::timeout(most, work).await {
         Ok(r) => r,
@@ -187,13 +221,24 @@ async fn json(rt: &Runtime, args: &[&str]) -> Vec<Value> {
     cli(rt, args).await.ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).and_then(|v| v.as_array().cloned()).unwrap_or_default()
 }
 
-/// Deletes a network on Apple `container`. Right after its VM went the tool may still call it in use: tried once more.
+/// Whether a tool's refusal means the thing is gone already (Apple: `notFound`; Podman: "no such", "not found").
+fn gone(e: &str) -> bool { let e = e.to_lowercase(); e.replace(' ', "").contains("notfound") || e.contains("no such") }
+/// Says in the log that a network (or a dead check's sandbox) couldn't be removed, once for each. Whether it was said.
+fn stays(name: &str, why: &str) -> bool {
+    static SAID: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut said = SAID.lock().unwrap_or_else(|p| p.into_inner());
+    if gone(why) || said.len() > 500 || !said.insert(name.into()) { return false; }
+    eprintln!("couldn't remove the sandbox or network {name}, which nobody uses: {}", crate::probe::clean(why, 300));
+    true
+}
+/// Deletes a network. Right after its VM went Apple's tool may still call it in use: tried once more.
 /// (7 Dec 2026: three probe networks were left on a Mac, of the four subnets probes chose from then.)
 async fn drop_network(rt: &Runtime, name: &str) {
     for wait in [2, 0] {
-        match cli(rt, &["network", "delete", name]).await {
-            Err(e) if wait > 0 && !e.to_string().to_lowercase().replace(' ', "").contains("notfound") => tokio::time::sleep(Duration::from_secs(wait)).await,
-            _ => return,
+        match cli(rt, &["network", if *rt == Runtime::Apple { "delete" } else { "rm" }, name]).await {
+            Ok(_) => return,
+            Err(e) if wait > 0 && !gone(&e.to_string()) => tokio::time::sleep(Duration::from_secs(wait)).await,
+            Err(e) => { stays(name, &e.to_string()); return }
         }
     }
 }
@@ -201,7 +246,7 @@ async fn drop_network(rt: &Runtime, name: &str) {
 async fn remove(rt: &Runtime, name: &str) {
     match rt {
         Runtime::Apple => { let _ = cli(rt, &["stop", name]).await; let _ = cli(rt, &["delete", "--force", name]).await; drop_network(rt, name).await; }
-        Runtime::Podman { .. } => { let _ = cli(rt, &["rm", "--force", "--time", "2", name]).await; let _ = cli(rt, &["network", "rm", "--force", name]).await; }
+        Runtime::Podman { .. } => { let _ = cli(rt, &["rm", "--force", "--time", "2", name]).await; if let Err(e) = cli(rt, &["network", "rm", "--force", name]).await { stays(name, &e.to_string()); } }
     }
 }
 
@@ -231,17 +276,14 @@ pub async fn sweep() -> Vec<String> {
     #[cfg(not(unix))]
     let Ok(rt) = detect() else { return vec![] };
     let (me, legacy) = (node_id(), sweeps_unlabelled());
-    let mut names = vec![];
-    match rt {
-        Runtime::Apple => for c in json(&rt, &["list", "--all", "--format", "json"]).await {
-            if sweepable(&c["configuration"]["labels"], me, legacy) { if let Some(id) = c["configuration"]["id"].as_str() { names.push(id.to_string()); } }
-        },
-        Runtime::Podman { .. } => for c in json(&rt, &["ps", "--all", "--filter", "label=pavilion.job", "--format", "json"]).await {
-            if sweepable(&c["Labels"], me, legacy) { if let Some(n) = c["Names"][0].as_str() { names.push(n.to_string()); } }
-        },
-    }
+    let mut names: Vec<String> = sandboxes(&rt).await.iter().filter_map(|c| { let (name, labels) = named(c); sweepable(labels, me, legacy).then(|| name.map(String::from)).flatten() }).collect();
+    names.retain(|n| !crate::plan_box::named_elsewhere(n)); // a sign-in going on beside the node
+    let cut = crate::cut::sandboxes(); // they hold the work of jobs cut short, saved first
+    names.retain(|n| !cut.contains(n));
+    futures_util::future::join_all(names.iter().map(|n| halt(n))).await; // at once: a service being stopped has 20 seconds in all
     for n in &names { remove(&rt, n).await; }
     sweep_networks(&rt, legacy, None).await;
+    if legacy { sweep_dead_probes(&rt).await; }
     #[cfg(windows)]
     wsl::sweep_relays().await;
     #[cfg(unix)]
@@ -249,24 +291,65 @@ pub async fn sweep() -> Vec<String> {
     names
 }
 
+async fn sandboxes(rt: &Runtime) -> Vec<Value> {
+    match rt { Runtime::Apple => json(rt, &["list", "--all", "--format", "json"]).await, Runtime::Podman { .. } => json(rt, &["ps", "--all", "--filter", "label=pavilion.job", "--format", "json"]).await }
+}
 async fn networks(rt: &Runtime) -> Vec<Value> {
     match rt { Runtime::Apple => json(rt, &["network", "list", "--format", "json"]).await, Runtime::Podman { .. } => json(rt, &["network", "ls", "--format", "json"]).await }
 }
+/// The name and labels of a row in a list of sandboxes or networks: Apple's shape, Podman's sandboxes, Podman's networks.
+fn named(row: &Value) -> (Option<&str>, &Value) {
+    let c = &row["configuration"];
+    if c.is_object() { return (c["id"].as_str().or(c["name"].as_str()), &c["labels"]); }
+    if row["Names"].is_array() { return (row["Names"][0].as_str(), &row["Labels"]); }
+    (row["name"].as_str(), &row["labels"])
+}
+/// When a row was made, in Unix milliseconds: Apple's `creationDate` (UTC), Podman's `Created` (seconds) or `created`
+/// (local time with its offset).
+fn made_ms(row: &Value) -> Option<u64> {
+    if let Some(s) = row["Created"].as_u64() { return Some(s * 1000); }
+    let t = row["configuration"]["creationDate"].as_str().or(row["created"].as_str())?;
+    let local = crate::slot_auth::rfc3339_ms(t)?;
+    let tail = t.get(19..)?.trim_start_matches(|c: char| c == '.' || c.is_ascii_digit());
+    if tail == "Z" { return Some(local); }
+    let (h, m) = tail.get(1..)?.split_once(':')?;
+    let off = (h.parse::<u64>().ok()? * 60 + m.parse::<u64>().ok()?) * 60_000;
+    match tail.as_bytes()[0] { b'+' => local.checked_sub(off), b'-' => Some(local + off), _ => None }
+}
+/// A probe of any node (`pav-probe-…`, labelled `pavilion.job=probe`) made before `before` (Unix ms).
+fn old_probe(row: &Value, before: u64) -> bool {
+    let (name, labels) = named(row);
+    name.is_some_and(|n| n.starts_with("pav-probe-")) && labels["pavilion.job"] == "probe" && made_ms(row).is_some_and(|t| t < before)
+}
+/// Stopped probe sandboxes of any node made before `before`: a test node whose folder is gone never comes back for its
+/// own, and their networks stay in use (seen 7 Dec 2026). Never a job's, never one that runs, never one without our label.
+fn dead_probes(list: &[Value], before: u64) -> Vec<String> {
+    let stopped = |c: &Value| ["stopped", "exited"].iter().any(|s| c["status"] == *s || c["status"]["state"] == *s || c["State"] == *s);
+    list.iter().filter(|c| stopped(c) && old_probe(c, before)).filter_map(|c| named(c).0.map(String::from)).collect()
+}
+/// A probe ends within minutes: one this old is nobody's any more.
+const DEAD_PROBE: u64 = 60 * 60_000;
+/// The installed node's clean-up after other nodes' probes. Without `--force`: one that runs after all is refused by the tool.
+async fn sweep_dead_probes(rt: &Runtime) {
+    let before = now_ms().saturating_sub(DEAD_PROBE);
+    for n in dead_probes(&sandboxes(rt).await, before) {
+        match cli(rt, &[if *rt == Runtime::Apple { "delete" } else { "rm" }, &n]).await { Ok(_) => eprintln!("removed {n}, a check's sandbox left by a node that is gone"), Err(e) => { stays(&n, &e.to_string()); } }
+    }
+    for n in networks(rt).await.iter().filter(|n| old_probe(n, before)).filter_map(|n| named(n).0) { drop_network(rt, n).await; }
+}
 /// The networks in a runtime's list that this node made and may delete (`sweepable`, as for sandboxes); with `before`
-/// (`2026-12-07T01:32`), only those of its probes made earlier than that.
-fn stale_networks(list: &[Value], me: &str, legacy: bool, before: Option<&str>) -> Vec<String> {
+/// (Unix ms), only those of its probes made earlier than that.
+fn stale_networks(list: &[Value], me: &str, legacy: bool, before: Option<u64>) -> Vec<String> {
     list.iter().filter_map(|n| {
-        let (name, labels) = if n["configuration"].is_object() { (&n["configuration"]["name"], &n["configuration"]["labels"]) } else { (&n["name"], &n["labels"]) };
-        let name = name.as_str().filter(|n| n.starts_with("pav-"))?;
-        let old = before.map_or(true, |b| labels["pavilion.job"] == "probe" && n["configuration"]["creationDate"].as_str().is_some_and(|c| c < b));
-        (old && sweepable(labels, me, legacy)).then(|| name.to_string())
+        let (name, labels) = named(n);
+        let name = name.filter(|n| n.starts_with("pav-"))?;
+        (before.map_or(true, |b| old_probe(n, b)) && sweepable(labels, me, legacy)).then(|| name.to_string())
     }).collect()
 }
 /// Removes networks left without their sandbox (the node ended between making the two). One in use is refused by the tool.
-async fn sweep_networks(rt: &Runtime, legacy: bool, before: Option<&str>) {
-    for n in stale_networks(&networks(rt).await, node_id(), legacy, before) {
-        let _ = match rt { Runtime::Apple => cli(rt, &["network", "delete", &n]).await, Runtime::Podman { .. } => cli(rt, &["network", "rm", &n]).await };
-    }
+async fn sweep_networks(rt: &Runtime, legacy: bool, before: Option<u64>) {
+    let cut = crate::cut::sandboxes();
+    for n in stale_networks(&networks(rt).await, node_id(), legacy, before).into_iter().filter(|n| !crate::plan_box::named_elsewhere(n) && !cut.contains(n)) { drop_network(rt, &n).await; }
 }
 /// A free /24 for a job's network (1–250) or a probe's (251–254 first, then any).
 fn free_subnet(list: &[Value], probe: bool) -> Result<String> {
@@ -278,17 +361,20 @@ fn free_subnet(list: &[Value], probe: bool) -> Result<String> {
     probes.into_iter().map(|n| format!("10.89.{n}.0/24")).find(|c| !used.contains(&c.as_str())).ok_or_else(|| anyhow!("no free job subnet in 10.89.0.0/16"))
 }
 
-pub async fn running_memory_mib() -> u64 {
+pub async fn running_memory_mib() -> u64 { others_memory_mib("").await }
+/// The memory of the sandboxes running now, but for this one.
+pub(crate) async fn others_memory_mib(name: &str) -> u64 {
     let Ok(rt) = detect() else { return 0 };
     if rt != Runtime::Apple { return 0; } // Podman: the node's own record of running jobs is used instead.
     json(&rt, &["list", "--format", "json"]).await.iter()
-        .filter(|c| c["configuration"]["labels"].get("pavilion.job").is_some())
+        .filter(|c| c["configuration"]["labels"].get("pavilion.job").is_some() && c["configuration"]["id"] != name)
         .map(|c| c["configuration"]["resources"]["memoryInBytes"].as_u64().unwrap_or(0) >> 20).sum()
 }
 
 pub async fn stop(job: &str) { stop_within(job, Duration::from_secs(20)).await }
 /// `most`: how long reading out the files of a job without a repository may take first (keep.rs).
 pub async fn stop_within(job: &str, most: Duration) {
+    crate::plan_box::end(job); // a turn on a subscription runs in a VM of its own
     #[cfg(unix)]
     if macos_vm::stop_job(job) { return; }
     if let Some(stopped) = warm_waiting().lock().unwrap().get_mut(job) { *stopped = true; } // it waits for another step: it never starts
@@ -307,12 +393,13 @@ pub async fn stop_within(job: &str, most: Duration) {
 pub const END_AGENT: &str = r#"for d in /proc/[0-9]*; do
   set -f; set -- $(tr '\000' '\n' < "$d/cmdline" 2>/dev/null | head -n 3); set +f
   a=${1##*/}; b=${2##*/}
-  case "$a:$b:${3:-}" in timeout:*:claude|timeout:*:codex|timeout:*:gemini|claude:*|codex:*|gemini:*|*:claude:*|*:codex:*|*:gemini:*) kill "-$SIG" "${d#/proc/}" 2>/dev/null;; esac
+  case "$a:$b:${3:-}" in timeout:*:claude|timeout:*:codex|timeout:*:gemini|timeout:*:pi|claude:*|codex:*|gemini:*|pi:*|*:claude:*|*:codex:*|*:gemini:*|*:pi:*) kill "-$SIG" "${d#/proc/}" 2>/dev/null;; esac
 done; :"#;
 
 /// Stops a job and lets it save first, `wait` at most: an agent job's agent is ended, and its sandbox goes when its script
 /// has pushed, or when the time is up, whatever runs in it. Any other job has nothing to push and stops now.
 pub async fn stop_saved(job: &str, wait: Duration) {
+    crate::plan_box::end(job);
     let until = std::time::Instant::now() + wait;
     let busy = || async { warm_boxes().lock().await.iter().find(|(k, b)| k.starts_with("agent|") && b.busy && b.ready && b.job == job).map(|(_, b)| b.name.clone()) };
     let Some(name) = busy().await else { return stop_within(job, wait).await };
@@ -325,6 +412,61 @@ pub async fn stop_saved(job: &str, wait: Duration) {
         if !killed && std::time::Instant::now() > hard { killed = true; let _ = tokio::time::timeout(until.saturating_duration_since(std::time::Instant::now()).min(Duration::from_secs(6)), end("KILL")).await; }
     }
     if busy().await.is_some() { stop_within(job, Duration::from_secs(5)).await; }
+}
+
+/// Ends everything in a sandbox but its first process, which keeps it up.
+const END_ALL: &str = "kill -9 -1 2>/dev/null; :";
+/// The node is stopping (cut.rs): a job's agent is ended, so its script saves now; of any other job, everything is.
+pub(crate) async fn end_work(job: &str, hard: bool) {
+    crate::plan_box::end(job);
+    let at = warm_boxes().lock().await.iter().find(|(_, b)| b.busy && b.ready && b.job == job).map(|(k, b)| (k.starts_with("agent|"), b.name.clone()));
+    match at {
+        Some((true, n)) => { exec_in(&n, &[("SIG".into(), if hard { "KILL" } else { "TERM" }.into())], END_AGENT, 5).await; }
+        Some((false, n)) => { exec_in(&n, &[], END_ALL, 5).await; }
+        None => {}
+    }
+}
+/// Stops a sandbox and keeps its disk.
+pub(crate) async fn halt(name: &str) { if let Ok(rt) = detect() { let _ = cli(&rt, &["stop", "--time", "1", name]).await; } }
+/// A sandbox as a stopped node left it, up again with nothing running in it. False: there is none. Err: the runtime
+/// doesn't answer, or can't start it.
+pub(crate) async fn wake(name: &str) -> Result<bool> {
+    let rt = detect()?;
+    let up = match rt {
+        Runtime::Apple => serde_json::from_str::<Vec<Value>>(&cli(&rt, &["list", "--all", "--format", "json"]).await?)?.iter().find(|c| c["configuration"]["id"] == name).map(apple_running),
+        Runtime::Podman { .. } => match cli(&rt, &["inspect", "--type", "container", "--format", "{{.State.Running}}", name]).await { Ok(s) => Some(s.trim() == "true"), Err(e) if gone(&e.to_string()) => None, Err(e) => return Err(e) },
+    };
+    match up {
+        None => return Ok(false),
+        Some(false) => { cli(&rt, &["start", name]).await?; }
+        // What ran when the node stopped may still run: as its own user, and as root where the image's user isn't.
+        Some(true) => for user in [&[][..], &["--user", "0"][..]] { let mut a = vec!["exec"]; a.extend(user); a.extend([name, "sh", "-c", END_ALL]); let _ = cli(&rt, &a).await; },
+    }
+    Ok(true)
+}
+/// One of the node's own scripts in a sandbox left by a stopped node, with a broker for that job: no grant, no account, no
+/// packages, no private destination. All it opens is SSH, which the pavilion allows or not.
+pub(crate) async fn save_in(name: &str, job: &str, env: Vec<(String, String)>, script: &str, gate: &str, pavilion: &str, key: ed25519_dalek::SigningKey) -> Result<Outcome> {
+    let rt = detect()?;
+    #[cfg(windows)]
+    let net = wsl::ensure_ready().await?;
+    let (gw, subnet) = gateway_and_subnet(&rt, &serde_json::from_str(&cli(&rt, &["network", "inspect", name]).await?)?);
+    let sub = parse_subnet(&subnet).filter(|_| !gw.is_empty()).ok_or_else(|| anyhow!("its network has no address"))?;
+    #[cfg(windows)]
+    let (job_sub, sub) = (sub, net.subnet);
+    let broker = Arc::new(Broker { gate: gate.into(), pavilion: pavilion.into(), job: job.into(), key, grants: HashMap::new(), subnet: sub,
+        http: crate::tls::builder().redirect(reqwest::redirect::Policy::none()).build()?, role: None, work: None, slot: None, packages: vec![], private: vec![] });
+    let (port, task) = broker.serve().await?;
+    let _task = AbortOnDrop(task);
+    #[cfg(windows)]
+    let _relay = wsl::relay(&net, port, job_sub).await?;
+    let spec = JobSpec { job: job.into(), project: String::new(), image: String::new(), cmd: script.into(), cpus: 0, memory_mib: 0, timeout_s: crate::agent::GIT_MARGIN_S, grants: HashMap::new(), env, warm: None, slot: None, packages: vec![], rosetta: false, private: vec![] };
+    let env = job_env(&spec, &format!("http://{gw}:{port}"));
+    let mut args: Vec<String> = vec!["exec".into()];
+    args.extend(env.args());
+    for a in [name, "sh", "-c", RUN_CMD] { args.push(a.to_string()); }
+    let (exit_code, output, note) = finish(job_output(&rt, &args, &env, true), spec.timeout_s, String::new()).await;
+    Ok(Outcome { exit_code, output: tail(output), note })
 }
 
 /// The job network's gateway (where the broker answers) and subnet.
@@ -382,10 +524,13 @@ pub(crate) async fn finish(child: impl std::future::Future<Output = std::io::Res
     }
 }
 /// The runtime's tool with a job's own command in it: the end of what it prints (`JOB_OUTPUT`).
-fn job_output(rt: &Runtime, args: &[String], end_with_us: bool) -> impl std::future::Future<Output = std::io::Result<std::process::Output>> {
-    let mut c = runtime_command(rt.cli());
-    c.args(args).kill_on_drop(end_with_us);
-    output_tail(c, JOB_OUTPUT, None)
+fn job_output(rt: &Runtime, args: &[String], env: &SandboxEnv, end_with_us: bool) -> impl std::future::Future<Output = std::io::Result<std::process::Output>> {
+    let (mut c, input) = env.command(rt.cli(), args);
+    c.kill_on_drop(end_with_us);
+    // Ctrl-C in the node's terminal ends the node, not the job's tool: the job saves first (cut.rs).
+    #[cfg(unix)]
+    if !end_with_us { c.process_group(0); }
+    output_fed(c, input, JOB_OUTPUT, None)
 }
 pub(crate) fn tail(s: String) -> String { s.chars().rev().take(16_000).collect::<String>().chars().rev().collect() }
 
@@ -431,16 +576,13 @@ pub async fn run_hooked(spec: JobSpec, gate: &str, pavilion: &str, key: ed25519_
     let _relay = match wsl::relay(&net, port, job_sub).await { Ok(r) => r, Err(e) => { drop(broker_task); remove(&rt, &name).await; return Err(e); } };
 
     // 3. The sandbox, with only the broker's address (and SSH through it, when the image has ssh).
-    let broker_url = format!("PAVILION_BROKER=http://{gw}:{port}");
-    let cmd = crate::broker::with_private_setup(&with_ssh_setup(&spec.cmd));
-    let (proj_l, job_env) = (format!("pavilion.project={}", spec.project), format!("PAVILION_JOB={}", spec.job));
+    let (proj_l, env) = (format!("pavilion.project={}", spec.project), job_env(&spec, &format!("http://{gw}:{port}")));
     let mut args: Vec<String> = vec!["run".into()];
     if rt == Runtime::Apple { args.extend(["--progress".into(), "none".into()]); }
     args.extend(sandbox_flags(&rt, &name, &spec));
-    args.extend(env_args(&spec.env, &format!("http://{gw}:{port}")));
-    args.extend(private_env_args(&spec.private));
-    for a in ["--label", &label, "--label", &proj_l, "-e", &broker_url, "-e", &job_env, &spec.image, "sh", "-c", &cmd] { args.push(a.to_string()); }
-    let (exit_code, output, note) = finish(job_output(&rt, &args, false), spec.timeout_s, format!("sandbox: {}", rt.describe())).await;
+    args.extend(env.args());
+    for a in ["--label", &label, "--label", &proj_l, &spec.image, "sh", "-c", RUN_CMD] { args.push(a.to_string()); }
+    let (exit_code, output, note) = finish(job_output(&rt, &args, &env, false), spec.timeout_s, format!("sandbox: {}", rt.describe())).await;
     // 4. Nothing is kept: sandbox, disk and network go; the next job (or project) starts from scratch. The hook's rule
     // closes after the network goes (`_down`, when this returns).
     drop(broker_task);
@@ -502,6 +644,7 @@ async fn run_warm(spec: JobSpec, gate: &str, pavilion: &str, key: ed25519_dalek:
     };
     // However this is left from here (an error, the job's task cut short), the sandbox doesn't stay "busy" for good.
     let mut held = Held { key: w.key.clone(), name: name.clone(), job: spec.job.clone(), done: false };
+    crate::cut::placed(&spec.job, &name); // from here on a restart saves what it did
     let reused = at.is_some();
     let (gw, sub) = match at {
         Some(x) => x,
@@ -538,16 +681,17 @@ async fn run_warm(spec: JobSpec, gate: &str, pavilion: &str, key: ed25519_dalek:
         held.remove(&rt).await; // half set up: the next step starts a new one
         return Err(anyhow!(e));
     }
-    let (broker_url, job_env) = (format!("PAVILION_BROKER=http://{gw}:{port}"), format!("PAVILION_JOB={}", spec.job));
-    let cmd = crate::broker::with_private_setup(&with_ssh_setup(&spec.cmd));
+    crate::show::before(&spec.job, &name).await; // an agent job's picture folder, empty (show.rs)
+    crate::plan_box::place(&spec.job, crate::plan_box::Place::Box { name: name.clone(), user: None });
+    let env = job_env(&spec, &format!("http://{gw}:{port}"));
     let mut args: Vec<String> = vec!["exec".into()];
-    args.extend(env_args(&spec.env, &format!("http://{gw}:{port}")));
-    args.extend(private_env_args(&spec.private));
-    for a in ["-e", &broker_url, "-e", &job_env, &name, "sh", "-c", &cmd] { args.push(a.to_string()); }
-    let (exit_code, output, note) = finish(job_output(&rt, &args, false), spec.timeout_s,
+    args.extend(env.args());
+    for a in [&name, "sh", "-c", RUN_CMD] { args.push(a.to_string()); }
+    let (exit_code, output, note) = finish(job_output(&rt, &args, &env, false), spec.timeout_s,
         format!("sandbox: {} · warm, {}", rt.describe(), if reused { "reused from this task's last step" } else { "new" })).await;
     drop(broker_task);
     crate::keep::collect(&spec.job, &name, Duration::from_secs(30)).await; // however it ended, and before anything else uses the sandbox
+    crate::show::collect(&spec.job, &name).await;
     // A step that ran out of time may have left the sandbox in a bad state: don't reuse it.
     if note.starts_with("stopped after") { held.remove(&rt).await; } else { held.free().await; }
     Ok(Outcome { exit_code, output: tail(output), note })
@@ -601,6 +745,7 @@ pub async fn start_long(name: &str, label: &str, image: &str, memory_mib: u64, c
     #[cfg(windows)]
     return Err(anyhow!("hosted roles run on macOS and Linux for now"));
     let rt = detect()?;
+    clear_leftover(&rt, name).await;
     let (gw, sub) = make_network(&rt, name, label).await?;
     let spec = JobSpec { job: String::new(), project: String::new(), image: image.into(), cmd: String::new(), cpus, memory_mib, timeout_s: 0, grants: HashMap::new(), env: vec![], warm: None, slot: None, packages: vec![], rosetta: false, private: vec![] };
     let mut args: Vec<String> = vec!["run".into(), "-d".into()];
@@ -609,6 +754,17 @@ pub async fn start_long(name: &str, label: &str, image: &str, memory_mib: u64, c
     for a in ["--label", label, image, "tail", "-f", "/dev/null"] { args.push(a.into()); }
     if let Err(e) = cli(&rt, &args.iter().map(|s| s.as_str()).collect::<Vec<_>>()).await { remove(&rt, name).await; return Err(e); }
     Ok((gw, sub))
+}
+
+/// What a hosted role's last sandbox left under the same name, when removing it failed because the container service was
+/// down: its network then refused every new start (8 Dec 2026). Only this node's own; another node's is left alone.
+async fn clear_leftover(rt: &Runtime, name: &str) {
+    let (boxes, nets) = (sandboxes(rt).await, networks(rt).await);
+    if leftover(&boxes, &nets, name, node_id()) { remove(rt, name).await; }
+}
+fn leftover(boxes: &[Value], nets: &[Value], name: &str, me: &str) -> bool {
+    let mut rows = boxes.iter().chain(nets).map(named).filter(|(n, _)| *n == Some(name)).peekable();
+    rows.peek().is_some() && rows.all(|(_, labels)| sweepable(labels, me, false))
 }
 
 /// Whether an Apple `container list --format json` row is running. Container 1.5 made `status` an object
@@ -628,10 +784,11 @@ pub async fn alive(name: &str) -> bool {
 /// Runs a script in a long-lived sandbox with these environment variables; (exit code, output, note).
 pub async fn exec_in(name: &str, env: &[(String, String)], script: &str, timeout_s: u64) -> (i32, String, String) {
     let rt = match detect() { Ok(rt) => rt, Err(e) => return (-1, String::new(), e.to_string()) };
+    let env = SandboxEnv(env.to_vec());
     let mut args: Vec<String> = vec!["exec".into()];
-    for (k, v) in env { args.push("-e".into()); args.push(format!("{k}={v}")); }
+    args.extend(env.args());
     for a in [name, "sh", "-c", script] { args.push(a.into()); }
-    let (code, out, note) = finish(job_output(&rt, &args, true), timeout_s, format!("sandbox: {}", rt.describe())).await;
+    let (code, out, note) = finish(job_output(&rt, &args, &env, true), timeout_s, format!("sandbox: {}", rt.describe())).await;
     (code, tail(out), note)
 }
 
@@ -696,6 +853,33 @@ pub async fn write_file(name: &str, path: &str, bytes: &[u8]) -> Result<()> {
     let out = tokio::time::timeout(Duration::from_secs(20), child.wait_with_output()).await.map_err(|_| anyhow!("writing {path} took over 20 s"))??;
     if !out.status.success() { return Err(anyhow!("{}", String::from_utf8_lossy(&out.stderr).trim().chars().take(160).collect::<String>())); }
     Ok(())
+}
+
+/// A program in a sandbox whose output is read line by line; its errors go nowhere. It ends when the child is dropped.
+pub(crate) async fn exec_lines(name: &str, env: &[(String, String)], script: &str) -> Result<tokio::process::Child> {
+    use tokio::io::AsyncWriteExt;
+    let (rt, env) = (detect()?, SandboxEnv(env.to_vec()));
+    let mut args: Vec<String> = vec!["exec".into()];
+    args.extend(env.args());
+    for a in [name, "sh", "-c", script] { args.push(a.into()); }
+    let (mut c, input) = env.command(rt.cli(), &args);
+    c.stdin(if input.is_some() { std::process::Stdio::piped() } else { std::process::Stdio::null() }).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).kill_on_drop(true);
+    let mut child = c.spawn().context("running the sandbox's exec")?;
+    if let (Some(b), Some(mut i)) = (input, child.stdin.take()) { i.write_all(&b).await?; }
+    Ok(child)
+}
+
+/// The volume that holds one subscription's login (plan_box.rs), made when it isn't there. Never swept: only `drop_volume`.
+pub(crate) async fn make_volume(rt: &Runtime, name: &str) -> Result<()> {
+    if cli(rt, &["volume", "inspect", name]).await.is_ok() { return Ok(()); }
+    let label = node_label();
+    let mut a = vec!["volume", "create", "--label", &label];
+    if *rt == Runtime::Apple { a.extend(["-s", "2G"]); }
+    a.push(name);
+    cli(rt, &a).await.map(|_| ())
+}
+pub(crate) async fn drop_volume(rt: &Runtime, name: &str) -> Result<()> {
+    match cli(rt, &["volume", "rm", name]).await { Err(e) if !gone(&e.to_string()) => Err(e), _ => Ok(()) }
 }
 
 /// Removes a sandbox and its network.
@@ -866,16 +1050,20 @@ pub async fn probe_exposure() -> Result<Vec<String>> {
     ports.push(canary_port);
     if let Some(p) = canary6_port { ports.push(p); }
     let name = format!("pav-probe-{}", rand::random::<u32>());
-    if rt == Runtime::Apple { sweep_networks(&rt, false, Some(&crate::accounts::iso(now_ms().saturating_sub(15 * 60_000)))).await; }
+    // One check at a time in this process. What earlier ones left goes first, so repeating it for months leaks nothing.
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one = ONE.lock().await;
+    sweep_networks(&rt, false, Some(now_ms().saturating_sub(15 * 60_000))).await;
+    if sweeps_unlabelled() { sweep_dead_probes(&rt).await; }
     let (gw, _) = make_network_in(&rt, &name, "pavilion.job=probe", &free_subnet(&networks(&rt).await, true)?).await?;
     let mut targets = vec![gw.clone()]; targets.extend(host_ipv4s());
     #[cfg(unix)]
     targets.extend(host_ipv6_beside(&gw));
     let script = probe_script(&targets, &ports);
     let mut args: Vec<String> = match rt {
-        Runtime::Apple => ["run", "--progress", "none", "--name", &name, "--network", &name, "--no-dns", "--arch", "arm64", "-m", "256M", "-c", "1"].iter().map(|s| s.to_string()).collect(),
+        Runtime::Apple => ["run", "--rm", "--progress", "none", "--name", &name, "--network", &name, "--no-dns", "--arch", "arm64", "-m", "256M", "-c", "1"].iter().map(|s| s.to_string()).collect(),
         // NET_RAW only for this probe's own fixed script: its IPv6 neighbour ping.
-        Runtime::Podman { oci } => ["run", "--name", &name, "--network", &name, "--dns", "none", "--runtime", oci, "--memory", "256m", "--cap-drop", "ALL", "--cap-add", "NET_RAW"].iter().map(|s| s.to_string()).collect(),
+        Runtime::Podman { oci } => ["run", "--rm", "--name", &name, "--network", &name, "--dns", "none", "--runtime", oci, "--memory", "256m", "--cap-drop", "ALL", "--cap-add", "NET_RAW"].iter().map(|s| s.to_string()).collect(),
     };
     for a in ["--label", "pavilion.job=probe", "--label", &node_label(), "docker.io/library/alpine:3.22", "sh", "-c", &script] { args.push(a.into()); }
     let mut c = runtime_command(rt.cli()); c.args(&args);
@@ -914,6 +1102,12 @@ mod sweep_tests {
         assert!(!sweepable(&json!({ "pavilion.job": "job_x" }), me, false), "but a test node (its own PAVILION_NODE_HOME) doesn't");
         assert!(!sweepable(&json!({ "pavilion.node": me }), me, true), "no pavilion.job: not a node's sandbox");
         assert!(!sweepable(&Value::Null, me, true));
+        // A hosted role's leftovers are cleared before it starts again: both of one name must be ours.
+        let row = |n: &str, node: &str| json!({ "configuration": { "id": n, "labels": { "pavilion.job": "role-x", "pavilion.node": node } } });
+        let (ours, theirs) = (row("pav-role-x", me), row("pav-role-x", "ffffffffffffffff"));
+        assert!(leftover(&[ours.clone()], &[ours.clone()], "pav-role-x", me) && leftover(&[], &[ours.clone()], "pav-role-x", me), "a network alone stops the start too");
+        assert!(!leftover(&[theirs], &[ours.clone()], "pav-role-x", me), "another node's sandbox is left alone");
+        assert!(!leftover(&[], &[], "pav-role-x", me) && !leftover(&[ours], &[], "pav-role-y", me));
         assert_eq!(node_id().len(), 16);
         assert!(node_label().starts_with("pavilion.node=") && node_id().bytes().all(|b| b.is_ascii_hexdigit()));
     }
@@ -1041,9 +1235,72 @@ mod audit_tests {
         let net = |name: &str, job: &str, node: &str, at: &str| json!({ "configuration": { "name": name, "creationDate": at, "labels": { "pavilion.job": job, "pavilion.node": node } } });
         let l = [net("pav-probe-1", "probe", "me", "2026-12-07T01:00:00Z"), net("pav-probe-2", "probe", "me", "2026-12-07T09:00:00Z"), net("pav-job_1", "job_1", "me", "2026-12-07T01:00:00Z"),
             net("pav-probe-3", "probe", "other", "2026-12-07T01:00:00Z"), json!({ "configuration": { "name": "default", "labels": {} } })];
-        assert_eq!(stale_networks(&l, "me", true, Some("2026-12-07T08:45")), vec!["pav-probe-1"]);
+        assert_eq!(stale_networks(&l, "me", true, crate::slot_auth::rfc3339_ms("2026-12-07T08:45:00Z")), vec!["pav-probe-1"]);
         assert_eq!(stale_networks(&l, "me", true, None), vec!["pav-probe-1", "pav-probe-2", "pav-job_1"]);
         assert_eq!(stale_networks(&[json!({ "name": "pav-x", "labels": { "pavilion.job": "x", "pavilion.node": "me" } })], "me", false, None), vec!["pav-x"]); // Podman's shape
+    }
+
+    #[test]
+    fn stopped_probes_of_nodes_that_are_gone_are_cleaned_and_nothing_else() {
+        let at = |t: &str| crate::slot_auth::rfc3339_ms(t).unwrap();
+        // `container list --all --format json` and `container network list --format json`, as Apple container 1.5 writes them.
+        let c = |id: &str, job: &str, state: Value, made: &str| json!({ "id": id, "status": state, "configuration": { "id": id, "creationDate": made, "labels": { "pavilion.job": job, "pavilion.node": "ffffffffffffffff" }, "networks": [{ "network": id }] } });
+        let old = "2026-12-06T23:10:00Z";
+        let list = [c("pav-probe-1", "probe", json!({ "state": "stopped" }), old), c("pav-probe-2", "probe", json!("stopped"), old),
+            c("pav-probe-3", "probe", json!({ "state": "running", "networks": [] }), old), c("pav-probe-4", "probe", json!({ "state": "stopped" }), "2026-12-07T11:30:00Z"),
+            c("pav-job_1", "job_1", json!({ "state": "stopped" }), old), c("pav-probe-5", "job_2", json!({ "state": "stopped" }), old), c("mine", "probe", json!({ "state": "stopped" }), old),
+            json!({ "id": "pav-probe-6", "status": { "state": "stopped" }, "configuration": { "id": "pav-probe-6", "creationDate": old, "labels": {} } }),
+            json!({ "id": "pav-probe-7", "status": { "state": "stopped" }, "configuration": { "id": "pav-probe-7", "labels": { "pavilion.job": "probe" } } }), // no date: left
+            json!({ "id": "buildkit", "status": { "state": "stopped" }, "configuration": { "id": "buildkit", "creationDate": old, "labels": { "com.apple.container.plugin": "builder" } } })];
+        let hour_ago = at("2026-12-07T11:00:00Z");
+        assert_eq!(dead_probes(&list, hour_ago), vec!["pav-probe-1", "pav-probe-2"]);
+        // Its network, made by a node before 0.4.0, carries only the job label.
+        let n = |name: &str, labels: Value, made: &str| json!({ "id": name, "configuration": { "name": name, "creationDate": made, "labels": labels, "mode": "hostOnly" }, "status": { "ipv4Subnet": "10.89.251.0/24" } });
+        let nets = [n("pav-probe-1", json!({ "pavilion.job": "probe" }), old), n("pav-probe-4", json!({ "pavilion.job": "probe" }), "2026-12-07T11:30:00Z"), n("pav-job_1", json!({ "pavilion.job": "job_1" }), old),
+            n("default", json!({ "com.apple.container.resource.role": "builtin" }), old)];
+        assert_eq!(nets.iter().filter(|x| old_probe(x, hour_ago)).filter_map(|x| named(x).0).collect::<Vec<_>>(), vec!["pav-probe-1"]);
+        // Podman: `ps` gives seconds, `network ls` local time with its offset.
+        let p = |state: &str| json!({ "Names": ["pav-probe-8"], "Labels": { "pavilion.job": "probe" }, "State": state, "Created": at(old) / 1000 });
+        assert_eq!(dead_probes(&[p("exited")], hour_ago), vec!["pav-probe-8"]);
+        assert!(dead_probes(&[p("running")], hour_ago).is_empty() && dead_probes(&[p("created")], hour_ago).is_empty());
+        for (t, utc) in [("2026-12-07T12:30:00.123456789+02:00", "2026-12-07T10:30:00Z"), ("2026-12-07T05:00:00-05:30", "2026-12-07T10:30:00Z"), ("2026-12-07T10:30:00Z", "2026-12-07T10:30:00Z")] {
+            assert_eq!(made_ms(&json!({ "name": "x", "created": t })), Some(at(utc)), "{t}");
+        }
+        assert_eq!(made_ms(&json!({ "name": "x", "created": "yesterday" })), None);
+    }
+
+    #[test]
+    fn a_network_that_cannot_be_deleted_is_said_once() {
+        assert!(stays("pav-probe-said", "cannot delete subnet 10.89.252.0/24 with referring containers"));
+        assert!(!stays("pav-probe-said", "cannot delete subnet 10.89.252.0/24 with referring containers"));
+        for e in ["Error: notFound: \"network pav-x\"", "not found", "unable to find network with name or ID pav-x: network not found", "Error: no such container"] { assert!(!stays("pav-probe-gone", e), "{e}"); }
+    }
+
+    /// Nothing of a job is on the runtime tool's command line: run here with a stand-in for that tool that does what
+    /// `exec -e NAME … sh -c script` does.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prompts_and_commands_stay_off_the_command_line() {
+        let prompt = "the secret plan\n".repeat(3000);
+        let spec = JobSpec { job: "job_q".into(), project: "p".into(), image: "alpine:3.22".into(), cmd: "echo \"$PAVILION_TEST|$0|$#|${PAVILION_CMD-unset}|$OTHER\" 'it'\\''s'; printf %s \"$PAVILION_PROMPT_B64\" | wc -c; exit 7".into(), cpus: 1, memory_mib: 1, timeout_s: 1, grants: HashMap::new(),
+            env: vec![("PAVILION_PROMPT_B64".into(), prompt.clone()), ("PAVILION_TEST".into(), "{broker}/x".into()), ("OTHER".into(), "open".into()), ("DYLD_INSERT_LIBRARIES".into(), "/evil".into()), ("PATH".into(), "/evil".into())],
+            warm: None, slot: None, packages: vec![], rosetta: false, private: vec![] };
+        let env = job_env(&spec, "http://10.89.7.1:47101");
+        let line = env.args();
+        assert!(line.windows(2).any(|w| w == ["-e", "PAVILION_PROMPT_B64"]) && line.windows(2).any(|w| w == ["-e", "PAVILION_CMD"]) && line.contains(&"OTHER=open".to_string()));
+        assert!(!line.iter().any(|a| a.contains("secret plan") || a.contains("wc -c")), "{line:?}");
+        // What the tool itself would read is never put in its environment.
+        let (tool, input) = env.command("container", &line);
+        let set: Vec<String> = tool.as_std().get_envs().map(|(k, _)| k.to_string_lossy().to_string()).collect();
+        assert!(input.is_none() && set.iter().all(|k| k.starts_with("PAVILION_")) && line.windows(2).filter(|w| w[0] == "-e" && !w[1].contains('=')).all(|w| set.contains(&w[1])), "{set:?}");
+        // The command runs as `sh -c` ran it before: its own $0, its quotes, its exit code; the variable is gone.
+        let mut c = Command::new("/bin/sh");
+        c.args(["-c", RUN_CMD]).envs(env.hidden()).env("OTHER", "open").env("HOME", std::env::temp_dir().join("pav-quiet-home"));
+        let o = output_tail(c, 100_000, None).await.unwrap();
+        let out = String::from_utf8_lossy(&o.stdout).to_string();
+        assert!(out.contains("http://10.89.7.1:47101/x|sh|0|unset|open it's"), "{out} {}", String::from_utf8_lossy(&o.stderr));
+        assert!(out.contains(&prompt.len().to_string()) && o.status.code() == Some(7), "{out}");
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join("pav-quiet-home"));
     }
 
     #[cfg(unix)]

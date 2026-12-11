@@ -35,7 +35,7 @@ const MAX_ORDER: usize = 40;
 /// Whether `accounts …` is one of the app's calls (JSON), rather than a person's at a terminal.
 pub fn is_app_call(args: &[String]) -> bool {
     let has = |f: &str| args.iter().any(|a| a == f);
-    matches!(args.first().map(String::as_str), Some("key" | "person" | "order" | "app" | "credits")) || has("--json") || has("--app")
+    matches!(args.first().map(String::as_str), Some("key" | "kinds" | "models" | "person" | "order" | "app" | "credits")) || has("--json") || has("--app")
 }
 
 fn emit(v: &Value) { let mut o = std::io::stdout().lock(); let _ = writeln!(o, "{v}"); let _ = o.flush(); }
@@ -47,7 +47,7 @@ pub async fn cli(args: &[String]) -> Result<()> {
     let r = run(args).await;
     if let Err(e) = &r {
         // The app reads one JSON line; a person at a terminal reads the words (main prints them).
-        if args.iter().any(|a| a == "--json" || a == "--app") || matches!(args.first().map(String::as_str), Some("key" | "order")) {
+        if args.iter().any(|a| a == "--json" || a == "--app") || matches!(args.first().map(String::as_str), Some("key" | "kinds" | "models" | "order")) {
             emit(&json!({ "t": "failed", "error": format!("{e:#}") }));
             std::process::exit(1);
         }
@@ -61,13 +61,66 @@ async fn run(args: &[String]) -> Result<()> {
     match words.as_slice() {
         [] | ["list"] => { emit(&list()); Ok(()) }
         ["app"] => open_app(),
+        ["found"] => { emit(&json!({ "v": V, "found": found().await, "terms": crate::accounts::TERMS_LINE })); Ok(()) }
+        ["add", provider] if flag("--app") => {
+            let harness = crate::accounts::harness_of(provider).ok_or_else(|| anyhow!("the provider is claude or codex"))?;
+            let label = crate::accounts::label_for(harness);
+            tokio::task::spawn_blocking(move || add_app(harness, &label)).await?
+        }
         ["add", provider, label] if flag("--app") => {
             let harness = crate::accounts::harness_of(provider).ok_or_else(|| anyhow!("the provider is claude, codex or gemini"))?;
             let label = label_of(label)?;
             tokio::task::spawn_blocking(move || add_app(harness, &label)).await?
         }
+        // What the app's Add an API key offers: each service, the harnesses it can run here and the APIs it speaks.
+        ["kinds"] => { emit(&json!({ "t": "kinds", "key_kinds": key_kinds(crate::agent::image_for("pi").await.is_some()) })); Ok(()) }
+        // The models a general key's service offers, for the app's picker (no model is ever typed): its own list, asked
+        // of its own host with the key (OpenRouter's is public, so its key is optional). Only names come back.
+        ["models", vendor] => {
+            let g = crate::slot_auth::general(vendor).ok_or_else(|| anyhow!("the service is openrouter, overblast or custom"))?;
+            let opt = |k: &str| args.iter().find_map(|a| a.strip_prefix(&format!("--{k}="))).map(str::trim).filter(|v| !v.is_empty());
+            let base = if g.id == "custom" { opt("base").ok_or_else(|| anyhow!("a custom service needs its https address"))? } else { g.base };
+            let (host, path) = crate::slot_auth::base_parts(base).map_err(|e| anyhow!(e))?;
+            let mut key = Zeroizing::new(String::new());
+            std::io::stdin().lock().take(1024).read_line(&mut key)?;
+            let key = Zeroizing::new(key.trim().to_string());
+            if !key.is_empty() { crate::slot_auth::general_key_shape(g, &key).map_err(|e| anyhow!(e))?; }
+            if key.is_empty() && g.id != "openrouter" { bail!("paste the key first: {} lists its models to its own keys only", g.name); }
+            let models = list_models(g.id == "custom", &host, &path, &key).await?;
+            emit(&json!({ "t": "models", "models": models }));
+            Ok(())
+        }
+        ["key", "sponsoredtokens" | "sponsored-tokens", _] => {
+            bail!("a Sponsored Tokens key is for chat only, never for agent work (its answers carry a sponsor's line that must stay): add it in the pavilion's vault on the web")
+        }
+        ["key", vendor, label] if crate::slot_auth::general(vendor).is_some() || crate::slot_auth::service(vendor).is_some() => {
+            let label = label_of(label)?;
+            let opt = |k: &str| args.iter().find_map(|a| a.strip_prefix(&format!("--{k}="))).map(str::trim).filter(|v| !v.is_empty());
+            let g = crate::slot_auth::general(vendor);
+            let name = g.map(|g| g.name).or(crate::slot_auth::service(vendor).map(|s| s.name)).unwrap_or("its");
+            let mut key = Zeroizing::new(String::new());
+            let _quiet = Quiet::on();
+            if _quiet.is_some() { eprint!("Paste your {name} API key (not shown) and press Enter: "); }
+            std::io::stdin().lock().take(1024).read_line(&mut key)?;
+            if _quiet.is_some() { eprintln!(); }
+            if g.is_some() {
+                // Pi where it is here, unless the person picked Claude Code or Codex; the model is required (the service has many).
+                let pi = crate::agent::image_for("pi").await.is_some();
+                let harness = opt("harness").unwrap_or(if pi { "pi" } else { "claude-code" });
+                if harness == "pi" && !pi { bail!("Pi isn't on this computer (node/images/pi/build.sh adds it): pick Claude Code or Codex"); }
+                let model = opt("model").ok_or_else(|| anyhow!("name the model with --model=, like --model=anthropic/claude-sonnet-4.5"))?;
+                let id = crate::accounts::put_general(vendor, harness, &label, key.trim(), opt("base"), opt("api"), model)?;
+                drop(key);
+                emit(&json!({ "t": "done", "slot": id, "harness": harness, "label": label, "auth": "api-key", "provider": vendor }));
+            } else {
+                let id = crate::accounts::put_service(vendor, &label, key.trim())?;
+                drop(key);
+                emit(&json!({ "t": "done", "slot": id, "harness": vendor, "label": label, "auth": "service-key", "provider": vendor }));
+            }
+            Ok(())
+        }
         ["key", vendor, label] => {
-            let harness = crate::slot_auth::harness_of_vendor(vendor).ok_or_else(|| anyhow!("the provider is anthropic, openai or google"))?;
+            let harness = crate::slot_auth::harness_of_vendor(vendor).ok_or_else(|| anyhow!("the provider is anthropic, openai, google, openrouter, overblast, custom or prson"))?;
             let label = label_of(label)?;
             // The key is read from stdin, never taken from the command line (where other programs on this computer see it).
             let mut key = Zeroizing::new(String::new());
@@ -81,7 +134,7 @@ async fn run(args: &[String]) -> Result<()> {
             Ok(())
         }
         [op @ ("disable" | "enable" | "remove"), provider, label] => {
-            let harness = crate::accounts::harness_of(provider).ok_or_else(|| anyhow!("the provider is claude, codex or gemini"))?;
+            let harness = crate::accounts::kind_of(provider).ok_or_else(|| anyhow!("the provider is claude, codex, gemini, pi or prson"))?;
             let label = label_of(label)?;
             let hit = if *op == "remove" { crate::accounts::remove(harness, &label)? } else { crate::accounts::set_disabled(harness, &label, *op == "disable")? };
             if !hit { bail!("no {} slot called {label} on this machine", crate::slot_auth::by_harness(harness).map(|p| p.name).unwrap_or(harness)); }
@@ -105,7 +158,7 @@ async fn run(args: &[String]) -> Result<()> {
             emit(&v);
             Ok(())
         }
-        _ => bail!("usage: pavilion-node accounts --json | add <provider> <label> --app | key <vendor> <label> | disable|enable|remove <provider> <label> --json | person [sign-in|sign-out] | order [set]"),
+        _ => bail!("usage: pavilion-node accounts --json | add <provider> <label> --app | key <vendor> <label> [--harness=pi|claude-code|codex --model=<model> --api=chat|messages|responses --base=https://…] | disable|enable|remove <provider> <label> --json | person [sign-in|sign-out] | order [set]"),
     }
 }
 
@@ -177,11 +230,36 @@ fn open_app() -> Result<()> {
 
 /* ---------------------------------------------------------------- the list */
 
-/// Whether a provider's CLI is installed here (on PATH), so the app can say "install it first" before a sign-in.
-fn on_path(cli: &str) -> bool {
-    let Some(path) = std::env::var_os("PATH") else { return false };
-    let exts: &[&str] = if cfg!(windows) { &[".exe", ".cmd", ".bat", ""] } else { &[""] };
-    std::env::split_paths(&path).any(|d| exts.iter().any(|e| d.join(format!("{cli}{e}")).is_file()))
+/// The AI tools on this computer that have a plan login, and whether each says it is signed in, for setup's checkboxes. Each
+/// tool is asked itself (`claude auth status`, `codex login status`); its files are never read, and nothing it says but yes
+/// or no is kept. `signed_in` is null for one that can't say.
+pub async fn found() -> Vec<Value> {
+    let mut out = vec![];
+    for (harness, args, yes) in [("claude-code", &["auth", "status", "--json"][..], "\"loggedIn\":true"), ("codex", &["login", "status"][..], "usingchatgpt"), ("grok", &[][..], "")] {
+        let p = crate::slot_auth::by_harness(harness).expect("a known harness");
+        let Some(exe) = tool(p.cli).filter(|_| PLANS.contains(&harness)) else { continue };
+        let signed = if args.is_empty() { None } else {
+            let mut c = tokio::process::Command::new(&exe);
+            c.args(args).stdin(std::process::Stdio::null()).current_dir(std::env::temp_dir());
+            crate::sandbox::output_tail(c, 16 << 10, Some(std::time::Duration::from_secs(15))).await.ok().map(|o| {
+                let said: String = [o.stdout, o.stderr].iter().flat_map(|b| String::from_utf8_lossy(b).chars().filter(|c| !c.is_whitespace()).collect::<Vec<_>>()).collect();
+                o.status.success() && (said.contains(yes) || said.to_lowercase().contains(yes))
+            })
+        };
+        let have = crate::accounts::load().iter().any(|s| s.harness == harness && s.boxed && !s.signed_out);
+        out.push(json!({ "harness": harness, "provider": p.name, "vendor": crate::slot_auth::vendor_name(harness), "signed_in": signed, "added": have }));
+    }
+    out
+}
+/// A tool on the PATH, or where its own installer puts it (an app's PATH is short).
+fn tool(cli: &str) -> Option<std::path::PathBuf> {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(std::path::PathBuf::from);
+    let mut dirs: Vec<std::path::PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    if let Some(h) = home { for d in [".local/bin", ".claude/local", ".grok/bin", ".npm-global/bin", "AppData/Roaming/npm"] { dirs.push(h.join(d)); } }
+    if cfg!(target_os = "macos") { dirs.push("/opt/homebrew/bin".into()); }
+    if cfg!(unix) { dirs.push("/usr/local/bin".into()); }
+    let exts: &[&str] = if cfg!(windows) { &[".exe", ".cmd"] } else { &[""] };
+    dirs.iter().filter(|d| d.is_absolute()).find_map(|d| exts.iter().map(|e| d.join(format!("{cli}{e}"))).find(|p| p.is_file()))
 }
 
 /// This machine's slots, as the app draws them. The same facts the pavilion gets (accounts.rs `report`), with words for
@@ -193,9 +271,13 @@ pub fn list() -> Value {
         let rep = held.as_array().and_then(|a| a.iter().find(|r| r["slot"] == s.id.as_str())).cloned().unwrap_or(Value::Null);
         let p = crate::slot_auth::by_harness(&s.harness);
         let today = crate::accounts::day_of(now);
+        // A general key's or a service key's service names the vendor; else the harness's own provider does.
+        let service = crate::slot_auth::general(&s.provider).map(|g| g.name).or(crate::slot_auth::service(&s.provider).map(|v| v.name));
+        let base_host = crate::slot_auth::base_parts(&s.base).ok().map(|(h, _)| h);
         json!({
-            "slot": s.id, "harness": s.harness, "provider": p.map(|p| p.name).unwrap_or(&s.harness), "vendor": crate::slot_auth::vendor_name(&s.harness),
-            "label": s.label, "auth": crate::accounts::auth_word(s), "state": rep["state"],
+            "slot": s.id, "harness": s.harness, "provider": p.map(|p| p.name).or(service).unwrap_or(&s.harness), "vendor": service.unwrap_or(crate::slot_auth::vendor_name(&s.harness)),
+            "service": s.provider, "model": s.model, "api": s.api, "host": base_host,
+            "label": s.label, "auth": crate::accounts::auth_word(s), "state": if rep.is_null() { json!(crate::accounts::state_of(s, false, now)) } else { rep["state"].clone() },
             "limited_until": iso(s.limited_until.filter(|u| *u > now)), "last_used_at": iso(s.last_used_at), "last_limited_at": iso(s.last_limited_at), "added_at": iso(Some(s.added_at).filter(|a| *a > 0)),
             "used_today": if s.tokens_day == today { s.tokens_today } else { 0 }, "plan": s.plan.as_ref().map(crate::plan_usage::report),
         })
@@ -206,7 +288,8 @@ pub fn list() -> Value {
         "node": st.as_ref().map(|s| json!({ "pavilion": s.pavilion, "machine": s.machine, "name": s.name, "gate": s.gate, "running": crate::monitor::running(), "paused": crate::state::paused() })),
         "person": person_view(),
         "slots": slots,
-        "installed": { "claude-code": on_path("claude"), "codex": on_path("codex"), "gemini-cli": on_path("gemini") },
+        // A plan is signed in inside its own VM, so nothing of the provider's has to be installed here.
+        "plans": PLANS,
         "terms": crate::accounts::TERMS_LINE,
         "max_slots": 12,
         // Pavilion credits for your own work on this machine: off unless turned on here (WORK-ROUTING §21e).
@@ -214,10 +297,64 @@ pub fn list() -> Value {
     })
 }
 
+/// A service's `/v1/models`: ids, names, context and price per million tokens where it says them; for OpenRouter only the
+/// models that take tools (an agent needs them). At most 2 000, sorted by name; anything that isn't a plain model id is
+/// left out. No redirect is followed, so the key never goes anywhere but this address; a custom service's is checked at
+/// the connection (slot_auth.rs `public_client`).
+async fn list_models(custom: bool, host: &str, path: &str, key: &str) -> Result<Vec<Value>> {
+    use crate::slot_auth as sa;
+    if custom && sa::through_proxy(host) { bail!("{}", sa::THROUGH_PROXY); }
+    let http = if custom { sa::public_client()? } else { crate::tls::builder().redirect(reqwest::redirect::Policy::none()).build()? };
+    let mut rb = http.get(format!("https://{host}{path}/v1/models")).timeout(std::time::Duration::from_secs(20)).header("accept", "application/json");
+    if !key.is_empty() { rb = rb.bearer_auth(key); }
+    let mut res = rb.send().await.map_err(|e| anyhow!("couldn't reach the service: {}", why(&e.without_url())))?;
+    let status = res.status();
+    if status.as_u16() == 401 || status.as_u16() == 403 { bail!("the service refused this key ({status})"); }
+    if !status.is_success() { bail!("the service answered {status} for its model list"); }
+    let mut bytes = vec![];
+    while let Some(c) = res.chunk().await.map_err(|e| e.without_url())? { if bytes.len() + c.len() > 16 << 20 { bail!("the model list is too large"); } bytes.extend_from_slice(&c); }
+    let v: Value = serde_json::from_slice(&bytes).map_err(|_| anyhow!("the service's model list isn't JSON"))?;
+    Ok(models_from(&v))
+}
+/// An error's innermost words: reqwest's own say only "error sending request".
+fn why(e: &dyn std::error::Error) -> String { let mut e = e; while let Some(s) = e.source() { e = s; } e.to_string() }
+pub fn models_from(v: &Value) -> Vec<Value> {
+    let per_m = |x: &Value| x.as_str().and_then(|s| s.parse::<f64>().ok()).or(x.as_f64()).filter(|p| *p >= 0.0).map(|p| (p * 1e6 * 100.0).round() / 100.0);
+    let mut out: Vec<Value> = v["data"].as_array().into_iter().flatten().filter_map(|m| {
+        let id = m["id"].as_str().filter(|i| crate::slot_auth::general_model_ok(i))?;
+        if let Some(sp) = m["supported_parameters"].as_array() { if !sp.iter().any(|p| p == "tools") { return None; } }
+        let name = m["name"].as_str().map(|n| n.chars().filter(|c| !c.is_control()).take(120).collect::<String>()).unwrap_or_else(|| id.to_string());
+        Some(json!({ "id": id, "name": name, "context": m["context_length"].as_u64().or(m["context_window"].as_u64()),
+            "in_per_m": per_m(&m["pricing"]["prompt"]), "out_per_m": per_m(&m["pricing"]["completion"]) }))
+    }).take(2000).collect();
+    out.sort_by(|a, b| a["name"].as_str().unwrap_or("").to_lowercase().cmp(&b["name"].as_str().unwrap_or("").to_lowercase()));
+    out
+}
+
+/// The kinds of key the app can add, in its menu's order. `chat_only` ones are for the web vault, never kept here. Pi is
+/// offered only where its image is (agent.rs `PI_IMAGE`).
+pub fn key_kinds(pi: bool) -> Value {
+    use crate::slot_auth as sa;
+    let mut v = vec![
+        json!({ "id": "anthropic", "name": "Anthropic", "harnesses": ["claude-code"], "prefix": "sk-ant-" }),
+        json!({ "id": "openai", "name": "OpenAI", "harnesses": ["codex"], "prefix": "sk-" }),
+        json!({ "id": "google", "name": "Google AI Studio", "harnesses": ["gemini-cli"], "prefix": "AIza" }),
+    ];
+    for g in sa::GENERALS {
+        v.push(json!({ "id": g.id, "name": g.name, "harnesses": sa::GENERAL_HARNESSES.into_iter().filter(|h| pi || *h != "pi").collect::<Vec<_>>(), "default_harness": if pi { "pi" } else { "claude-code" }, "apis": g.apis,
+            "prefix": g.prefixes.first(), "needs_model": true, "needs_base": g.id == "custom" }));
+    }
+    for s in sa::SERVICES { v.push(json!({ "id": s.id, "name": s.name, "service": true, "host": s.host, "prefix": s.prefixes.first() })); }
+    v.push(json!({ "id": "sponsoredtokens", "name": "Sponsored Tokens", "chat_only": true }));
+    Value::Array(v)
+}
+
 /* ---------------------------------------------------------------- a plan's own sign-in, on a terminal of the node's */
 
+/// The plans this version can sign in, in the order they are offered.
+pub const PLANS: &[&str] = &["claude-code", "codex"];
 /// Hosts a sign-in may send the person to; a link to any of them is offered to the app as a button.
-const SIGN_IN_HOSTS: &[&str] = &["claude.ai", "console.anthropic.com", "platform.claude.com", "auth.openai.com", "chatgpt.com", "accounts.google.com"];
+const SIGN_IN_HOSTS: &[&str] = &["claude.ai", "claude.com", "console.anthropic.com", "platform.claude.com", "auth.openai.com", "chatgpt.com", "auth.x.ai", "accounts.x.ai", "grok.com"];
 
 /// The https links in a piece of shown text whose host is a sign-in host (the CLI usually opens the browser itself; the
 /// app offers the link too, in case it didn't).
@@ -228,25 +365,36 @@ pub fn sign_in_links(text: &str) -> Vec<String> {
         let tail = &rest[i..];
         let end = tail.find(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == '<' || c == '>' || c.is_control()).unwrap_or(tail.len());
         let url = tail[..end].trim_end_matches(['.', ',', ')', ']']);
-        let host = url["https://".len()..].split(['/', '?', '#', ':']).next().unwrap_or("");
-        if SIGN_IN_HOSTS.contains(&host) && url.len() <= 4096 && !out.iter().any(|u| u == url) { out.push(url.to_string()); }
+        // Read as a browser reads it: `https://claude.ai\@evil.example/` isn't Claude's.
+        let ours = reqwest::Url::parse(url).is_ok_and(|u| u.username().is_empty() && u.password().is_none() && u.port().is_none() && u.host_str().is_some_and(|h| SIGN_IN_HOSTS.contains(&h))) && !url.contains('\\');
+        if ours && url.len() <= 4096 && !out.iter().any(|u| u == url) { out.push(url.to_string()); }
         rest = &tail[end.max(8)..];
     }
     out
 }
 
-/// Runs the provider's own sign-in for the app: its output (redacted: a Claude token never appears) as JSON lines, and
+/// Runs the provider's own sign-in for the app: its output as JSON lines, and
 /// each line the app writes to stdin typed into it (Enter after each). The app closing stdin, or writing `\u0003`
 /// alone, cancels it, and nothing is kept.
 fn add_app(harness: &'static str, label: &str) -> Result<()> {
+    crate::accounts::can_add(harness)?;
     let p = crate::slot_auth::by_harness(harness).expect("a known harness");
-    if !on_path(p.cli) { bail!("{} isn't installed on this computer: install its CLI first ({})", p.name, install_hint(harness)); }
-    let (fresh, program, cli_args, env) = if harness == "claude-code" { (None, "claude", vec!["setup-token"], vec![]) } else {
-        let (f, prog, a, e) = crate::accounts::fresh_sign_in(harness)?;
-        (Some(f), prog, a, e)
-    };
+    let h = tokio::runtime::Handle::current();
+    let id = crate::accounts::plan_id(harness, label)?;
     emit(&json!({ "t": "started", "provider": p.name, "label": label, "terms": crate::accounts::TERMS_LINE }));
-    let mut pty = crate::pty::spawn(program, &cli_args, &env)?;
+    if h.block_on(crate::agent::plan_image(harness)).is_none() { h.block_on(crate::agent_image::ensure(&|l| emit(&json!({ "t": "text", "text": format!("{l}\n") }))))?; }
+    // The provider's own sign-in, in the slot's own VM, on a terminal the app shows.
+    h.block_on(crate::accounts::before_sign_in(&id))?;
+    let b = h.block_on(crate::plan_box::LoginBox::start(&id, harness, None, 1200))?;
+    let r = show_sign_in(harness, &b).and_then(|_| if h.block_on(b.signed_in(harness)) { crate::accounts::put_plan(&id, harness, label) } else { Err(anyhow!("the sign-in didn't finish; nothing was kept")) });
+    h.block_on(b.close()); // a new sign-in that wasn't kept is deleted here (`before_sign_in`)
+    r?;
+    emit(&json!({ "t": "done", "slot": id, "harness": harness, "label": label, "auth": "plan" }));
+    Ok(())
+}
+fn show_sign_in(harness: &str, b: &crate::plan_box::LoginBox) -> Result<()> {
+    let (program, args) = b.sign_in(harness)?;
+    let mut pty = crate::pty::spawn(&program, &args.iter().map(String::as_str).collect::<Vec<_>>(), &[])?;
     // What the CLI prints, read on a thread of its own: a terminal's output may stay open past the program's end
     // (ConPTY until it is closed), so the end is the program's, seen below.
     let mut reader = pty.reader()?;
@@ -271,14 +419,12 @@ fn add_app(harness: &'static str, label: &str) -> Result<()> {
         }
         c2.store(true, std::sync::atomic::Ordering::Relaxed);
     });
-    let mut red = crate::onboard::Redactor::with_placeholder(crate::onboard::SLOT_PLACEHOLDER);
-    // `show` below emits the redacted text only: what the Redactor holds back is the token, never shown.
-    let (mut carry, mut offered, mut ended_at) = (Vec::<u8>::new(), Vec::<String>::new(), None::<std::time::Instant>);
-    let show = |text: &str, offered: &mut Vec<String>| {
-        if text.is_empty() { return; }
-        // The redactor catches a token by its start; this catches what a terminal's own drawing might split from it.
-        emit(&json!({ "t": "text", "text": mask_long_runs(text) }));
-        for u in sign_in_links(text) { if !offered.contains(&u) { emit(&json!({ "t": "url", "url": u })); offered.push(u); } }
+    let (mut carry, mut line, mut offered, mut ended_at) = (Vec::<u8>::new(), String::new(), Vec::<String>::new(), None::<std::time::Instant>);
+    // A link is offered once it is whole: something came after it, or the program paused.
+    let links = |line: &mut String, all: bool, offered: &mut Vec<String>| {
+        let upto = if all { line.len() } else { line.rfind(char::is_whitespace).unwrap_or(0) };
+        for u in sign_in_links(&line[..upto]) { if !offered.contains(&u) { emit(&json!({ "t": "url", "url": u })); offered.push(u); } }
+        if !all { line.drain(..upto); }
     };
     loop {
         if cancelled.load(std::sync::atomic::Ordering::Relaxed) { pty.kill(); bail!("the sign-in was cancelled; nothing was kept"); }
@@ -287,42 +433,39 @@ fn add_app(harness: &'static str, label: &str) -> Result<()> {
                 carry.extend_from_slice(&chunk);
                 chunk.iter_mut().for_each(|b| *b = 0);
                 let valid = match std::str::from_utf8(&carry) { Ok(s) => s.len(), Err(e) => e.valid_up_to() };
-                let text = Zeroizing::new(String::from_utf8_lossy(&carry[..valid]).to_string());
-                carry.drain(..valid);
-                let shown = red.feed(&text);
-                show(&shown, &mut offered);
+                let raw = String::from_utf8_lossy(&carry[..valid]).into_owned();
+                let whole = raw.len() - open_escape(&raw);
+                let text = crate::onboard::strip_ansi(&raw[..whole]);
+                carry.drain(..whole);
+                if text.is_empty() { continue; }
+                emit(&json!({ "t": "text", "text": mask_long_runs(&text) }));
+                line.push_str(&text);
+                links(&mut line, false, &mut offered);
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => links(&mut line, true, &mut offered),
         }
         // The program ended: what it printed last is read for a moment more, then the sign-in is over.
         if ended_at.is_none() && matches!(pty.try_wait(), Ok(Some(_))) { ended_at = Some(std::time::Instant::now()); }
         if ended_at.is_some_and(|t| t.elapsed() > std::time::Duration::from_millis(600)) { break; }
     }
     carry.iter_mut().for_each(|b| *b = 0);
-    let rest = red.finish();
-    show(&rest, &mut offered);
     let code = pty.wait()?;
     if cancelled.load(std::sync::atomic::Ordering::Relaxed) { bail!("the sign-in was cancelled; nothing was kept"); }
-    let id = match fresh {
-        None => {
-            if code != 0 { bail!("`claude setup-token` stopped ({code}); nothing was kept"); }
-            let token = red.token().ok_or_else(|| anyhow!("`claude setup-token` finished without a token this program could read; nothing was kept"))?;
-            crate::accounts::put(harness, label, &token)?
-        }
-        Some(f) => {
-            if code != 0 && !crate::slot_auth::signed_in(harness, &f.0) { bail!("the sign-in stopped ({code}); nothing was kept"); }
-            crate::accounts::put_folder(harness, label, &f.0)?
-        }
-    };
-    emit(&json!({ "t": "done", "slot": id, "harness": harness, "label": label, "auth": "plan" }));
+    if code != 0 { bail!("the sign-in stopped; nothing was kept"); }
     Ok(())
 }
 
-/// A second net under the redactor (security review, 2 Dec 2026): a terminal may draw a token in pieces (a box around
-/// it, a repaint of part of a line), and a piece without the `sk-ant-` start would pass the redactor. Any run of 40 or
-/// more token characters outside an https link is shown as "[hidden]": no word, path or code a person needs to read is
-/// that long, and links (the sign-in page) are offered whole as buttons anyway.
+/// How many bytes at the end are a terminal escape that isn't whole yet (64 KB at most: anything longer is no escape).
+fn open_escape(s: &str) -> usize {
+    let Some(i) = s.rfind('\u{1b}') else { return 0 };
+    let t = &s[i + 1..];
+    let open = match t.chars().next() { None => true, Some('[') => !t[1..].contains(|c| ('\u{40}'..='\u{7e}').contains(&c)), Some(']') => !t.contains('\u{7}'), _ => false };
+    if open && s.len() - i < 64 << 10 { s.len() - i } else { 0 }
+}
+
+/// A sign-in shows no token, and this makes sure of it: any run of 40 or more token characters outside an https link is
+/// shown as "[hidden]". No word or code a person needs to read is that long, and links are offered whole as buttons.
 pub fn mask_long_runs(text: &str) -> String {
     const LONG: usize = 40;
     let tok = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
@@ -344,10 +487,6 @@ pub fn mask_long_runs(text: &str) -> String {
     out
 }
 
-fn install_hint(harness: &str) -> &'static str {
-    match harness { "codex" => "npm install -g @openai/codex", "gemini-cli" => "npm install -g @google/gemini-cli", _ => "https://claude.com/claude-code" }
-}
-
 /* ---------------------------------------------------------------- the person on this computer */
 
 /// The person's own key on this computer: a P-256 key made here when they signed in, kept beside the node's own key and
@@ -364,6 +503,8 @@ fn person_load() -> Option<Person> {
 }
 /// The key id of the person signed in to the accounts app here, if one is (accounts.rs binds new slots to it too).
 pub fn person_key() -> Option<String> { person_load().map(|p| p.key.clone()) }
+/// The member name of the person signed in to the accounts app here, if one is: whose a plan added now becomes.
+pub fn person_name() -> Option<String> { person_load().map(|p| if p.member.is_empty() { p.key.clone() } else { p.member.clone() }) }
 fn person_view() -> Value {
     match person_load() {
         Some(p) => json!({ "member": p.member, "role": p.role, "key": p.key, "pavilion": p.pavilion, "since": iso(Some(p.at)) }),
@@ -598,6 +739,7 @@ mod tests {
         let t = "Browser didn't open? Use the url below to sign in:\nhttps://claude.ai/oauth/authorize?code=true&client_id=abc&state=x. Then https://evil.example/claude.ai and https://auth.openai.com/oauth/authorize?x=1";
         assert_eq!(sign_in_links(t), vec!["https://claude.ai/oauth/authorize?code=true&client_id=abc&state=x".to_string(), "https://auth.openai.com/oauth/authorize?x=1".to_string()]);
         assert!(sign_in_links("https://claude.ai.evil.example/x").is_empty());
+        for u in ["https://claude.ai:x@evil.example/", "https://claude.ai@evil.example/", "https://claude.ai\\@evil.example/", "https://me@claude.ai/", "https://claude.ai:444/x"] { assert!(sign_in_links(u).is_empty(), "{u}"); }
         assert!(sign_in_links("no links").is_empty());
     }
 
@@ -636,12 +778,30 @@ mod tests {
     #[test]
     fn the_list_never_carries_a_credential() {
         crate::accounts::tests::with_home(|| {
-            crate::accounts::put("claude-code", "work", "sk-ant-oat01-SECRET-plan-token").unwrap();
+            crate::accounts::tests::plan("claude-code", "work");
             crate::accounts::put_key("codex", "mykey", "sk-proj-SECRETSECRETSECRET123").unwrap();
             let l = list().to_string();
             assert!(!l.contains("SECRET"), "{l}");
             assert!(l.contains("\"auth\":\"api-key\"") && l.contains("\"auth\":\"plan\""), "{l}");
             assert!(l.contains("\"vendor\":\"OpenAI\""), "{l}");
         });
+    }
+
+    /// The picker's list: plain ids only, tool-taking models only where the service says, prices per million tokens.
+    #[test]
+    fn a_services_model_list_becomes_the_pickers_choices() {
+        let v = serde_json::json!({ "data": [
+            { "id": "z-ai/glm-4.6", "name": "Z.AI: GLM 4.6", "context_length": 200000, "pricing": { "prompt": "0.0000006", "completion": "0.0000022" }, "supported_parameters": ["tools", "temperature"] },
+            { "id": "some/image-only", "name": "Image only", "supported_parameters": ["temperature"] },
+            { "id": "openai/gpt-5:online", "name": "Online" },
+            { "id": "bad id\"x", "name": "Bad" },
+            { "id": "gpt-5", "context_window": 400000 },
+        ] });
+        let m = models_from(&v);
+        let ids: Vec<&str> = m.iter().map(|x| x["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["gpt-5", "z-ai/glm-4.6"]);
+        assert_eq!(m[1]["in_per_m"], 0.6);
+        assert_eq!(m[1]["out_per_m"], 2.2);
+        assert_eq!(m[0]["context"], 400000);
     }
 }

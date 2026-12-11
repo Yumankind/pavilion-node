@@ -26,6 +26,7 @@
 //!                             `join` installs it
 //!   pavilion-node service start|stop|restart   the same service, now, as this user (start installs it if it isn't;
 //!                             never a second node beside a running one). The monitor's Start button runs `service start`
+//!   pavilion-node update helper      (Linux) the script that updates packages, for an administrator to install (packages.rs)
 //!   pavilion-node update [--check]   look for a newer release signed by a release key and still current, and install it (selfupdate.rs)
 //!   pavilion-node project push|pull <project> <folder>   a project's files to and from the pavilion (project.rs)
 //!   pavilion-node project sync <project> <folder>        keeps a folder and a project's files in step until stopped (project_sync.rs)
@@ -47,6 +48,7 @@ mod agent;
 mod broker;
 mod bzip2;
 mod ceiling;
+mod cut;
 mod cli;
 mod devices;
 mod guard;
@@ -61,16 +63,25 @@ mod probe;
 mod pty;
 mod software;
 mod link;
+mod link_sign;
+mod key_moves;
+mod one_shot;
 mod live;
 mod live_agent;
+mod live_calls;
 mod media;
 mod minisign;
 mod model_guard;
+mod visible;
+mod visible_tables;
 mod monitor;
 mod onboard;
 mod openh264;
 mod orders;
 mod outbox;
+mod packages;
+mod plan_box;
+mod agent_image;
 mod plan_usage;
 mod platform;
 mod project;
@@ -82,6 +93,7 @@ mod roles;
 mod rollback;
 mod rtc;
 mod sandbox;
+mod show;
 mod screen;
 mod selfupdate;
 mod stream;
@@ -105,6 +117,18 @@ use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 use signing::{b64, commit_to, join_code, key_id, random_b64, sha256, signed_headers, verify_member};
 use std::time::Duration;
+
+/// `pavilion-node link [accept-unsigned]` (link_sign.rs, docs/STREAMS.md §2d): whether the pavilion signs its stream, media,
+/// role and stop messages; `accept-unsigned` takes them unsigned again, after a pavilion went back to an older version.
+fn link_cmd(args: &[String]) -> Result<()> {
+    let st = state::load()?;
+    match args.first().map(String::as_str) {
+        None => println!("{}", link_sign::status_line(&st)),
+        Some("accept-unsigned") => println!("{}", if link_sign::forget()? { "This machine takes the pavilion's messages unsigned until it sees them signed again. Only right if its owner knows the pavilion went back to an older version." } else { "Nothing to change: this machine doesn't require them signed." }),
+        _ => bail!("usage: pavilion-node link [accept-unsigned]"),
+    }
+    Ok(())
+}
 
 /// `pavilion-node owner-key <key id> <public key> [Ed25519|P-256]`: the owner lost the browser that confirmed this machine,
 /// so it trusts another of their own browser keys instead (docs/MACHINE-ACCESS.md §4b). Run at the machine: being here is
@@ -138,12 +162,15 @@ async fn main() {
         "setup" => setup::cli(&std::env::args().skip(2).collect::<Vec<_>>()).await,
         "version" | "--version" | "-V" => { println!("pavilion-node {}", env!("CARGO_PKG_VERSION")); Ok(()) }
         "pause" => pause(true).await,
+        "link" => link_cmd(&std::env::args().skip(2).collect::<Vec<_>>()),
         "owner-key" => owner_key(&std::env::args().skip(2).collect::<Vec<_>>()),
         "resume" => pause(false).await,
+        "access" => access::cli(&std::env::args().skip(2).collect::<Vec<_>>()),
         "join" => onboard::join(&std::env::args().skip(2).collect::<Vec<_>>()).await,
         "add" => add_ssh::cli(&std::env::args().skip(2).collect::<Vec<_>>()).await,
         "login" => onboard::login(&std::env::args().skip(2).collect::<Vec<_>>()).await,
         "accounts" => accounts::cli(&std::env::args().skip(2).collect::<Vec<_>>()).await,
+        "agent-image" => agent_image::cli().await,
         "run" => run().await,
         "inventory" => inventory::cli(std::env::args().nth(2).as_deref()).await,
         "guard" => { guard_now(); Ok(()) }
@@ -168,16 +195,19 @@ async fn main() {
             Err(e) => Err(anyhow!(e)),
         },
         "ceiling" if std::env::args().nth(2).as_deref() == Some("jobs") => match ceiling::jobs_lines(&std::env::args().skip(3).collect::<Vec<_>>()) {
-            Ok(s) => { println!("Put this in {} in place of any jobs: section there (root's file; this command never writes it, e.g. sudo nano it), then pavilion-node status shows it:\n\n{s}\nKinds: {}", ceiling::path().display(), ceiling::JOB_KINDS.join(", ")); Ok(()) }
+            Ok(s) => { println!("Put this in {} in place of any jobs: section there (root's file; this command never writes it, e.g. sudo nano it), then pavilion-node status shows it:\n\n{s}\nKinds: {}\nImages: only this node's own, unless the section lists others (images: name, name) or says images: any", ceiling::path().display(), ceiling::JOB_KINDS.join(", ")); Ok(()) }
             Err(e) => Err(anyhow!(e)),
         },
         "ceiling" if std::env::args().nth(2).as_deref() == Some("unsupervised") => {
             println!("Before this computer joins, add this line to {} (root's file; this command never writes it):\n\nsupervised: no\n\nIt then shares everything it can do with everyone in the pavilion, and only installing and joining it again changes that.", ceiling::path().display());
             Ok(())
         }
+        "ceiling" => ceiling::cli(&std::env::args().skip(2).collect::<Vec<_>>()),
         "status" if std::env::args().skip(2).any(|a| a == "--json") => monitor::status_json(std::env::args().skip(2).any(|a| a == "--follow")).await,
         "top" => monitor::top().await,
         "monitor" => open_monitor(),
+        "keep-awake" => platform::awake::cli(&std::env::args().skip(2).collect::<Vec<_>>()),
+        "settings" => monitor::settings_cli(&std::env::args().skip(2).collect::<Vec<_>>()),
         "update" => selfupdate::cli(&std::env::args().skip(2).collect::<Vec<_>>()).await,
         "status" => state::load().map(|s| println!("{}{}{} · pavilion {} · machine {} · last event {}\nkey: {}\n{}\n{}",
                 state::removed().map(|w| format!("REMOVED: {w}\n")).unwrap_or_default(), if state::paused() { "PAUSED (pavilion-node resume starts it again)\n" } else { "" },
@@ -191,7 +221,7 @@ async fn main() {
         "service" => platform::service::cli(&std::env::args().skip(2).collect::<Vec<_>>()),
         #[cfg(not(windows))]
         "wsl" => Err(anyhow!("`{cmd}` is for Windows")),
-        _ => { eprintln!("usage: pavilion-node version | pause | resume | join [<CODE> [--gate <url>] | <link>] | owner-key <key id> <public key> | add ssh [user@]host [--port N] | login claude|codex | accounts [add claude <label>|disable|enable|remove <label>] | run | inventory [software|lan] | guard | status [--json [--follow]] | top | monitor | storage [folder] | macos-image [create|prepare|finish|remove <name>] | exposure | models [storage|add|verify] | project push|pull|sync <project> <folder> | devices status|history|scan … | bridge add <broker>|code|status|run|remove | cli-tools [list|add|remove] | h264 [on|off|status|license] | sims [on|off|status|urls public|local] | ceiling jobs [kinds]|unsupervised|remote …|network host:port… | update [--check] | service [install|uninstall|status|start|stop|restart]{}",
+        _ => { eprintln!("usage: pavilion-node version | pause | resume | access [--json|pause [<why>]|resume] | join [<CODE> [--gate <url>] | <link>] | link [accept-unsigned] | owner-key <key id> <public key> | add ssh [user@]host [--port N] | login claude|codex | accounts [add claude <label>|disable|enable|remove <label>] | run | inventory [software|lan] | guard | status [--json [--follow]] | top | monitor | settings [--json] | keep-awake [off|working|always] | storage [folder] | macos-image [create|prepare|finish|remove <name>] | exposure | models [storage|add|verify] | project push|pull|sync <project> <folder> | devices status|history|scan … | bridge add <broker>|code|status|run|remove | cli-tools [list|add|remove] | h264 [on|off|status|license] | sims [on|off|status|urls public|local] | ceiling show|draft|jobs [kinds]|unsupervised|remote …|network host:port… | update [--check|helper] | service [install|uninstall|status|start|stop|restart]{}",
             if cfg!(windows) { " | wsl [install <rootfs.tar>|status|remove]" } else { "" }); std::process::exit(2) }
     };
     if let Err(e) = r { eprintln!("error: {e:#}"); std::process::exit(1); }
@@ -263,6 +293,8 @@ async fn storage(path: Option<String>) -> Result<()> {
     if !encrypted { eprintln!("warning: this drive isn't encrypted. VM disks hold job workspaces; anyone who unplugs the drive can read them. Encrypt it in Disk Utility."); }
     let busy = String::from_utf8_lossy(&std::process::Command::new("container").args(["list", "--format", "json"]).output()?.stdout).contains("pavilion.job");
     if busy { bail!("jobs are running; stop the node (or wait) before moving VM storage"); }
+    #[cfg(target_os = "macos")]
+    if let Some(why) = move_refusal(std::env::var_os("PAVILION_NODE_HOME").is_some(), container_root().is_some() || container_alive(), sandboxes_running) { bail!(why); }
     let root = p.join("pavilion-vms");
     std::fs::create_dir_all(&root)?;
     eprintln!("Restarting Apple container with its data in {} (images are downloaded again there)…", root.display());
@@ -353,6 +385,8 @@ async fn join_with(gate: &str, pavilion: &str, token: &str, name: &str, on: onbo
                 // command jobs and simulator actions, and the ceiling's job kinds default to the short list. Written
                 // before the state, so a machine is never joined without it.
                 orders::set_signed(&format!("joined, confirmed by owner key {kid}"))?;
+                // This computer's own screen only to a person's signed device (viewer.rs), unless its ceiling says otherwise.
+                viewer::set_new_machine()?;
                 state::save(&state::State { gate: gate.clone(), pavilion: pavilion.clone(), machine: machine.clone(), name: name.into(), pavilion_key,
                     owner_key_id: kid.into(), owner_alg: alg.into(), owner_public_key: pk.into(), last_seq: 0 })?;
                 eprintln!("Joined {pavilion} as {machine}. Confirmed by {} ({kid}).", c["name"].as_str().unwrap_or("the owner"));
@@ -410,6 +444,20 @@ fn launchd_running(print: &str) -> bool { print.lines().any(|l| l == "\tstate = 
 /// (7 Dec 2026: a status that failed for a moment restarted a working service).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn may_start(alive: bool, silent: Duration, limit: Duration, sandboxes: impl FnOnce() -> bool) -> bool { !alive || (silent >= limit && !sandboxes()) }
+
+/// Whether the node may stop a running Apple container service to bring it back to its VM storage. Stopping it ends every
+/// sandbox on this computer, whoever started it, so: never while one runs, and never from a home of its own
+/// (`PAVILION_NODE_HOME`), which isn't the computer's node (8 Dec 2026: a test node stopped the installed node's Stewards).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn may_move(first: bool, own_home: bool, sandboxes: impl FnOnce() -> bool) -> bool { first && !own_home && !sandboxes() }
+
+/// The same rule for `pavilion-node storage <folder>` (and the Monitor's Move…), which someone asked for just now: why it
+/// may not move VM storage, if so. `service`: Apple container runs.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn move_refusal(own_home: bool, service: bool, sandboxes: impl Fn() -> bool) -> Option<&'static str> {
+    if sandboxes() { return Some("a container is running on this computer, and moving VM storage would stop it; stop it first"); }
+    (service && !may_move(true, own_home, sandboxes)).then_some("only this computer's own node moves a container service that runs, not one with its own folder (PAVILION_NODE_HOME)")
+}
 
 /// A sandbox is a process of its own (`container-runtime-linux`), so it shows even when the service doesn't answer.
 /// Anything but a clear "none" counts as one.
@@ -518,7 +566,7 @@ fn vm_storage_step(base: &std::path::Path, first: bool, silent: &mut Option<std:
     *silent = None;
     match at {
         Some(r) if same(&r) => (true, String::new()),
-        Some(r) if !first => (false, format!("Apple container runs with its data in {}, not on VM storage {}; leaving it (`pavilion-node storage {}` moves it back)", r.display(), root.display(), base.display())),
+        Some(r) if !may_move(first, std::env::var_os("PAVILION_NODE_HOME").is_some(), sandboxes_running) => (false, format!("Apple container runs with its data in {}, not on VM storage {}; leaving it (`pavilion-node storage {}` moves it back)", r.display(), root.display(), base.display())),
         running => {
             if running.is_some() { let _ = std::process::Command::new("container").args(["system", "stop"]).status(); }
             match start_container_at(&root) {
@@ -564,6 +612,20 @@ mod tests {
         assert!(!may_start(true, m * 9, limit, || false), "running, silent for a while: left alone");
         assert!(!may_start(true, m * 60, limit, || true), "never while a sandbox runs");
         assert!(may_start(true, m * 10, limit, || false), "silent for ten minutes and nothing to lose");
+    }
+
+    #[test]
+    fn a_running_container_service_is_moved_only_by_the_computers_own_node_and_only_when_nothing_runs() {
+        assert!(may_move(true, false, || false));
+        assert!(!may_move(true, false, || true), "somebody's sandbox runs");
+        assert!(!may_move(true, true, || false), "a test's own home");
+        assert!(!may_move(false, false, || false), "after the first look it is left where it is");
+        // Asked for by a person, from the terminal or the Monitor's Settings: the same two conditions.
+        assert_eq!(move_refusal(false, true, || false), None);
+        assert!(move_refusal(false, true, || true).unwrap().contains("a container is running"));
+        assert!(move_refusal(false, false, || true).is_some(), "a sandbox counts even when the service doesn't answer");
+        assert!(move_refusal(true, true, || false).unwrap().contains("own node"), "a test's own home");
+        assert_eq!(move_refusal(true, false, || false), None, "nothing runs: nothing to stop");
     }
 
     #[test]

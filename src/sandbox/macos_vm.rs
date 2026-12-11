@@ -186,6 +186,23 @@ pub fn open_exec(job: &str, argv: &[&str]) -> Result<UnixStream> {
     proto::write_frame(&mut s, proto::STDIN, b"")?;
     Ok(s)
 }
+/// Runs a program in a running job's VM with something to read; its exit code and the last `keep` bytes it printed.
+pub fn exec_fed(job: &str, argv: &[String], input: &[u8], timeout_s: u64, keep: usize) -> Result<(i32, Vec<u8>)> {
+    let c = live().lock().unwrap().get(job).map(|x| x.0.clone()).ok_or_else(|| anyhow!("no macOS VM runs that job on this Mac"))?;
+    let mut s = UnixStream::connect(&c)?;
+    s.set_read_timeout(Some(Duration::from_secs(timeout_s + 60)))?;
+    proto::write_line(&mut s, &json!({ "op": "exec", "argv": argv, "env": [], "timeout_s": timeout_s }))?;
+    for part in input.chunks(64 << 10) { proto::write_frame(&mut s, proto::STDIN, part)?; }
+    proto::write_frame(&mut s, proto::STDIN, b"")?;
+    let mut out: Vec<u8> = vec![];
+    loop {
+        match proto::read_frame(&mut s)? {
+            Some((proto::OUT | proto::ERR, b)) => { out.extend_from_slice(&b); if out.len() > keep * 2 { out.drain(..out.len() - keep); } }
+            Some((proto::EXIT, b)) if b.len() == 4 => { let over = out.len().saturating_sub(keep); out.drain(..over); return Ok((i32::from_be_bytes([b[0], b[1], b[2], b[3]]), out)); }
+            _ => return Err(anyhow!("the VM went away while the program ran")),
+        }
+    }
+}
 /// Tests that take places hold this, so they don't count each other's VMs.
 #[cfg(test)]
 pub static TEST_PLACES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -526,6 +543,7 @@ pub async fn run_command(spec: super::JobSpec, gate: &str, pavilion: &str, key: 
     env.push(("PAVILION_JOB".into(), spec.job.clone()));
     env.push(("PAVILION_SSH_DIR".into(), format!("{}/.pavilion-ssh", vm.home)));
     if let Some(d) = &vm.developer_dir { env.push(("DEVELOPER_DIR".into(), d.clone())); }
+    crate::plan_box::place(&spec.job, crate::plan_box::Place::Mac(spec.job.clone()));
     let r = vm.exec(vec!["/bin/sh".into(), "-c".into(), crate::broker::with_ssh_setup(&spec.cmd)], env, Some(vm.home.clone()), spec.timeout_s).await;
     let note = format!("sandbox: macOS VM from {} (deleted after the job)", spec.image);
     vm.stop().await;

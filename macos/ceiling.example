@@ -19,15 +19,16 @@ devices:
 
 # Jobs from the pavilion (docs/MACHINES.md §3). No jobs: section means command, agent and cli jobs on a machine in
 # signed mode (joined from 3 Dec 2026 on; pavilion-node status says the mode), and every kind of job on one joined
-# before, in any image with a sane name (`pavilion-node ceiling jobs <kinds>` prints a section to paste). To set limits, remove the "#" at the start of each line below. A mistake in this section, or a file the node
+# before; and, with or without this section, only the node's own images unless an images: line says otherwise.
+# `pavilion-node ceiling jobs <kinds>` prints a section to paste. To set limits, remove the "#" at the start of each line below. A mistake in this section, or a file the node
 # can't trust, stops every job until it's fixed (pavilion-node status says why). `jobs: none` means no jobs at all.
 #jobs:
 #  # command, agent, cli, media, remote. A kind not listed is refused. remote: work a member's own agent sent
 #  # (docs/MACHINES.md §5e), always in a fresh VM in this node's own worker image; leave it out to refuse it here,
 #  # whatever the machine's switch in the console says.
 #  kinds: command, agent, media
-#  # The only images a sandbox may run, written exactly as the job names them (agent jobs: agent_image in config.json,
-#  # pavilion-dev:1 if unset, and remote jobs too; cli jobs: the images in cli_tools). Pin each one by digest, name@sha256:<64 hex>
+#  # The only images a sandbox may run. Leave the line out for the node's own; `images: any` allows every image. Written
+#  # exactly as the job names them (agent jobs: agent_image in config.json, else the newest pavilion-dev here, and remote jobs too; cli jobs: the images in cli_tools). Pin each one by digest, name@sha256:<64 hex>
 #  # (container image inspect shows it): a tag like :1 can later be pointed at a different image.
 #  images:
 #    - pavilion-dev:1
@@ -42,7 +43,9 @@ devices:
 
 # Who may see screens here (docs/STREAMS.md §2c). signed: every screen of this computer (its own, its sandboxes', VMs' and
 # emulators') is shown only live, encrypted end to end, to a person whose own device signed for it (Settings › Signed
-# commands). No small stills, no list of open windows, and nobody on a phone app or a client's page until those can sign.
+# commands); nobody on a client's page or an older phone app. own-signed: only this computer's own screen, its control and
+# the list of its windows need that. any: whoever the pavilion lets watch. Without a line: own-signed on a computer that
+# joined with a node newer than 0.4.0, any on one that joined before.
 #screens: signed
 
 # Supervised or not (docs/MACHINE-ACCESS.md §14). With this line when the node joins, this computer shares everything it

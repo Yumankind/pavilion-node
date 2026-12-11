@@ -9,6 +9,7 @@
 import AppKit
 import Security
 import SwiftUI
+import UniformTypeIdentifiers
 
 // MARK: - The node beside this window
 
@@ -25,6 +26,7 @@ enum Node {
         p.standardOutput = out
         p.standardError = FileHandle.nullDevice
         p.standardInput = inp
+        p.environment = AdminStep.given
         do { try p.run() } catch { DispatchQueue.main.async { line(["error": "Pavilion Node couldn't start: \(error.localizedDescription)"]); end() }; return nil }
         let r = Running(p, inp.fileHandleForWriting)
         if let i = input { r.send(i) }
@@ -57,12 +59,11 @@ final class Running {
 /// What runs as root is fixed text inside this signed program: the firewall installer and its rules (pf/install.sh and
 /// pf/pavilion.conf, put into FirewallText.swift by build-app.sh). No file of this user is read or run as root, and no
 /// path, name or setting goes into the command, so there is nothing another program could swap between the check and the
-/// run, and nothing to quote wrongly. The environment is emptied first: it comes from whoever opened this app.
+/// run, and nothing to quote wrongly. The environment is emptied first (shared/AdminStep.swift).
 enum Firewall {
-    enum Outcome { case done, cancelled, failed(String) }
-    static func command(folder: String = "/var/root") -> String {
-        func q(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
-        let root = """
+    static let prompt = "Pavilion Node adds a firewall rule that keeps agents’ jobs away from this Mac’s own services."
+    static func root(folder: String = "/var/root") -> String {
+        """
         set -eu
         umask 077
         d=$(mktemp -d \(folder)/.pavilion-firewall.XXXXXXXXXX)
@@ -72,46 +73,28 @@ enum Firewall {
         umask 022
         /bin/sh "$d/install.sh" 2>&1
         """
-        return "exec /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin /bin/sh -c " + q(root)
-    }
-    static func script(_ command: String, admin: Bool) -> String {
-        func q(_ s: String) -> String { "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\"" }
-        return "do shell script \(q(command))" + (admin ? " with prompt \(q("Pavilion Node adds a firewall rule that keeps agents’ jobs away from this Mac’s own services.")) with administrator privileges" : "")
-    }
-    /// This running program, and the app it is in, are signed by our team and unchanged.
-    static func genuine() -> Bool {
-        var me: SecCode?, req: SecRequirement?, app: SecStaticCode?
-        guard SecRequirementCreateWithString("anchor apple generic and certificate leaf[subject.OU] = \"69255896D3\"" as CFString, [], &req) == errSecSuccess,
-              SecCodeCopySelf([], &me) == errSecSuccess, let me, SecCodeCheckValidity(me, [], req) == errSecSuccess,
-              SecStaticCodeCreateWithPath(Node.app as CFURL, [], &app) == errSecSuccess, let app else { return false }
-        return SecStaticCodeCheckValidity(app, SecCSFlags(rawValue: kSecCSCheckNestedCode | kSecCSStrictValidate), req) == errSecSuccess
     }
     /// Off the main thread, so the window stays alive under the prompt.
-    static func load(_ then: @escaping (Outcome) -> Void) {
+    static func load(_ then: @escaping (AdminStep.Outcome) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async {
             let r = run()
             DispatchQueue.main.async { then(r) }
         }
     }
-    private static func run() -> Outcome {
+    private static func run() -> AdminStep.Outcome {
         #if DEBUG
         // A test build never asks for a password and never runs anything as root: it runs the AppleScript as this user, to
         // a folder of the test, where the installer stops at "run with sudo"; then it answers what the test said.
-        let env = ProcessInfo.processInfo.environment
+        let env = AdminStep.given
         if let d = env["PAVILION_SETUP_ADMIN_FOLDER"] {
-            var e: NSDictionary?
-            NSAppleScript(source: script(command(folder: d), admin: false))?.executeAndReturnError(&e)
-            Drive.log("admin step as this user: \((e?[NSAppleScript.errorMessage] as? String) ?? "no error")")
+            var said = "no error"
+            if case .failed(let e) = AdminStep.asUser(root(folder: d)) { said = e }
+            Drive.log("admin step as this user: \(said)")
         }
         Thread.sleep(forTimeInterval: 1)
         switch env["PAVILION_SETUP_ADMIN"] { case "ok": return .done; case "cancel": return .cancelled; default: return .failed("The test said no.") }
         #else
-        guard genuine() else { return .failed("This copy of Pavilion Node was changed after it was made. Download it again.") }
-        var e: NSDictionary?
-        NSAppleScript(source: script(command(), admin: true))?.executeAndReturnError(&e)
-        guard let e else { return .done }
-        if (e[NSAppleScript.errorNumber] as? Int) == -128 { return .cancelled }
-        return .failed(String(((e[NSAppleScript.errorMessage] as? String) ?? "macOS didn't run it.").prefix(200)))
+        return AdminStep.run(root(), prompt: prompt, app: Node.app, changed: "This copy of Pavilion Node was changed after it was made. Download it again.")
         #endif
     }
 }
@@ -126,6 +109,7 @@ enum Step: Equatable {
     case gate(String)
     case digits(String, String)
     case firewall, guarding
+    case plans
     case done
 }
 
@@ -142,6 +126,12 @@ final class Model: ObservableObject {
     var how = ""
     private var joining: Running?
     private var skippedFirewall = false
+    /// AI plans signed in on this Mac, by their own tools: (harness, name). Read once, the first time there is something to ask.
+    @Published var found: [Plan] = []
+    @Published var ticked: Set<String> = []
+    struct Plan: Equatable { let harness: String, name: String }
+    private var looked = false
+    private static let asked = "plans-asked"
     var relocate: ((URL, [String]) -> Void)?
 
     var joined: Bool { status["joined"] as? Bool ?? false }
@@ -177,8 +167,37 @@ final class Model: ObservableObject {
     /// The first step that isn't done yet.
     func next() {
         problem = nil
-        if !joined { step = .join } else if !guarded && !skippedFirewall { step = .firewall } else { step = .done }
+        if !joined { step = .join } else if !guarded && !skippedFirewall { step = .firewall }
+        else if !looked { looked = true; step = .done; look() } else { step = .done }
     }
+    /// Asked once, when jobs can run here; later it's in Pavilion Accounts.
+    private func look() {
+        guard !approval, !stopped, !needsContainer, guarded, !UserDefaults.standard.bool(forKey: Model.asked) else { return }
+        Node.run(["found"], line: { [self] o in
+            found = (o["found"] as? [[String: Any]] ?? []).filter { $0["signed_in"] as? Bool == true && $0["added"] as? Bool != true }
+                .compactMap { p in (p["harness"] as? String).map { Plan(harness: $0, name: p["provider"] as? String ?? $0) } }
+            if !found.isEmpty && step == .done { step = .plans }
+        })
+    }
+    func movePlan(_ h: String, onto t: String) {
+        guard h != t, let from = found.firstIndex(where: { $0.harness == h }), let to = found.firstIndex(where: { $0.harness == t }) else { return }
+        found.insert(found.remove(at: from), at: to)
+    }
+    /// Pavilion Accounts signs in to each ticked one, from the top.
+    func usePlans() {
+        let q = found.map(\.harness).filter(ticked.contains)
+        skipPlans()
+        guard !q.isEmpty else { return }
+        #if DEBUG
+        Drive.log("Accounts --add \(q.joined(separator: ","))")
+        #else
+        let c = NSWorkspace.OpenConfiguration()
+        c.createsNewApplicationInstance = true
+        c.arguments = ["--add", q.joined(separator: ",")]
+        NSWorkspace.shared.openApplication(at: Node.app.appendingPathComponent("Contents/Helpers/Pavilion Accounts.app"), configuration: c)
+        #endif
+    }
+    func skipPlans() { UserDefaults.standard.set(true, forKey: Model.asked); step = .done }
 
     private var putting = "install"
     func put(_ what: String? = nil, now: Bool) {
@@ -282,7 +301,7 @@ final class Model: ObservableObject {
         case .connecting, .digits: return Stage(guarded: g, asking: true)
         case .firewall: return Stage(lit: 1, guarded: 0.12)
         case .guarding: return Stage(lit: 1, guarded: 0.6)
-        case .done: return Stage(lit: 1, guarded: g)
+        case .plans, .done: return Stage(lit: 1, guarded: g)
         }
     }
 }
@@ -305,6 +324,15 @@ struct Pill: ButtonStyle {
     }
 }
 
+struct PlanDrop: DropDelegate {
+    let h: String
+    @Binding var dragged: String?
+    let m: Model
+    func dropEntered(info: DropInfo) { if let d = dragged { withAnimation(.easeOut(duration: 0.15)) { m.movePlan(d, onto: h) } } }
+    func dropUpdated(info: DropInfo) -> DropProposal? { DropProposal(operation: .move) }
+    func performDrop(info: DropInfo) -> Bool { dragged = nil; return true }
+}
+
 struct SetupView: View {
     @ObservedObject var m: Model
     var still = false
@@ -312,6 +340,7 @@ struct SetupView: View {
     @Environment(\.accessibilityReduceMotion) private var reduce
     @FocusState private var typing: Bool
     @State private var alone = false
+    @State private var dragged: String? = nil
     private var look: Look { Look(dark: scheme == .dark) }
     static let size = CGSize(width: 460, height: 496)
 
@@ -334,7 +363,7 @@ struct SetupView: View {
     }
     /// One page per kind of step, so progress doesn't count as a new page.
     private var page: Int {
-        switch m.step { case .installing: return 0; case .busy: return 1; case .failed: return 2; case .join, .connecting: return 3; case .gate: return 4; case .digits: return 5; case .firewall, .guarding: return 6; case .done: return 7 }
+        switch m.step { case .installing: return 0; case .busy: return 1; case .failed: return 2; case .join, .connecting: return 3; case .gate: return 4; case .digits: return 5; case .firewall, .guarding: return 6; case .done: return 7; case .plans: return 8 }
     }
     private var title: String {
         switch m.step {
@@ -345,6 +374,7 @@ struct SetupView: View {
         case .gate: return "Is this the right address?"
         case .digits(_, let p): return "Confirm it in \(p)"
         case .firewall, .guarding: return "Keep jobs apart"
+        case .plans: return "Use your AI plans here?"
         case .done: return m.approval ? "Waiting for an Owner" : "This computer is in \(m.pavilion)"
         }
     }
@@ -393,6 +423,23 @@ struct SetupView: View {
                     : "A firewall rule keeps agents’ jobs away from this Mac’s own services, like file sharing. Jobs wait until it’s there.")
                 text("macOS asks for your password, once.")
                 problem
+            case .plans:
+                text("For your own work in \(m.pavilion). You sign in again, in a sandbox.")
+                VStack(spacing: 0) {
+                    ForEach(m.found, id: \.harness) { p in
+                        HStack(spacing: 10) {
+                            Toggle(p.name, isOn: Binding(get: { m.ticked.contains(p.harness) }, set: { on in if on { m.ticked.insert(p.harness) } else { m.ticked.remove(p.harness) } })).toggleStyle(.checkbox).font(.system(size: 14))
+                            Spacer()
+                            if m.found.count > 1 { Image(systemName: "line.3.horizontal").foregroundStyle(look.control).accessibilityHidden(true) }
+                        }
+                        .frame(height: 32).contentShape(Rectangle())
+                        .accessibilityAction(named: "Move up") { if let i = m.found.firstIndex(of: p), i > 0 { m.movePlan(p.harness, onto: m.found[i - 1].harness) } }
+                        .onDrag { dragged = p.harness; return NSItemProvider(object: p.harness as NSString) }
+                        .onDrop(of: [.text], delegate: PlanDrop(h: p.harness, dragged: $dragged, m: m))
+                        Rectangle().fill(look.line).frame(height: 1)
+                    }
+                }
+                if m.found.count > 1 { Text("Used from the top. Drag to change the order.").font(.system(size: 12)).foregroundStyle(look.text2) }
             case .done:
                 text(m.stopped ? "It hasn’t started yet. Open the Monitor and press Start." : m.approval ? "An Owner of \(m.pavilion) approves this computer. It connects by itself after that."
                     : m.how == "upgrade" ? "It’s on version \(m.version) now, and goes on working in the background."
@@ -414,6 +461,7 @@ struct SetupView: View {
         case .digits: wait("Waiting for you"); Spacer(); quiet("Cancel") { m.cancelJoin() }
         case .firewall: main(m.oldRule ? "Update the rule" : "Add the rule") { m.loadFirewall() }; quiet("Later") { m.skipFirewall() }; Spacer()
         case .guarding: wait("Waiting for your password"); Spacer()
+        case .plans: main("Sign in") { m.usePlans() }.disabled(m.ticked.isEmpty); quiet("Later") { m.skipPlans() }; Spacer()
         case .done:
             main("Open Monitor") { m.openMonitor() }
             if !m.guarded { quiet(m.oldRule ? "Update the rule" : "Add the rule") { m.loadFirewall() } }
@@ -461,7 +509,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         c.arguments = args + ["--at", "\(win.frame.origin.x),\(win.frame.origin.y)"]
         #if DEBUG
         c.activates = !Drive.on
-        c.environment = ProcessInfo.processInfo.environment.filter { $0.key.hasPrefix("PAVILION_") || $0.key == "HOME" || $0.key == "PATH" }
+        c.environment = AdminStep.given.filter { $0.key.hasPrefix("PAVILION_") || $0.key == "HOME" || $0.key == "PATH" }
         #endif
         NSWorkspace.shared.openApplication(at: app, configuration: c) { r, e in
             DispatchQueue.main.async { [self] in
@@ -495,10 +543,13 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 @main
 enum Main {
     @MainActor static func main() {
+        AdminStep.clear() // before anything else runs (shared/AdminStep.swift)
         let a = CommandLine.arguments, app = NSApplication.shared
         if let i = a.firstIndex(of: "--snapshot") { Snapshot.run(a, at: i) }
         #if DEBUG
-        if a.contains("--print-admin") { print(Firewall.script(Firewall.command(), admin: true)); exit(0) }
+        if a.contains("--print-admin") { print(AdminStep.script(AdminStep.command(Firewall.root()), prompt: Firewall.prompt)); exit(0) }
+        // The administrator step as this user, into a folder: macos/shared/probe.sh.
+        if let i = a.firstIndex(of: "--admin-probe"), i + 1 < a.count { print(AdminStep.asUser(Firewall.root(folder: a[i + 1]))); exit(0) }
         #endif
         let d = Delegate()
         app.delegate = d
@@ -539,6 +590,7 @@ enum Snapshot {
         "digits": { $0.step = .digits("482913", "acme") },
         "firewall": { $0.step = .firewall; $0.status["joined"] = true },
         "guarding": { $0.step = .guarding; $0.status["joined"] = true },
+        "plans": { $0.step = .plans; $0.status["firewall"] = "ok"; $0.found = [.init(harness: "claude-code", name: "Claude"), .init(harness: "codex", name: "Codex")]; $0.ticked = ["claude-code"] },
         "done": { $0.step = .done; $0.status["firewall"] = "ok" },
         "done-later": { $0.step = .done; $0.status["container"] = false },
         "approval": { $0.step = .done; $0.approval = true; $0.status["firewall"] = "ok" },
@@ -576,7 +628,7 @@ enum Snapshot {
 /// step is written to `log` there and drawn to a picture; a code is read from the file `code` once it is there.
 @MainActor
 enum Drive {
-    nonisolated static let dir = ProcessInfo.processInfo.environment["PAVILION_SETUP_DRIVE"]
+    nonisolated static let dir = AdminStep.given["PAVILION_SETUP_DRIVE"]
     nonisolated static var on: Bool { dir != nil }
     nonisolated static func log(_ s: String) {
         guard let d = dir else { return }
@@ -596,6 +648,7 @@ enum Drive {
             case .busy: exit(3)
             case .failed: exit(1)
             case .firewall: if m.problem == nil { m.loadFirewall() } else { m.skipFirewall() }
+            case .plans: m.skipPlans()
             case .done:
                 if let p = Snapshot.png(of: w) { try? p.write(to: URL(fileURLWithPath: dir! + "/done.png")) }
                 log("finished"); exit(0)

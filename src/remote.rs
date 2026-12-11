@@ -20,7 +20,7 @@
 //! them as environment variables, checked here first.
 use crate::agent::{self, Account};
 use crate::broker::{Broker, WorkDoor, WORK_DONE, WORK_IN, WORK_OUT, WORK_RUN};
-use crate::sandbox::{self, JobSpec, Runtime};
+use crate::sandbox::{self, JobSpec, Runtime, SandboxEnv};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
@@ -320,6 +320,21 @@ case "${PAVILION_WHAT:-}" in
         timeout "$T" codex exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check \
           -c "openai_base_url=\"$PAVILION_CODEX_BASE\"" -c "chatgpt_base_url=\"$PAVILION_CODEX_CHATGPT_BASE\"" "$@" - < "$D/prompt.full"
         code=$? name=Codex ;;
+      plan)
+        name=${PAVILION_AGENT_NAME:-The agent}
+        say "$name starts (up to $T s)"
+        plan_turn "$D/system.md" "$D/summary"
+        code=$?
+        cat "$D/summary" 2>/dev/null ;;
+      pi)
+        A=${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}
+        mkdir -p "$A" && chmod 700 "$A" || { say "couldn't make Pi's folder"; exit 70; }
+        printf '{"providers":{"pavilion":{"name":"Pavilion","baseUrl":"%s","api":"%s","apiKey":"pavilion-placeholder","models":[{"id":"%s","name":"%s","contextWindow":200000,"maxTokens":32000,"input":["text","image"]}]}}}\n' \
+          "${PAVILION_PI_BASE:-}" "${PAVILION_PI_API:-openai-completions}" "${PAVILION_MODEL:-}" "${PAVILION_MODEL:-}" > "$A/models.json" || exit 70
+        say "Pi starts (up to $T s)"
+        timeout "$T" pi --print --offline --no-session --provider pavilion --model "${PAVILION_MODEL:-}" \
+          --append-system-prompt "$D/system.md" "Do the task in the message above." < "$D/prompt"
+        code=$? name=Pi ;;
       gemini-cli)
         { cat "$D/system.md"; printf '\n'; cat "$D/prompt"; } > "$D/prompt.full"
         say "Gemini CLI starts (up to $T s)"
@@ -351,9 +366,11 @@ PMAX=${PAVILION_PATCH_MAX:-10485760} BMAX=${PAVILION_BUNDLE_MAX:-52428800}
 WU=$(id -u agent 2>/dev/null || echo 1001) i=0
 # Killed again and again while any is left (a process can start another); if some still run after 5 s, nothing is read
 # or sent back at all (review L-E): what they could still change is not what the work left.
-while pgrep -u "$WU" >/dev/null 2>&1; do
+command -v ps >/dev/null && command -v pkill >/dev/null || { printf 'pavilion: this image has no ps or pkill; nothing was sent back\n'; exit 74; }
+# One that has ended and only waits to be collected (Z) runs nothing.
+while ps -o stat= -U "$WU" -u "$WU" 2>/dev/null | grep -qv '^Z'; do
   [ "$i" -ge 50 ] && { printf 'pavilion: some of the work'"'"'s processes could not be stopped; nothing was sent back\n'; exit 74; }
-  pkill -KILL -u "$WU" 2>/dev/null; sleep 0.1; i=$((i + 1))
+  pkill -KILL -u "$WU" 2>/dev/null; pkill -KILL -U "$WU" 2>/dev/null; sleep 0.1; i=$((i + 1))
 done
 printf '%s\n' "${PAVILION_BRING:-}" | while IFS='|' read -r n kind dir fmt sha ref; do
   [ -n "${n:-}" ] || continue
@@ -412,8 +429,11 @@ pub fn env(j: &RemoteJob) -> Vec<(String, String)> {
         What::Agent { prompt, harness, model } => {
             e.push(("PAVILION_WHAT".into(), "agent".into()));
             e.push(("PAVILION_PROMPT_B64".into(), STANDARD.encode(prompt)));
-            e.push(("PAVILION_HARNESS".into(), (*harness).into()));
-            e.extend(agent::harness_env_for(harness, model.as_deref(), Account::Slot, j.slot.as_deref().is_some_and(crate::accounts::slot_is_key)));
+            let key = j.slot.as_deref().is_some_and(crate::accounts::slot_is_key);
+            if key { e.push(("PAVILION_HARNESS".into(), (*harness).into())); }
+            e.extend(agent::harness_env_for(harness, model.as_deref(), Account::Slot, crate::accounts::key_kind(j.slot.as_deref())));
+            // The person's own work on their own slot: their service keys (Prson) come along, through the broker.
+            if j.slot.is_some() { e.extend(agent::service_env(&j.job)); }
         }
     }
     e
@@ -427,45 +447,60 @@ fn spec_for(j: &RemoteJob, image: &str) -> JobSpec {
 
 /// `run -d` of the VM: this node's labels and flags (no host folder, no DNS, its own host-only network), the image's own
 /// user, the broker's address and the job's environment, kept up by `sleep` while the steps run in it.
-pub fn start_args(rt: &Runtime, name: &str, j: &RemoteJob, image: &str, broker: &str) -> Vec<String> {
+fn start_args(rt: &Runtime, name: &str, j: &RemoteJob, image: &str, env: &SandboxEnv) -> Vec<String> {
     let mut a: Vec<String> = vec!["run".into(), "-d".into()];
     if *rt == Runtime::Apple { a.extend(["--progress".into(), "none".into()]); }
     a.extend(sandbox::sandbox_flags(rt, name, &spec_for(j, image)));
     for x in ["--label", &format!("pavilion.job={}", j.job), "--label", &format!("pavilion.project={}", j.project), "--label", "pavilion.kind=remote"] { a.push(x.to_string()); }
-    a.extend(sandbox::env_args(&[("PAVILION_BROKER".into(), "{broker}".into()), ("PAVILION_JOB".into(), j.job.clone())], broker));
-    a.extend(sandbox::env_args(&env(j), broker));
+    a.extend(env.args());
+    // The sandbox's first process is root's: it can't be stopped from inside, so as the work's user's it would count as work
+    // still running (nothing was ever sent back, found 7 Dec 2026), and the work could hide in it.
+    a.extend(["--user".into(), "0:0".into()]);
     a.extend([image.to_string(), "sleep".into(), (j.timeout_s + 2 * STEP_S + 300).to_string()]);
     a
 }
-/// `exec` of one step: `sh -c <the step's fixed script>`, as root or the image's own user; extra variables for that process only.
-pub fn exec_args(name: &str, script: &str, root: bool, extra: &[(String, String)]) -> Vec<String> {
+/// The VM's environment: the broker's address and the job's own.
+fn start_env(j: &RemoteJob, broker: &str) -> SandboxEnv {
+    let mut e = SandboxEnv::new(&env(j), broker);
+    e.add("PAVILION_BROKER", broker.into());
+    e.add("PAVILION_JOB", j.job.clone());
+    e
+}
+/// The worker image's own user (node/images/dev/Dockerfile).
+const WORK_USER: &str = "agent";
+/// `exec` of one step: `sh -c <the step's fixed script>`, as root or the work's user; extra variables for that process only.
+fn exec_args(name: &str, script: &str, root: bool, extra: &SandboxEnv) -> Vec<String> {
     let mut a: Vec<String> = vec!["exec".into()];
-    if root { a.extend(["--user".into(), "0:0".into()]); }
-    for (k, v) in extra { a.extend(["-e".into(), format!("{k}={v}")]); }
+    a.extend(["--user".into(), if root { "0:0" } else { WORK_USER }.into()]);
+    a.extend(extra.args());
     a.extend([name.to_string(), "sh".into(), "-c".into(), script.to_string()]);
     a
 }
 
 /// Runs one piece of work. The outcome is the run step's (its exit code and output, with the other steps' lines around
 /// it); the result is what step 4 said came back.
-pub async fn run(j: RemoteJob, gate: &str, pavilion: &str, key: ed25519_dalek::SigningKey) -> anyhow::Result<(sandbox::Outcome, Value)> {
+pub async fn run(j: RemoteJob, image: &str, gate: &str, pavilion: &str, key: ed25519_dalek::SigningKey) -> anyhow::Result<(sandbox::Outcome, Value)> {
     let rt = sandbox::detect()?;
-    let image = match &j.what { What::Agent { harness, .. } => agent::image_for(harness).await.unwrap_or_else(agent::image), _ => agent::image() };
     let name = format!("pav-{}", j.job);
     let (gw, sub) = sandbox::make_network(&rt, &name, &format!("pavilion.job={}", j.job)).await?;
     let token: String = (0..32).map(|_| format!("{:02x}", rand::random::<u8>())).collect();
     let door = Arc::new(WorkDoor { phase: std::sync::atomic::AtomicU8::new(WORK_IN), out_token: token.clone() });
     if j.slot.is_some() { crate::accounts::set_budget(&j.job, j.budget); }
+    if let (What::Agent { prompt, harness, model }, false) = (&j.what, j.slot.as_deref().map_or(true, crate::accounts::slot_is_key)) {
+        crate::plan_box::expect(&j.job, crate::plan_box::Ask { harness, model: model.clone(), prompt: prompt.clone(), timeout_s: j.timeout_s, place: None });
+        crate::plan_box::place(&j.job, crate::plan_box::Place::Box { name: name.clone(), user: Some(WORK_USER) });
+    }
     let broker = Arc::new(Broker { private: vec![], packages: vec![], gate: gate.into(), pavilion: pavilion.into(), job: j.job.clone(), key, grants: j.grants.clone(), subnet: sub,
         http: crate::tls::builder().redirect(reqwest::redirect::Policy::none()).build()?, role: None, work: Some(door.clone()),
         slot: j.slot.as_deref().and_then(|s| crate::accounts::door_for(s, &j.job)).map(Arc::new) });
     let (port, broker_task) = match broker.serve().await { Ok(x) => x, Err(e) => { sandbox::remove_named(&name).await; return Err(e); } };
     let base = format!("http://{gw}:{port}");
-    let r = steps(&rt, &name, &j, &image, &base, &door, &token).await;
+    let r = steps(&rt, &name, &j, image, &base, &door, &token).await;
     door.phase.store(WORK_DONE, Ordering::SeqCst);
     broker_task.abort();
     sandbox::remove_named(&name).await; // the VM, its disk and its network: nothing is kept
     crate::accounts::clear_budget(&j.job);
+    crate::plan_box::forget(&j.job);
     r
 }
 
@@ -475,24 +510,30 @@ const STEP_OUTPUT: usize = 1 << 20;
 
 async fn steps(rt: &Runtime, name: &str, j: &RemoteJob, image: &str, base: &str, door: &WorkDoor, token: &str) -> anyhow::Result<(sandbox::Outcome, Value)> {
     let cli = rt.cli();
-    let go = |args: Vec<String>, t: u64, note: String| async move {
-        let mut c = sandbox::runtime_command(cli); c.args(&args);
-        sandbox::finish(sandbox::output_tail(c, STEP_OUTPUT, None), t, note).await
+    let go = |args: Vec<String>, env: SandboxEnv, t: u64, note: String| async move {
+        let (c, input) = env.command(cli, &args);
+        sandbox::finish(sandbox::output_fed(c, input, STEP_OUTPUT, None), t, note).await
     };
-    let (c, o, n) = go(start_args(rt, name, j, image, base), 300, String::new()).await;
+    let step = |script: &str, root: bool, extra: &SandboxEnv| exec_args(name, script, root, extra);
+    let none = SandboxEnv::default();
+    let env = start_env(j, base);
+    let (c, o, n) = go(start_args(rt, name, j, image, &env), env, 300, String::new()).await;
     if c != 0 { anyhow::bail!("couldn't start the sandbox: {}", if n.is_empty() { o.trim().chars().take(400).collect::<String>() } else { n }); }
     let describe = format!("sandbox: {} · fresh, {image}", rt.describe());
     // 1. Bring in, as the work's own user; 2. note it as sent, as root.
-    let (c1, o1, n1) = go(exec_args(name, BRING_SCRIPT, false, &[]), STEP_S, String::new()).await;
+    let (c1, o1, n1) = go(step(BRING_SCRIPT, false, &none), none.clone(), STEP_S, String::new()).await;
     if c1 != 0 { return Ok((sandbox::Outcome { exit_code: if c1 > 0 { c1 } else { 71 }, output: sandbox::tail(o1), note: if n1.is_empty() { "couldn't bring everything in".into() } else { n1 } }, json!({ "brought": [] }))); }
-    let (c2, o2, _) = go(exec_args(name, SNAPSHOT_SCRIPT, true, &[]), STEP_S, String::new()).await;
+    let (c2, o2, _) = go(step(SNAPSHOT_SCRIPT, true, &none), none.clone(), STEP_S, String::new()).await;
     if c2 != 0 { return Ok((sandbox::Outcome { exit_code: 72, output: sandbox::tail(format!("{o1}{o2}")), note: "couldn't note what was sent".into() }, json!({ "brought": [] }))); }
     // 3. Run: grants and the slot open, nothing of /work.
     door.phase.store(WORK_RUN, Ordering::SeqCst);
-    let (c3, o3, n3) = go(exec_args(name, RUN_SCRIPT, false, &[]), j.timeout_s + 60, describe).await;
+    let (c3, o3, n3) = go(step(&format!("{}{RUN_SCRIPT}", agent::PLAN_TURN), false, &none), none.clone(), j.timeout_s + 60, describe).await;
+    // What the work left running is stopped as its own user first: on Linux the sandbox's root may not signal another user.
+    let _ = go(step("kill -KILL -1", false, &none), none.clone(), 30, String::new()).await;
     // 4. Send back, as root, with the token only that process holds.
     door.phase.store(WORK_OUT, Ordering::SeqCst);
-    let (_, o4, _) = go(exec_args(name, RETURN_SCRIPT, true, &[("PAVILION_OUT_TOKEN".into(), token.into())]), STEP_S, String::new()).await;
+    let mut held = SandboxEnv::default(); held.add("PAVILION_OUT_TOKEN", token.into());
+    let (_, o4, _) = go(step(RETURN_SCRIPT, true, &held), held, STEP_S, String::new()).await;
     door.phase.store(WORK_DONE, Ordering::SeqCst);
     let brought = parse_results(&o4, j.bring.len());
     let shown: String = o4.lines().filter(|l| !l.starts_with("pavilion-result: ")).collect::<Vec<_>>().join("\n");
@@ -563,21 +604,28 @@ mod tests {
     fn the_sandbox_has_no_host_mount_and_runs_in_the_nodes_own_image() {
         let j = validate(&envelope(), now()).unwrap();
         for rt in [Runtime::Apple, Runtime::Podman { oci: "krun" }] {
-            let a = start_args(&rt, "pav-job_r1", &j, "pavilion-dev:2", "http://10.89.3.1:47100");
+            let env = start_env(&j, "http://10.89.3.1:47100");
+            let a = start_args(&rt, "pav-job_r1", &j, "pavilion-dev:2", &env);
             let s = a.join(" ");
             for f in ["--mount", "-v", "--volume", "--privileged", "--network=host", "--pid=host", "--userns=host", "/Users", "/home/", "/var/run"] {
                 assert!(!a.iter().any(|x| x == f || x.starts_with(&format!("{f}="))) && !s.contains(f), "{f} in {s}");
             }
             assert!(a.windows(2).any(|w| w[0] == "--network" && w[1] == "pav-job_r1"), "its own network: {s}");
             assert!(a.contains(&"pavilion-dev:2".to_string()) && a.last().map(|x| x.parse::<u64>().is_ok()).unwrap_or(false));
-            // Every variable is KEY=VALUE (a bare -e KEY would copy this computer's own value in).
-            for w in a.windows(2) { if w[0] == "-e" { assert!(w[1].contains('='), "{}", w[1]); } }
-            assert!(s.contains("PAVILION_BROKER=http://10.89.3.1:47100"));
+            // A bare -e KEY is one of the node's own names, with its value set on the tool (else this computer's own
+            // value would be copied in).
+            let (tool, _) = env.command(rt.cli(), &a);
+            let set: std::collections::HashMap<String, String> = tool.as_std().get_envs().filter_map(|(k, v)| Some((k.to_string_lossy().to_string(), v?.to_string_lossy().to_string()))).collect();
+            for w in a.windows(2) { if w[0] == "-e" { assert!(w[1].contains('=') || w[1].starts_with("PAVILION_") && set.contains_key(&w[1]), "{}", w[1]); } }
+            assert_eq!(set["PAVILION_BROKER"], "http://10.89.3.1:47100");
         }
-        let e = exec_args("pav-job_r1", RUN_SCRIPT, false, &[]);
-        assert_eq!(&e[..4], &["exec", "pav-job_r1", "sh", "-c"]);
-        let r = exec_args("pav-job_r1", RETURN_SCRIPT, true, &[("PAVILION_OUT_TOKEN".into(), "t".into())]);
-        assert_eq!(&r[..5], &["exec", "--user", "0:0", "-e", "PAVILION_OUT_TOKEN=t"]);
+        let e = exec_args("pav-job_r1", RUN_SCRIPT, false, &SandboxEnv::default());
+        assert_eq!(&e[..6], &["exec", "--user", "agent", "pav-job_r1", "sh", "-c"], "the work is never root's");
+        let s = start_args(&Runtime::Apple, "pav-job_r1", &j, "pavilion-dev:2", &start_env(&j, "http://g:1"));
+        assert!(s.windows(2).any(|w| w == ["--user", "0:0"]), "the first process is not the work's user's: {s:?}");
+        let mut held = SandboxEnv::default(); held.add("PAVILION_OUT_TOKEN", "t".into());
+        let r = exec_args("pav-job_r1", RETURN_SCRIPT, true, &held);
+        assert_eq!(&r[..6], &["exec", "--user", "0:0", "-e", "PAVILION_OUT_TOKEN", "pav-job_r1"], "the token isn't on the command line");
     }
 
     #[test]
@@ -587,8 +635,8 @@ mod tests {
         let cmd = e.iter().find(|(k, _)| k == "PAVILION_CMD_B64").unwrap();
         assert_eq!(STANDARD.decode(&cmd.1).unwrap(), b"echo $HOME; rm -rf / # '\"`x`");
         for script in [BRING_SCRIPT, SNAPSHOT_SCRIPT, RUN_SCRIPT, RETURN_SCRIPT] { assert!(!script.contains("rm -rf /\n") && !script.contains("echo $HOME")); }
-        let a = start_args(&Runtime::Apple, "pav-x", &j, "pavilion-dev:2", "http://g:1");
-        assert!(!a.iter().any(|x| x.contains("rm -rf")), "the command went on a command line");
+        let a = start_args(&Runtime::Apple, "pav-x", &j, "pavilion-dev:2", &start_env(&j, "http://g:1"));
+        assert!(!a.iter().any(|x| x.contains("rm -rf") || x.contains(&cmd.1)), "the command went on a command line, base64 or not");
     }
 
     #[test]
@@ -598,8 +646,7 @@ mod tests {
         let j = validate(&agent(json!({ "account": "slot", "slot": "slt_abc123", "harness": "claude-code" })), now()).unwrap();
         assert_eq!(j.slot.as_deref(), Some("slt_abc123"));
         let e = env(&j);
-        assert!(e.iter().any(|(k, v)| k == "ANTHROPIC_BASE_URL" && v.starts_with("{broker}/")));
-        assert!(e.iter().any(|(k, v)| k == "CLAUDE_CODE_OAUTH_TOKEN" && v == agent::OAUTH_PLACEHOLDER), "a placeholder, never a token");
+        assert!(e.iter().any(|(k, v)| k == "PAVILION_HARNESS" && v == "plan") && !e.iter().any(|(k, _)| k.starts_with("ANTHROPIC") || k.starts_with("CLAUDE")), "its tool runs in the login VM: {e:?}");
         assert!(validate(&with(&["remote", "account"], json!("slot")), now()).is_err(), "a command on a slot");
     }
 
@@ -649,7 +696,7 @@ mod tests {
         // followed for /work or a folder; a file list is read as names, never as options; git trusts each folder by name only.
         assert!(RETURN_SCRIPT.find("pkill -KILL -u").unwrap() < RETURN_SCRIPT.find("diff --cached").unwrap());
         // Killed in a loop; survivors mean nothing is sent back (review L-E).
-        assert!(RETURN_SCRIPT.contains("while pgrep -u") && RETURN_SCRIPT.contains("nothing was sent back") && RETURN_SCRIPT.contains("exit 74"));
+        assert!(RETURN_SCRIPT.contains("while ps -o stat= -U \"$WU\" -u \"$WU\"") && RETURN_SCRIPT.contains("nothing was sent back") && RETURN_SCRIPT.contains("exit 74"));
         for s in [SNAPSHOT_SCRIPT, RETURN_SCRIPT] { assert!(s.contains(r#"[ -L "$T" ]"#) && s.contains(r#"[ -L "$W" ]"#) && s.contains("realpath -e")); }
         assert!(RETURN_SCRIPT.contains("--verbatim-files-from") && !SNAPSHOT_SCRIPT.contains("safe.directory '*'") && SNAPSHOT_SCRIPT.contains(r#"safe.directory "$T""#));
         // Nothing pushes.

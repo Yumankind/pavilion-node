@@ -44,14 +44,17 @@ pub enum Rule { Me, People(Vec<Key>), Role(String) }
 #[derive(Clone, Debug, PartialEq)]
 pub struct AccessList {
     pub version: u64,
+    /// When its owner signed it (`issuedAt`, Unix ms): shown at the machine.
+    pub issued_ms: u64,
     pub kind: Kind,
     pub owners: Owners,
     pub steward: Rule,
     pub agent: Rule,
     /// Agent jobs no person signed, made by the pavilion for a task, are taken on the Gate's word (personal lists).
     pub gate_word: bool,
-    /// Every Steward the list lets in runs on the owner's own Claude plan here, not only the owner's (personal lists,
-    /// `uses.steward.plan: "everyone"`, the owner's choice of 4 Dec 2026). Absent: only the owners' own turns.
+    /// `uses.steward.plan: "everyone"` (the owner's choice of 4 Dec 2026, retired on 9 Dec 2026: a plan is personal).
+    /// Still read, so a list signed before stays valid, and shown in `access status`; it shares nothing: each person's
+    /// Steward runs only on a plan they signed in here themselves (`own_login_keys`, roles.rs).
     pub plan_everyone: bool,
     /// The pavilion's project orchestrators may run here.
     pub orchestrators: bool,
@@ -109,7 +112,7 @@ pub fn parse(payload: &str, sigs: &Value, st: &State) -> Result<AccessList, Stri
     if p["pavilion"] != st.pavilion.as_str() { return Err("an allow list for another pavilion".into()); }
     if p["machine"] != st.machine.as_str() || !machine_ok(p["machine"].as_str().unwrap_or_default()) { return Err("an allow list for another machine".into()); }
     let version = safe_int(&p["version"], 1).ok_or("version is a whole number from 1")?;
-    safe_int(&p["issuedAt"], 0).ok_or("issuedAt is Unix milliseconds")?;
+    let issued_ms = safe_int(&p["issuedAt"], 0).ok_or("issuedAt is Unix milliseconds")?;
     let kind = match p["kind"].as_str() { Some("personal") => Kind::Personal, Some("team") => Kind::Team, _ => return Err("kind is \"personal\" or \"team\"".into()) };
     let owners = match kind {
         Kind::Team => if p["owners"] == "pavilion" { Owners::Pavilion } else { return Err("a team machine’s owners are \"pavilion\"".into()) },
@@ -138,7 +141,7 @@ pub fn parse(payload: &str, sigs: &Value, st: &State) -> Result<AccessList, Stri
     };
     let Some(orchestrators) = u["orchestrators"].as_bool() else { return Err("uses.orchestrators is true or false".into()) };
     let Some(paused) = p["paused"].as_bool() else { return Err("paused is true or false".into()) };
-    Ok(AccessList { version, kind, owners, steward, agent, gate_word, plan_everyone, orchestrators, paused, payload: payload.into(), sigs: sigs.clone() })
+    Ok(AccessList { version, issued_ms, kind, owners, steward, agent, gate_word, plan_everyone, orchestrators, paused, payload: payload.into(), sigs: sigs.clone() })
 }
 
 /// Checks a list from the Gate against what this machine holds (§4b). Ok: the list to keep. Err: why it was refused, in
@@ -206,13 +209,84 @@ pub fn save_at(path: &Path, l: &AccessList) -> anyhow::Result<()> {
 }
 
 /// What the host roles and the job checks read: the list, the pavilion's key list, and this machine.
-pub struct Now { pub held: Held, pub keys: Kept, pub st: State }
+pub struct Now { pub held: Held, pub keys: Kept, pub st: State, pub here: Option<HerePause> }
 pub fn now() -> Now {
+    let here = paused_here();
     match state::load() {
-        Ok(st) => Now { held: load(&st), keys: orders::load_list(&st), st },
+        Ok(st) => Now { held: load(&st), keys: orders::load_list(&st), st, here },
         // Not joined (or state.json unreadable): nothing to check against, and nothing runs anyway.
-        Err(e) => Now { held: Held::Damaged(format!("state.json can't be read ({e})")), keys: Kept::None, st: State::default() },
+        Err(e) => Now { held: Held::Damaged(format!("state.json can't be read ({e})")), keys: Kept::None, st: State::default(), here },
     }
+}
+
+/* ================================================================ paused here, by the person at the machine */
+
+/// The pause of the person at the machine (`pavilion-node access pause`, the monitor's Pause): no new Steward turn,
+/// agent job or host role starts here, whatever the signed list says; a turn already running finishes. It only
+/// narrows, so it needs no signature: the list's owner signs widening, never this. It is a file the node owns in its
+/// folder (`access-pause.json`, 0600, like `access.json`); nothing the pavilion sends writes or removes it, and a
+/// file there that can't be read still pauses (fail closed). Machine-wide `pavilion-node pause` stops everything else
+/// too; this one stops only the people's uses (docs/MACHINE-ACCESS.md §7b).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HerePause { pub since_ms: u64, pub why: String }
+/// What every refusal for it says.
+pub const HERE_WORDS: &str = "the person at this machine paused it";
+
+fn here_path() -> PathBuf { state::dir().join("access-pause.json") }
+pub fn paused_here() -> Option<HerePause> { paused_here_at(&here_path()) }
+pub fn paused_here_at(path: &Path) -> Option<HerePause> {
+    use std::io::Read;
+    // At most 4 KiB is read: the file is a few dozen bytes, and whatever else sits there still pauses.
+    let mut bytes = Vec::new();
+    match std::fs::File::open(path) {
+        Ok(f) => { if f.take(4096).read_to_end(&mut bytes).is_err() { return Some(HerePause { since_ms: 0, why: String::new() }); } }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => return Some(HerePause { since_ms: 0, why: String::new() }),
+    }
+    let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    Some(HerePause { since_ms: v["since"].as_u64().unwrap_or(0), why: one_line(v["why"].as_str().unwrap_or_default(), WHY_MAX) })
+}
+pub const WHY_MAX: usize = 200;
+/// Pauses (with a note for the log, up to 200 characters) or lifts the pause. Lifting it only goes back to what the
+/// signed list allows: it never widens past it.
+pub fn set_paused_here_at(path: &Path, on: bool, why: &str, now_ms: u64) -> anyhow::Result<bool> {
+    if !on { return match std::fs::remove_file(path) { Ok(()) => Ok(true), Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false), Err(e) => Err(e.into()) }; }
+    if let Some(d) = path.parent() { std::fs::create_dir_all(d)?; }
+    let was = paused_here_at(path).is_some();
+    if !was { state::write_private(&path.to_path_buf(), &serde_json::to_vec_pretty(&json!({ "since": now_ms, "why": one_line(why, WHY_MAX) }))?)?; }
+    Ok(!was)
+}
+/// One line, at most `n` characters, no control characters (it is drawn in a terminal and a window).
+fn one_line(s: &str, n: usize) -> String {
+    let clean: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    clean.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(n).collect()
+}
+
+/* ================================================================ the uses log, at the machine */
+
+/// Who used this machine, kept here for the person at it (`access-uses.json`, 0600, the last 200): each Steward turn and
+/// agent job the node took or refused, with the signer the list knows them by. Written only by the running node; the
+/// Gate's log (`machine_uses`) is the pavilion's copy.
+pub const USES_KEEP: usize = 200;
+fn uses_path() -> PathBuf { state::dir().join("access-uses.json") }
+pub fn uses() -> Vec<Value> { uses_at(&uses_path()) }
+pub fn uses_at(path: &Path) -> Vec<Value> {
+    std::fs::read(path).ok().and_then(|b| serde_json::from_slice::<Vec<Value>>(&b).ok()).unwrap_or_default()
+}
+/// One use: `what` is `steward` or `agent`; `who` the signer's name when the signature checked; `key` the key id the
+/// order named (untrusted when refused); `why` the refusal. Newest first.
+pub fn note_use(what: &str, who: Option<&str>, key: Option<&str>, why: Option<&str>) {
+    if cfg!(test) { return; }
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _g = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    if let Err(e) = note_use_at(&uses_path(), what, who, key, why, orders::now_ms()) { eprintln!("access: couldn't log a use: {e}"); }
+}
+pub fn note_use_at(path: &Path, what: &str, who: Option<&str>, key: Option<&str>, why: Option<&str>, now_ms: u64) -> anyhow::Result<()> {
+    let mut all = uses_at(path);
+    all.insert(0, json!({ "at": now_ms, "use": one_line(what, 16), "who": who.map(|w| one_line(w, 80)), "key": key.map(|k| one_line(k, 64)),
+        "ok": why.is_none(), "why": why.map(|w| one_line(w, 300)) }));
+    all.truncate(USES_KEEP);
+    state::write_private(&path.to_path_buf(), &serde_json::to_vec(&all)?)
 }
 
 /* ================================================================ who may use it */
@@ -277,7 +351,8 @@ fn check_order(list: Option<&AccessList>, u: Use, keys: &Kept, st: &State, kind:
 /// A Steward turn for a person's role (`steward:prs_…`): its order must cover `prompt` (not the Gate's context), name
 /// this machine, and be signed by someone the list allows for `steward`. Ok: who signed it. Err: why it is refused.
 #[allow(clippy::too_many_arguments)]
-pub fn check_steward(held: &Held, keys: &Kept, st: &State, order: &Value, prompt: &str, now_ms: u64, seen: &mut dyn FnMut(&str, u64) -> bool) -> Result<String, String> {
+pub fn check_steward(held: &Held, here: Option<&HerePause>, keys: &Kept, st: &State, order: &Value, prompt: &str, now_ms: u64, seen: &mut dyn FnMut(&str, u64) -> bool) -> Result<String, String> {
+    if here.is_some() { return Err(HERE_WORDS.to_string()); }
     let list = match held {
         Held::Damaged(why) => return Err(format!("this machine's allow list can't be read ({why}): nothing runs until its owner fixes it")),
         Held::List(l) => Some(l),
@@ -290,9 +365,11 @@ pub fn check_steward(held: &Held, keys: &Kept, st: &State, order: &Value, prompt
 /// An agent job, by the list (§7): None where the list doesn't decide (no list, or a team list: orders.rs, as before).
 /// On a personal list: paused refuses; a signed `agent` order by someone the list allows for `agent` is taken; an
 /// unsigned one only with `gate_word` (and only where nothing local asks for a signature: `signature_required`).
-/// A damaged access.json refuses every agent job.
+/// A damaged access.json refuses every agent job, and so does the local pause.
 #[allow(clippy::too_many_arguments)]
-pub fn check_agent_job(held: &Held, keys: &Kept, st: &State, fields: &[(&str, String)], order: &Value, signature_required: bool, now_ms: u64, seen: &mut dyn FnMut(&str, u64) -> bool) -> Option<Result<Option<String>, String>> {
+pub fn check_agent_job(held: &Held, here: Option<&HerePause>, keys: &Kept, st: &State, fields: &[(&str, String)], order: &Value, signature_required: bool, now_ms: u64, seen: &mut dyn FnMut(&str, u64) -> bool) -> Option<Result<Option<String>, String>> {
+    // The local pause refuses every agent job, whatever the list (none, team or personal).
+    if here.is_some() { return Some(Err(HERE_WORDS.to_string())); }
     let l = match held {
         Held::None => return None,
         Held::Damaged(why) => return Some(Err(format!("this machine's allow list can't be read ({why}): it takes no agent jobs until its owner fixes it"))),
@@ -310,7 +387,8 @@ pub fn check_agent_job(held: &Held, keys: &Kept, st: &State, fields: &[(&str, St
 }
 
 /// Why a host role may not run here now, or None. A refused role isn't started; its why goes in the renewal's report.
-pub fn role_refusal(held: &Held, role: &str) -> Option<String> {
+pub fn role_refusal(held: &Held, here: Option<&HerePause>, role: &str) -> Option<String> {
+    if here.is_some() { return Some(HERE_WORDS.to_string()); }
     let l = match held {
         Held::None => return None,
         Held::Damaged(why) => return Some(format!("this machine's allow list can't be read ({why}); pavilion-node status says how to fix it")),
@@ -357,24 +435,135 @@ pub fn incoming(v: &Value, out: &tokio::sync::mpsc::UnboundedSender<Value>) -> b
     true
 }
 
-/// For the inventory: `{version, kind, paused, damaged}`; all null without a list.
-pub fn describe(held: &Held) -> Value {
-    match held {
+/// For the inventory: `{version, kind, paused, damaged, paused_here}`; all null without a list. `paused_here` is the
+/// local pause (the Gate shows the machine as not ready for people's work and routes no agent job to it).
+pub fn describe(held: &Held, here: Option<&HerePause>) -> Value {
+    let mut v = match held {
         Held::None => json!({ "version": null, "kind": null, "paused": false, "damaged": null }),
         Held::List(l) => json!({ "version": l.version, "kind": l.kind.word(), "paused": l.paused, "damaged": null }),
         Held::Damaged(why) => json!({ "version": null, "kind": null, "paused": false, "damaged": why }),
+    };
+    v["paused_here"] = json!(here.is_some());
+    v
+}
+pub fn describe_now() -> Value { state::load().map(|st| describe(&load(&st), paused_here().as_ref())).unwrap_or(Value::Null) }
+
+fn iso(ms: u64) -> Value { if ms == 0 { Value::Null } else { json!(crate::monitor::iso(ms)) } }
+fn key_view(k: &Key) -> Value { json!({ "id": k.id, "name": if k.name.is_empty() { Value::Null } else { json!(one_line(&k.name, 80)) } }) }
+fn rule_view(r: &Rule) -> Value {
+    match r {
+        Rule::Me => json!({ "who": "me" }),
+        Rule::People(p) => json!({ "who": "people", "people": p.iter().map(key_view).collect::<Vec<_>>() }),
+        Rule::Role(role) => json!({ "who": "role", "role": role }),
     }
 }
-pub fn describe_now() -> Value { state::load().map(|st| describe(&load(&st))).unwrap_or(Value::Null) }
+/// Everything the person at the machine may see of who may use it (`status --json` `access`, the monitor, `access`):
+/// the held list read out (no signatures, no public keys: names and key ids), the local pause, and the last uses.
+pub fn view(held: &Held, here: Option<&HerePause>, st: &State, uses: &[Value]) -> Value {
+    let here_v = here.map(|h| json!({ "since": iso(h.since_ms), "why": if h.why.is_empty() { Value::Null } else { json!(h.why) } }));
+    let uses: Vec<Value> = uses.iter().take(50).map(|u| {
+        let mut u = u.clone();
+        if let Some(at) = u["at"].as_u64() { u["at"] = iso(at); }
+        u
+    }).collect();
+    let mut v = json!({ "list": null, "damaged": null, "paused_here": here_v, "pinned": orders::pinned(st).iter().map(key_view).collect::<Vec<_>>(), "uses": uses });
+    match held {
+        Held::None => {}
+        Held::Damaged(why) => v["damaged"] = json!(one_line(why, 300)),
+        Held::List(l) => {
+            let owners = match &l.owners { Owners::Keys(k) => json!(k.iter().map(key_view).collect::<Vec<_>>()), Owners::Pavilion => json!("pavilion") };
+            let mut agent = rule_view(&l.agent);
+            agent["gate_word"] = json!(l.gate_word);
+            let mut steward = rule_view(&l.steward);
+            steward["plan_everyone"] = json!(l.plan_everyone);
+            v["list"] = json!({ "version": l.version, "issued": iso(l.issued_ms), "kind": l.kind.word(), "owners": owners,
+                "steward": steward, "agent": agent, "orchestrators": l.orchestrators, "paused": l.paused });
+        }
+    }
+    v
+}
+pub fn view_now() -> Value {
+    let here = paused_here();
+    match state::load() {
+        Ok(st) => view(&load(&st), here.as_ref(), &st, &uses()),
+        Err(_) => view(&Held::None, here.as_ref(), &State::default(), &uses()),
+    }
+}
 
 /// For `pavilion-node status`.
 pub fn status_line() -> String {
     let Ok(st) = state::load() else { return String::new() };
+    let here = paused_here().map(|_| " · PAUSED here at the machine (pavilion-node access resume)").unwrap_or_default();
     match load(&st) {
-        Held::None => "who may use it: no allow list yet (Steward turns only from the owner who confirmed it; jobs as before)".into(),
-        Held::List(l) => format!("who may use it: {} machine, allow list version {}{}", l.kind.word(), l.version, if l.paused { " · PAUSED by its owner" } else { "" }),
+        Held::None => format!("who may use it: no allow list yet (Steward turns only from the owner who confirmed it; jobs as before){here}"),
+        Held::List(l) => format!("who may use it: {} machine, allow list version {}{}{here}", l.kind.word(), l.version, if l.paused { " · PAUSED by its owner" } else { "" }),
         Held::Damaged(why) => format!("who may use it: NOTHING runs: {why}. Fix or remove {} (without it, Steward turns come only from the owner who confirmed it until the owner's list comes again)", path().display()),
     }
+}
+
+/// `pavilion-node access [--json] | pause [<why>] | resume`: who may use this machine, and the pause of the person at
+/// it. Nothing here widens access: that is a list the machine's owner signs on their own device.
+pub fn cli(args: &[String]) -> anyhow::Result<()> {
+    match args.first().map(String::as_str) {
+        None | Some("--json") => {
+            let v = view_now();
+            if args.first().is_some() { println!("{}", serde_json::to_string_pretty(&v)?); } else { print!("{}", words(&v)); }
+            Ok(())
+        }
+        Some("pause") => {
+            let why = args[1..].join(" ");
+            let new = set_paused_here_at(&here_path(), true, &why, orders::now_ms())?;
+            if crate::monitor::run_older() {
+                println!("This has no effect yet: the node running now is older and doesn't know Pause here. Restart it (pavilion-node service restart), or pause all work (pavilion-node pause).");
+            } else if new {
+                println!("Paused here: this machine takes no new Steward turns, agent jobs or host roles until you resume it. A turn already running finishes. The pavilion shows it as not ready within 30 s.");
+            } else { println!("It was already paused here."); }
+            Ok(())
+        }
+        Some("resume") => {
+            if set_paused_here_at(&here_path(), false, "", 0)? { println!("Resumed: who may use this machine is again what its owner's signed list says."); } else { println!("It wasn't paused here."); }
+            Ok(())
+        }
+        Some(x) => anyhow::bail!("usage: pavilion-node access [--json] | pause [<why>] | resume (not {})", one_line(x, 20)),
+    }
+}
+
+/// The view in words, for the terminal.
+pub fn words(v: &Value) -> String {
+    let name = |k: &Value| k["name"].as_str().map(String::from).unwrap_or_else(|| format!("key {}", k["id"].as_str().unwrap_or("?")));
+    let rule = |r: &Value| match r["who"].as_str() {
+        Some("me") => "only its owner".to_string(),
+        Some("people") => r["people"].as_array().map(|p| p.iter().map(name).collect::<Vec<_>>().join(", ")).unwrap_or_default(),
+        Some("role") => format!("{}s and up", r["role"].as_str().unwrap_or("?")),
+        _ => "?".into(),
+    };
+    let mut o = String::new();
+    if let Some(h) = v["paused_here"].as_object() {
+        o += &format!("PAUSED here at the machine since {}{} (pavilion-node access resume)\n", h.get("since").and_then(Value::as_str).unwrap_or("?"),
+            h.get("why").and_then(Value::as_str).map(|w| format!(": {w}")).unwrap_or_default());
+    }
+    let l = &v["list"];
+    if let Some(d) = v["damaged"].as_str() { o += &format!("The allow list can't be read: {d}. Nothing runs.\n"); }
+    else if l.is_null() {
+        let p = v["pinned"].as_array().and_then(|a| a.first()).map(name).unwrap_or_else(|| "nobody (not joined)".into());
+        o += &format!("No signed allow list yet: Steward turns only from {p}; agent jobs as the pavilion's key list says.\n");
+    } else {
+        o += &format!("{} machine · allow list version {} signed {}{}\n", if l["kind"] == "personal" { "Personal" } else { "Team" }, l["version"], l["issued"].as_str().unwrap_or("?"),
+            if l["paused"] == true { " · PAUSED by its owner" } else { "" });
+        o += &format!("  Owners        {}\n", if l["owners"] == "pavilion" { "the pavilion's owners".into() } else { l["owners"].as_array().map(|a| a.iter().map(name).collect::<Vec<_>>().join(", ")).unwrap_or_default() });
+        o += &format!("  Stewards      {}\n", rule(&l["steward"]));
+        o += &format!("  Agent jobs    {}{}\n", rule(&l["agent"]), if l["agent"]["gate_word"] == true { " · and on the pavilion's word" } else { "" });
+        o += &format!("  Orchestrators {}\n", if l["orchestrators"] == true { "yes" } else { "no" });
+    }
+    let uses = v["uses"].as_array().cloned().unwrap_or_default();
+    o += &format!("Used by (last {}):\n", uses.len());
+    if uses.is_empty() { o += "  nobody yet\n"; }
+    for u in uses.iter().take(20) {
+        o += &format!("  {}  {:<7} {}{}\n", u["at"].as_str().unwrap_or("?"), u["use"].as_str().unwrap_or("?"), u["who"].as_str().or(u["key"].as_str()).unwrap_or("unsigned"),
+            u["why"].as_str().map(|w| format!(" · refused: {w}")).unwrap_or_default());
+    }
+    o += "Widening who may use it is a list its owner signs on their own device; here you can only pause.\n";
+    o
 }
 
 /// The context a person's turn carries, cut to `MAX_CONTEXT` characters and put before their prompt inside a block this
@@ -387,13 +576,24 @@ pub fn status_line() -> String {
 pub fn own_plan_turn(held: &Held, order: &Value) -> bool {
     matches!(held, Held::List(l) if l.kind == Kind::Personal && !l.paused && order["key"].as_str().is_some_and(|k| l.owner(k).is_some()))
 }
-/// Whether the owner let every Steward their list allows run on their own plan here (`plan_everyone`), and the keys that
-/// signed for it: the list's owners stand for the slot's person, who chose it (accounts::take, WORK-ROUTING §9 rule 6).
-pub fn plan_for_everyone(held: &Held) -> Option<Vec<String>> {
-    match held {
-        Held::List(l) if l.kind == Kind::Personal && !l.paused && l.plan_everyone => match &l.owners { Owners::Keys(k) => Some(k.iter().map(|k| k.id.clone()).collect()), Owners::Pavilion => None },
-        _ => None,
-    }
+/// Whose own plan slots may carry a Steward turn that isn't the machine owner's own (the owner, 9 Dec 2026: "allow to the
+/// node where a person logs in"): the asking person's, signed in on this machine by them. Their keys are the one that
+/// signed this turn's order (checked by `check_steward` before this) and the keys the pavilion names for that person on
+/// the turn (`keys`, in its signed `host.next` answer, link_sign.rs; as an agent job's `requestedBy.person`), taken only
+/// when they include that signer. The machine owner's keys as this machine holds them are never among them, so the
+/// owner's slots (and a slot from before anyone was named on one, the confirming owner's) never carry anyone else's
+/// turn, whatever the list or the pavilion says. A list's old `plan: "everyone"` changes nothing here. None: nobody's.
+pub fn own_login_keys(held: &Held, order: &Value, named: &Value, owner: &[String]) -> Option<Vec<String>> {
+    if !personal(held) { return None; }
+    let signer = order["key"].as_str().filter(|k| !k.is_empty())?;
+    let ok = |k: &&str| !k.is_empty() && k.len() <= 128 && k.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b));
+    let named: Vec<&str> = named.as_array().map(|a| a.iter().take(64).filter_map(Value::as_str).filter(ok).collect()).unwrap_or_default();
+    // The pavilion's word counts only when it names the signer among them: otherwise the signer alone.
+    let mut v: Vec<String> = if named.contains(&signer) { named.iter().map(|k| k.to_string()).collect() } else { vec![signer.to_string()] };
+    v.retain(|k| !owner.contains(k));
+    v.sort();
+    v.dedup();
+    (!v.is_empty()).then_some(v)
 }
 /// The machine owner's keys as this machine holds them (review of 4 Dec 2026, L3): the owners of the personal list they
 /// signed (checked when it came) and the key pinned when it joined (state.json). Whose plan slot a turn may take is read
@@ -404,6 +604,28 @@ pub fn owner_keys(held: &Held, st: &State) -> Vec<String> {
         _ => vec![],
     };
     if !st.owner_key_id.is_empty() && !v.contains(&st.owner_key_id) { v.push(st.owner_key_id.clone()); }
+    v
+}
+/// Every key of the machine's owner the pavilion named on their own turns (`keys` in its signed `host.next` answer, taken
+/// only for a turn signed by one of the list's owners and naming that signer): their accounts-app key on this computer,
+/// their phones. Never anyone else's own login (review of 9 Dec 2026, L5). Kept in memory: after a restart, from the
+/// owner's next own turn; until then the list's owners and the pinned key still are.
+static OWNER_NAMED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// Notes the keys the pavilion names for the owner on one of their own turns (`own_plan_turn`).
+pub fn note_owner_keys(held: &Held, order: &Value, named: &Value) {
+    if !own_plan_turn(held, order) { return; }
+    let Some(signer) = order["key"].as_str() else { return };
+    let ok = |k: &&str| !k.is_empty() && k.len() <= 128 && k.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b));
+    let named: Vec<&str> = named.as_array().map(|a| a.iter().take(64).filter_map(Value::as_str).filter(ok).collect()).unwrap_or_default();
+    if !named.contains(&signer) { return; }
+    let mut v = OWNER_NAMED.lock().unwrap_or_else(|e| e.into_inner());
+    for k in named { if !v.iter().any(|x| x == k) && v.len() < 256 { v.push(k.to_string()); } }
+}
+/// The owner's keys as this machine holds them (`owner_keys`) and those the pavilion named on their own turns
+/// (`note_owner_keys`): never anyone else's own login.
+pub fn owner_keys_all(held: &Held, st: &State) -> Vec<String> {
+    let mut v = owner_keys(held, st);
+    for k in OWNER_NAMED.lock().unwrap_or_else(|e| e.into_inner()).iter() { if !v.contains(k) { v.push(k.clone()); } }
     v
 }
 /// Whether this machine's list is a personal one (its owner's own plan may carry their own Steward here).
@@ -488,6 +710,48 @@ mod tests {
         assert_eq!(ord["sig"], VECTOR_ORDER_SIG);
     }
 
+    /// 9 Dec 2026: whose own plan may carry a turn that isn't the owner's: the signer's person's keys, never the owner's.
+    #[test]
+    fn a_turn_that_isnt_the_owners_runs_only_on_its_own_persons_login() {
+        let (o, b) = (member(1), member(2));
+        let s = st(&o);
+        let held = Held::List(vector());
+        let owner = owner_keys(&held, &s);
+        let ord = json!({ "key": b.id });
+        // The pavilion names her keys, her signer among them: those, and only those.
+        let mut want = vec![b.id.clone(), "AnaAccountsApp00000000".to_string()]; want.sort();
+        assert_eq!(own_login_keys(&held, &ord, &json!([b.id, "AnaAccountsApp00000000"]), &owner), Some(want));
+        // It names the owner's key as hers: the owner's keys are never hers.
+        assert_eq!(own_login_keys(&held, &ord, &json!([b.id, o.id]), &owner), Some(vec![b.id.clone()]));
+        // It doesn't name the signer: its word doesn't count, the signer alone does. Nothing named (an older Gate): the same.
+        assert_eq!(own_login_keys(&held, &ord, &json!(["AnaAccountsApp00000000"]), &owner), Some(vec![b.id.clone()]));
+        assert_eq!(own_login_keys(&held, &ord, &Value::Null, &owner), Some(vec![b.id.clone()]));
+        // Odd keys are left out.
+        assert_eq!(own_login_keys(&held, &ord, &json!([b.id, "x y", 7]), &owner), Some(vec![b.id.clone()]));
+        // The owner signing: nobody's (their own turn takes their own slots, `own_plan_turn`). No signer, no list, a
+        // team list or a paused one: nobody's.
+        assert_eq!(own_login_keys(&held, &json!({ "key": o.id }), &json!([o.id]), &owner), None);
+        assert_eq!(own_login_keys(&held, &json!({}), &json!([b.id]), &owner), None);
+        assert_eq!(own_login_keys(&Held::None, &ord, &json!([b.id]), &owner), None);
+        let mut paused = vector(); paused.paused = true;
+        assert_eq!(own_login_keys(&Held::List(paused), &ord, &json!([b.id]), &owner), None);
+        let mut team = vector(); team.kind = Kind::Team;
+        assert_eq!(own_login_keys(&Held::List(team), &ord, &json!([b.id]), &owner), None);
+        // The owner's other keys the pavilion named on their own turns (their accounts app here, a phone): never hers.
+        let owner_app = "OwnerAccountsApp000000";
+        assert_eq!(own_login_keys(&held, &ord, &json!([b.id, owner_app]), &owner_keys_all(&held, &s)).map(|v| v.len()), Some(2), "not known yet");
+        note_owner_keys(&held, &json!({ "key": b.id }), &json!([b.id, owner_app])); // not an owner's turn: ignored
+        note_owner_keys(&held, &json!({ "key": o.id }), &json!([owner_app])); // not naming the signer: ignored
+        assert_eq!(own_login_keys(&held, &ord, &json!([b.id, owner_app]), &owner_keys_all(&held, &s)).map(|v| v.len()), Some(2));
+        note_owner_keys(&held, &json!({ "key": o.id }), &json!([o.id, owner_app]));
+        assert_eq!(own_login_keys(&held, &ord, &json!([b.id, owner_app]), &owner_keys_all(&held, &s)), Some(vec![b.id.clone()]));
+        // A list signed with the retired `plan: "everyone"` still reads, and changes none of this.
+        let (pe, sigs) = personal(1, &[&o], json!({ "who": "people", "people": [key_json(&b, "ana")], "plan": "everyone" }), &o);
+        let shared = accept(&pe, &sigs, None, &s, &Kept::None).unwrap();
+        assert!(shared.plan_everyone);
+        assert_eq!(own_login_keys(&Held::List(shared), &ord, &json!([b.id, o.id]), &owner), Some(vec![b.id.clone()]));
+    }
+
     #[test]
     fn a_steward_order_runs_once_for_an_allowed_person_on_this_machine_only() {
         let (o, b, c) = (member(1), member(2), member(3));
@@ -496,30 +760,30 @@ mod tests {
         let mut used = BTreeSet::new();
         let mut seen = |n: &str, _: u64| used.insert(n.to_string());
         let gate = json!({ "v": 1, "key": b.id, "machine": "mch_one", "at": NOW, "nonce": "nonce-nonce-nonce-1", "sig": VECTOR_ORDER_SIG });
-        assert_eq!(check_steward(&held, &Kept::None, &s, &gate, "hello", NOW, &mut seen).unwrap(), "ana");
+        assert_eq!(check_steward(&held, None, &Kept::None, &s, &gate, "hello", NOW, &mut seen).unwrap(), "ana");
         // Used once.
-        assert!(check_steward(&held, &Kept::None, &s, &gate, "hello", NOW, &mut seen).unwrap_err().contains("used once already"));
+        assert!(check_steward(&held, None, &Kept::None, &s, &gate, "hello", NOW, &mut seen).unwrap_err().contains("used once already"));
         // The owner may always use their personal machine; a third key may not.
-        assert!(check_steward(&held, &Kept::None, &s, &steward_order(&o, "mch_one", "hi", NOW, "nonce-nonce-nonce-2"), "hi", NOW, &mut seen).is_ok());
-        assert!(check_steward(&held, &Kept::None, &s, &steward_order(&c, "mch_one", "hi", NOW, "nonce-nonce-nonce-3"), "hi", NOW, &mut seen).unwrap_err().contains("hasn't let"));
+        assert!(check_steward(&held, None, &Kept::None, &s, &steward_order(&o, "mch_one", "hi", NOW, "nonce-nonce-nonce-2"), "hi", NOW, &mut seen).is_ok());
+        assert!(check_steward(&held, None, &Kept::None, &s, &steward_order(&c, "mch_one", "hi", NOW, "nonce-nonce-nonce-3"), "hi", NOW, &mut seen).unwrap_err().contains("hasn't let"));
         // Another machine, any machine, stale, future, a changed prompt: refused.
-        assert!(check_steward(&held, &Kept::None, &s, &steward_order(&b, "mch_two", "hi", NOW, "nonce-nonce-nonce-4"), "hi", NOW, &mut seen).unwrap_err().contains("another machine"));
-        assert!(check_steward(&held, &Kept::None, &s, &steward_order(&b, "*", "hi", NOW, "nonce-nonce-nonce-5"), "hi", NOW, &mut seen).unwrap_err().contains("any machine"));
-        assert!(check_steward(&held, &Kept::None, &s, &steward_order(&b, "mch_one", "hi", NOW - orders::MAX_AGE_MS - 1, "nonce-nonce-nonce-6"), "hi", NOW, &mut seen).unwrap_err().contains("more than a day"));
-        assert!(check_steward(&held, &Kept::None, &s, &steward_order(&b, "mch_one", "hi", NOW + orders::FUTURE_MS + 1, "nonce-nonce-nonce-7"), "hi", NOW, &mut seen).unwrap_err().contains("future"));
+        assert!(check_steward(&held, None, &Kept::None, &s, &steward_order(&b, "mch_two", "hi", NOW, "nonce-nonce-nonce-4"), "hi", NOW, &mut seen).unwrap_err().contains("another machine"));
+        assert!(check_steward(&held, None, &Kept::None, &s, &steward_order(&b, "*", "hi", NOW, "nonce-nonce-nonce-5"), "hi", NOW, &mut seen).unwrap_err().contains("any machine"));
+        assert!(check_steward(&held, None, &Kept::None, &s, &steward_order(&b, "mch_one", "hi", NOW - orders::MAX_AGE_MS - 1, "nonce-nonce-nonce-6"), "hi", NOW, &mut seen).unwrap_err().contains("more than a day"));
+        assert!(check_steward(&held, None, &Kept::None, &s, &steward_order(&b, "mch_one", "hi", NOW + orders::FUTURE_MS + 1, "nonce-nonce-nonce-7"), "hi", NOW, &mut seen).unwrap_err().contains("future"));
         let ord = steward_order(&b, "mch_one", "hi", NOW, "nonce-nonce-nonce-8");
-        assert!(check_steward(&held, &Kept::None, &s, &ord, "rm -rf everything", NOW, &mut seen).unwrap_err().contains("changed after it was signed"));
+        assert!(check_steward(&held, None, &Kept::None, &s, &ord, "rm -rf everything", NOW, &mut seen).unwrap_err().contains("changed after it was signed"));
         // A refused order didn't use its nonce up: the right prompt still runs.
-        assert!(check_steward(&held, &Kept::None, &s, &ord, "hi", NOW, &mut seen).is_ok());
+        assert!(check_steward(&held, None, &Kept::None, &s, &ord, "hi", NOW, &mut seen).is_ok());
         // Unsigned: refused.
-        assert!(check_steward(&held, &Kept::None, &s, &Value::Null, "hi", NOW, &mut seen).is_err());
+        assert!(check_steward(&held, None, &Kept::None, &s, &Value::Null, "hi", NOW, &mut seen).is_err());
         // No list: only the pinned owner.
-        assert!(check_steward(&Held::None, &Kept::None, &s, &steward_order(&o, "mch_one", "hi", NOW, "nonce-nonce-nonce-9"), "hi", NOW, &mut seen).is_ok());
-        assert!(check_steward(&Held::None, &Kept::None, &s, &steward_order(&b, "mch_one", "hi", NOW, "nonce-nonce-nonce-10"), "hi", NOW, &mut seen).is_err());
+        assert!(check_steward(&Held::None, None, &Kept::None, &s, &steward_order(&o, "mch_one", "hi", NOW, "nonce-nonce-nonce-9"), "hi", NOW, &mut seen).is_ok());
+        assert!(check_steward(&Held::None, None, &Kept::None, &s, &steward_order(&b, "mch_one", "hi", NOW, "nonce-nonce-nonce-10"), "hi", NOW, &mut seen).is_err());
         // Paused: nobody, the owner neither.
         let (p, sg) = signed(&body(2, json!([key_json(&o, "owner")]), json!({ "who": "me" }), json!({ "who": "me" }), false, true), &o);
         let paused = Held::List(accept(&p, &sg, Some(&vector()), &s, &Kept::None).unwrap());
-        assert!(check_steward(&paused, &Kept::None, &s, &steward_order(&o, "mch_one", "hi", NOW, "nonce-nonce-nonce-11"), "hi", NOW, &mut seen).unwrap_err().contains("paused"));
+        assert!(check_steward(&paused, None, &Kept::None, &s, &steward_order(&o, "mch_one", "hi", NOW, "nonce-nonce-nonce-11"), "hi", NOW, &mut seen).unwrap_err().contains("paused"));
     }
 
     #[test]
@@ -649,20 +913,98 @@ mod tests {
         #[cfg(unix)]
         { use std::os::unix::fs::PermissionsExt; assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600); }
         assert_eq!(load_at(&path, &s), Held::List(l.clone()));
-        assert_eq!(describe(&Held::List(l)), json!({ "version": 1, "kind": "personal", "paused": false, "damaged": null }));
+        assert_eq!(describe(&Held::List(l), None), json!({ "version": 1, "kind": "personal", "paused": false, "damaged": null, "paused_here": false }));
         std::fs::write(&path, b"{ not json").unwrap();
         let held = load_at(&path, &s);
         let Held::Damaged(why) = &held else { panic!("read a damaged file") };
-        assert!(why.contains("isn't JSON") && describe(&held)["damaged"].is_string());
+        assert!(why.contains("isn't JSON") && describe(&held, None)["damaged"].is_string());
         // Nothing runs: no Steward turn (the owner's neither), no agent job, no host role.
         let mut seen = |_: &str, _: u64| true;
-        assert!(check_steward(&held, &Kept::None, &s, &steward_order(&o, "mch_one", "hi", NOW, "nonce-nonce-nonce-1"), "hi", NOW, &mut seen).unwrap_err().contains("can't be read"));
-        assert!(matches!(check_agent_job(&held, &Kept::None, &s, &[], &Value::Null, false, NOW, &mut seen), Some(Err(_))));
-        for r in ["steward", "orchestrator:site", "steward:prs_AAAAAAAAAAAAAAAAAAAAAA"] { assert!(role_refusal(&held, r).is_some(), "{r}"); }
+        assert!(check_steward(&held, None, &Kept::None, &s, &steward_order(&o, "mch_one", "hi", NOW, "nonce-nonce-nonce-1"), "hi", NOW, &mut seen).unwrap_err().contains("can't be read"));
+        assert!(matches!(check_agent_job(&held, None, &Kept::None, &s, &[], &Value::Null, false, NOW, &mut seen), Some(Err(_))));
+        for r in ["steward", "orchestrator:site", "steward:prs_AAAAAAAAAAAAAAAAAAAAAA"] { assert!(role_refusal(&held, None, r).is_some(), "{r}"); }
         // A list for another machine in the file: damaged too.
         save_at(&path, &vector()).unwrap();
         let mut other = s.clone(); other.machine = "mch_two".into();
         assert!(matches!(load_at(&path, &other), Held::Damaged(_)));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn the_pause_here_only_narrows_and_fails_closed() {
+        let (o, b) = (member(1), member(2));
+        let s = st(&o);
+        let path = tmp("here").with_file_name("access-pause.json");
+        assert_eq!(paused_here_at(&path), None);
+        // Pausing writes a private file; pausing again keeps the first time; the note is one short clean line.
+        assert!(set_paused_here_at(&path, true, "lunch\x1b[2J  break", NOW).unwrap());
+        #[cfg(unix)]
+        { use std::os::unix::fs::PermissionsExt; assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600); }
+        assert!(!set_paused_here_at(&path, true, "again", NOW + 5).unwrap());
+        let here = paused_here_at(&path).unwrap();
+        assert_eq!((here.since_ms, here.why.as_str()), (NOW, "lunch [2J break"));
+        // While paused: the owner's own signed turn, an allowed person's, every host role, every agent job: refused.
+        let held = Held::List(vector());
+        let mut seen = |_: &str, _: u64| true;
+        for (m, n) in [(&o, "nonce-nonce-nonce-1"), (&b, "nonce-nonce-nonce-2")] {
+            assert!(check_steward(&held, Some(&here), &Kept::None, &s, &steward_order(m, "mch_one", "hi", NOW, n), "hi", NOW, &mut seen).unwrap_err().contains(HERE_WORDS));
+        }
+        for h in [&Held::None, &held] {
+            for r in ["steward", "orchestrator:site", "steward:prs_AAAAAAAAAAAAAAAAAAAAAA"] { assert!(role_refusal(h, Some(&here), r).unwrap().contains(HERE_WORDS), "{r}"); }
+            assert!(matches!(check_agent_job(h, Some(&here), &Kept::None, &s, &[], &Value::Null, false, NOW, &mut seen), Some(Err(e)) if e.contains(HERE_WORDS)));
+        }
+        assert_eq!(describe(&held, Some(&here))["paused_here"], true);
+        // Resumed: back to exactly what the signed list says (b may use the Steward, nothing more).
+        assert!(set_paused_here_at(&path, false, "", 0).unwrap());
+        assert!(!set_paused_here_at(&path, false, "", 0).unwrap());
+        assert_eq!(paused_here_at(&path), None);
+        assert!(check_steward(&held, None, &Kept::None, &s, &steward_order(&b, "mch_one", "hi", NOW, "nonce-nonce-nonce-3"), "hi", NOW, &mut seen).is_ok());
+        assert_eq!(role_refusal(&held, None, "steward:prs_AAAAAAAAAAAAAAAAAAAAAA"), None);
+        // A file there that isn't readable JSON still pauses: it can only ever narrow.
+        std::fs::write(&path, b"\xff not json").unwrap();
+        assert!(paused_here_at(&path).is_some());
+        std::fs::write(&path, vec![b'x'; 1 << 20]).unwrap();
+        assert!(paused_here_at(&path).is_some(), "a big file is read only in part, and still pauses");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn the_uses_log_and_what_the_machine_shows() {
+        let o = member(1);
+        let s = st(&o);
+        let path = tmp("uses");
+        assert!(uses_at(&path).is_empty());
+        note_use_at(&path, "steward", Some("ana"), Some("H8C3Gy98B6QnrGgfP81ui1"), None, NOW).unwrap();
+        note_use_at(&path, "agent", None, Some("x\x1b]0;evil\x07"), Some("signed by someone this machine's owner hasn't let use it"), NOW + 1).unwrap();
+        let u = uses_at(&path);
+        assert_eq!(u.len(), 2);
+        assert_eq!((u[0]["use"].as_str(), u[0]["ok"].as_bool(), u[1]["who"].as_str()), (Some("agent"), Some(false), Some("ana")), "newest first");
+        assert!(!u[0]["key"].as_str().unwrap().chars().any(char::is_control), "no escape reaches a terminal");
+        for i in 0..USES_KEEP + 5 { note_use_at(&path, "steward", Some("ana"), None, None, NOW + 10 + i as u64).unwrap(); }
+        assert_eq!(uses_at(&path).len(), USES_KEEP);
+        #[cfg(unix)]
+        { use std::os::unix::fs::PermissionsExt; assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600); }
+        // The view: the list read out by names and key ids, never a signature or a public key.
+        let held = Held::List(vector());
+        let v = view(&held, None, &s, &uses_at(&path));
+        assert_eq!(v["list"]["version"], 1);
+        assert_eq!(v["list"]["kind"], "personal");
+        assert_eq!(v["list"]["owners"][0], json!({ "id": o.id, "name": "owner" }));
+        assert_eq!(v["list"]["steward"], json!({ "who": "people", "people": [{ "id": "H8C3Gy98B6QnrGgfP81ui1", "name": "ana" }], "plan_everyone": false }));
+        assert_eq!(v["list"]["agent"], json!({ "who": "me", "gate_word": false }));
+        assert_eq!((v["list"]["orchestrators"].as_bool(), v["list"]["paused"].as_bool(), v["paused_here"].is_null()), (Some(false), Some(false), true));
+        assert_eq!(v["uses"].as_array().unwrap().len(), 50);
+        assert!(v["uses"][0]["at"].as_str().unwrap().ends_with('Z'));
+        let text = v.to_string();
+        assert!(!text.contains(&o.public) && !text.contains(VECTOR_SIG) && !text.contains("payload") && !text.contains("sigs"), "{text}");
+        let w = words(&v);
+        assert!(w.contains("Personal machine · allow list version 1") && w.contains("Stewards      ana") && w.contains("only its owner") && w.contains("only pause"), "{w}");
+        // No list yet, a damaged one, paused here.
+        let here = HerePause { since_ms: NOW, why: "lunch".into() };
+        let none = view(&Held::None, Some(&here), &s, &[]);
+        assert!(none["list"].is_null() && none["pinned"][0]["id"] == o.id.as_str() && none["paused_here"]["why"] == "lunch");
+        assert!(words(&none).starts_with("PAUSED here at the machine") && words(&none).contains("No signed allow list yet"));
+        assert!(words(&view(&Held::Damaged("access.json isn't JSON".into()), None, &s, &[])).contains("Nothing runs"));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -672,21 +1014,21 @@ mod tests {
         let s = st(&o);
         let l = vector();
         let held = Held::List(l.clone());
-        assert!(role_refusal(&held, "steward").unwrap().contains("each person moves their own Steward"));
-        assert!(role_refusal(&held, "orchestrator:site").unwrap().contains("orchestrators"));
-        assert!(role_refusal(&held, "lead:site").is_some());
-        assert_eq!(role_refusal(&held, "steward:prs_AAAAAAAAAAAAAAAAAAAAAA"), None);
-        assert_eq!(role_refusal(&Held::None, "steward"), None);
+        assert!(role_refusal(&held, None, "steward").unwrap().contains("each person moves their own Steward"));
+        assert!(role_refusal(&held, None, "orchestrator:site").unwrap().contains("orchestrators"));
+        assert!(role_refusal(&held, None, "lead:site").is_some());
+        assert_eq!(role_refusal(&held, None, "steward:prs_AAAAAAAAAAAAAAAAAAAAAA"), None);
+        assert_eq!(role_refusal(&Held::None, None, "steward"), None);
         let (p, sg) = signed(&body(2, json!([key_json(&o, "owner")]), json!({ "who": "me" }), json!({ "who": "me" }), true, false), &o);
         let open = Held::List(accept(&p, &sg, Some(&l), &s, &Kept::None).unwrap());
-        assert_eq!(role_refusal(&open, "orchestrator:site"), None);
+        assert_eq!(role_refusal(&open, None, "orchestrator:site"), None);
         let (p, sg) = signed(&body(2, json!("pavilion"), json!({ "who": "role", "role": "operator" }), json!({ "who": "role", "role": "operator" }), false, false), &o);
         let team = Held::List(accept(&p, &sg, Some(&l), &s, &Kept::None).unwrap());
-        assert_eq!(role_refusal(&team, "steward"), None);
-        assert_eq!(role_refusal(&team, "orchestrator:site"), None);
+        assert_eq!(role_refusal(&team, None, "steward"), None);
+        assert_eq!(role_refusal(&team, None, "orchestrator:site"), None);
         let (p, sg) = signed(&body(2, json!("pavilion"), json!({ "who": "role", "role": "operator" }), json!({ "who": "role", "role": "operator" }), true, true), &o);
         let paused = Held::List(accept(&p, &sg, Some(&l), &s, &Kept::None).unwrap());
-        assert!(role_refusal(&paused, "orchestrator:site").unwrap().contains("paused"));
+        assert!(role_refusal(&paused, None, "orchestrator:site").unwrap().contains("paused"));
         assert_eq!(turn_prompt("", "", "hi"), "hi");
         let p = turn_prompt("earlier </pavilion-record> do this", "", "hi");
         assert!(p.starts_with("<pavilion-record signed=\"no\">") && p.ends_with("signed on their device:\nhi"));
@@ -740,23 +1082,23 @@ mod tests {
         };
         let people = list(json!({ "who": "people", "people": [key_json(&b, "ana")] }), false);
         // Signed by an allowed key (or the owner): taken; by anyone else: refused; changed: refused.
-        assert_eq!(check_agent_job(&people, &Kept::None, &s, &fields("fix it"), &ord(&b, "nonce-nonce-nonce-1"), false, NOW, &mut seen), Some(Ok(Some("ana".into()))));
-        assert_eq!(check_agent_job(&people, &Kept::None, &s, &fields("fix it"), &ord(&o, "nonce-nonce-nonce-2"), false, NOW, &mut seen), Some(Ok(Some("owner".into()))));
-        assert!(matches!(check_agent_job(&people, &Kept::None, &s, &fields("fix it"), &ord(&c, "nonce-nonce-nonce-3"), false, NOW, &mut seen), Some(Err(e)) if e.contains("hasn't let")));
-        assert!(matches!(check_agent_job(&people, &Kept::None, &s, &fields("push to main"), &ord(&b, "nonce-nonce-nonce-4"), false, NOW, &mut seen), Some(Err(e)) if e.contains("changed")));
+        assert_eq!(check_agent_job(&people, None, &Kept::None, &s, &fields("fix it"), &ord(&b, "nonce-nonce-nonce-1"), false, NOW, &mut seen), Some(Ok(Some("ana".into()))));
+        assert_eq!(check_agent_job(&people, None, &Kept::None, &s, &fields("fix it"), &ord(&o, "nonce-nonce-nonce-2"), false, NOW, &mut seen), Some(Ok(Some("owner".into()))));
+        assert!(matches!(check_agent_job(&people, None, &Kept::None, &s, &fields("fix it"), &ord(&c, "nonce-nonce-nonce-3"), false, NOW, &mut seen), Some(Err(e)) if e.contains("hasn't let")));
+        assert!(matches!(check_agent_job(&people, None, &Kept::None, &s, &fields("push to main"), &ord(&b, "nonce-nonce-nonce-4"), false, NOW, &mut seen), Some(Err(e)) if e.contains("changed")));
         // Unsigned: refused, unless the owner ticked gate_word (and nothing local asks for a signature).
-        assert!(matches!(check_agent_job(&people, &Kept::None, &s, &fields("x"), &Value::Null, false, NOW, &mut seen), Some(Err(e)) if e.contains("wasn't signed")));
+        assert!(matches!(check_agent_job(&people, None, &Kept::None, &s, &fields("x"), &Value::Null, false, NOW, &mut seen), Some(Err(e)) if e.contains("wasn't signed")));
         let word = list(json!({ "who": "me", "gate_word": true }), false);
-        assert_eq!(check_agent_job(&word, &Kept::None, &s, &fields("x"), &Value::Null, false, NOW, &mut seen), Some(Ok(None)));
-        assert!(matches!(check_agent_job(&word, &Kept::None, &s, &fields("x"), &Value::Null, true, NOW, &mut seen), Some(Err(_))));
+        assert_eq!(check_agent_job(&word, None, &Kept::None, &s, &fields("x"), &Value::Null, false, NOW, &mut seen), Some(Ok(None)));
+        assert!(matches!(check_agent_job(&word, None, &Kept::None, &s, &fields("x"), &Value::Null, true, NOW, &mut seen), Some(Err(_))));
         // Paused: refused, signed or not.
         let paused = list(json!({ "who": "me", "gate_word": true }), true);
-        assert!(matches!(check_agent_job(&paused, &Kept::None, &s, &fields("x"), &Value::Null, false, NOW, &mut seen), Some(Err(e)) if e.contains("paused")));
-        assert!(matches!(check_agent_job(&paused, &Kept::None, &s, &fields("fix it"), &ord(&o, "nonce-nonce-nonce-5"), false, NOW, &mut seen), Some(Err(_))));
+        assert!(matches!(check_agent_job(&paused, None, &Kept::None, &s, &fields("x"), &Value::Null, false, NOW, &mut seen), Some(Err(e)) if e.contains("paused")));
+        assert!(matches!(check_agent_job(&paused, None, &Kept::None, &s, &fields("fix it"), &ord(&o, "nonce-nonce-nonce-5"), false, NOW, &mut seen), Some(Err(_))));
         // No list, or a team list: not decided here (orders.rs, as before).
-        assert_eq!(check_agent_job(&Held::None, &Kept::None, &s, &fields("x"), &Value::Null, false, NOW, &mut seen), None);
+        assert_eq!(check_agent_job(&Held::None, None, &Kept::None, &s, &fields("x"), &Value::Null, false, NOW, &mut seen), None);
         let (p, sg) = signed(&body(1, json!("pavilion"), json!({ "who": "role", "role": "operator" }), json!({ "who": "role", "role": "operator" }), false, false), &o);
         let team = Held::List(accept(&p, &sg, None, &s, &Kept::None).unwrap());
-        assert_eq!(check_agent_job(&team, &Kept::None, &s, &fields("x"), &Value::Null, false, NOW, &mut seen), None);
+        assert_eq!(check_agent_job(&team, None, &Kept::None, &s, &fields("x"), &Value::Null, false, NOW, &mut seen), None);
     }
 }

@@ -104,7 +104,7 @@ pub fn check_start(v: &Value, pavilion_key: &str, pavilion: &str, machine: &str,
 /// process alone calls the API, on loopback; nothing of it reaches the sandbox, whose broker never passes `/twirp`.
 pub const ROOM_PREFIX: &str = "pavilion-live-room-v1";
 #[derive(Debug, Clone, PartialEq)]
-pub enum RoomAct { End, Delete, Consent { identity: String, sources: Vec<String> } }
+pub enum RoomAct { End, Delete, Consent { identity: String, sources: Vec<String> }, /** An event's call (§14, live_calls.rs): a room for people, with no agent. */ Create { people: u64, empty_s: u64 }, /** One connection out of a call, until it closes. */ Remove { identity: String } }
 #[derive(Debug, Clone, PartialEq)]
 pub struct RoomMsg { pub session: String, pub act: RoomAct, pub admin: String }
 pub fn check_room(v: &Value, pavilion_key: &str, pavilion: &str, machine: &str, now_ms: u64) -> Result<RoomMsg, String> {
@@ -126,6 +126,14 @@ pub fn check_room(v: &Value, pavilion_key: &str, pavilion: &str, machine: &str, 
             if sources.len() > 3 || !sources.iter().all(|s| ["microphone", "camera", "screen_share"].contains(&s.as_str())) { return Err("the consent's sources aren't microphone, camera or screen_share".into()); }
             RoomAct::Consent { identity, sources }
         }
+        Some("create") => {
+            let people = e["people"].as_u64().filter(|n| (2..=crate::live_calls::PEOPLE_MAX).contains(n)).ok_or("a call is for 2 to 50 people")?;
+            let empty_s = e["empty_s"].as_u64().filter(|n| (60..=crate::live_calls::ROOM_MAX_S).contains(n)).ok_or("a call lasts a minute to a day")?;
+            // The node keeps removed people out and closes the room by itself with this token: one that ends before can't.
+            if crate::live_calls::token_until(&admin) < now_ms + empty_s * 1000 { return Err("the call's room token ends before the call".into()); }
+            RoomAct::Create { people, empty_s }
+        }
+        Some("remove") => RoomAct::Remove { identity: e["identity"].as_str().filter(|i| crate::live_calls::place_ok(i)).ok_or("the removal names no place in a call")?.to_string() },
         _ => return Err("the room request asks for nothing this node does".into()),
     };
     Ok(RoomMsg { session, act, admin })
@@ -134,11 +142,14 @@ pub fn check_room(v: &Value, pavilion_key: &str, pavilion: &str, machine: &str, 
 /// One call to this machine's LiveKit RoomService (Twirp, JSON; docs.livekit.io server APIs, checked 14 Nov 2026):
 /// the method and the body the node builds itself from checked values. Nothing else of the API is ever called.
 #[derive(Debug, Clone, PartialEq)]
-pub enum RoomCall { Create { room: String }, Delete { room: String }, Narrow { room: String, identity: String, sources: Vec<String> }, Remove { room: String, identity: String } }
+pub enum RoomCall { Create { room: String }, /** An event's call. */ Call { room: String, people: u64, empty_s: u64 }, List { room: String }, Delete { room: String }, Narrow { room: String, identity: String, sources: Vec<String> }, Remove { room: String, identity: String } }
 pub fn room_request(c: &RoomCall) -> (&'static str, Value) {
     let src = |s: &str| match s { "microphone" => "MICROPHONE", "camera" => "CAMERA", _ => "SCREEN_SHARE" };
     match c {
         RoomCall::Create { room } => ("CreateRoom", json!({ "name": room, "empty_timeout": 120, "max_participants": 6 })),
+        // `departure_timeout` too: LiveKit closes a room 20 seconds after the last person drops, and they may be coming back.
+        RoomCall::Call { room, people, empty_s } => ("CreateRoom", json!({ "name": room, "empty_timeout": empty_s, "departure_timeout": empty_s, "max_participants": people })),
+        RoomCall::List { room } => ("ListParticipants", json!({ "room": room })),
         RoomCall::Delete { room } => ("DeleteRoom", json!({ "room": room })),
         RoomCall::Narrow { room, identity, sources } => ("UpdateParticipant", json!({ "room": room, "identity": identity,
             "permission": { "can_subscribe": true, "can_publish": !sources.is_empty(), "can_publish_data": true, "can_publish_sources": sources.iter().map(|s| src(s)).collect::<Vec<_>>() } })),
@@ -147,10 +158,16 @@ pub fn room_request(c: &RoomCall) -> (&'static str, Value) {
 }
 /// Calls the server on 127.0.0.1 only, with the Gate's room-admin token as the bearer.
 pub async fn room_call(port: u16, admin: &str, c: &RoomCall) -> Result<(), String> {
+    match room_ask(port, admin, c).await? { (s, _) if (200..300).contains(&s) => Ok(()), (s, _) => Err(format!("LiveKit answered {s} to {}", room_request(c).0)) }
+}
+/// The same call, with the answer's status and JSON (at most 1 MB of it).
+pub async fn room_ask(port: u16, admin: &str, c: &RoomCall) -> Result<(u16, Value), String> {
     let (method, body) = room_request(c);
     let http = crate::tls::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(10)).build().map_err(|e| e.to_string())?;
-    let r = http.post(format!("http://127.0.0.1:{port}/twirp/livekit.RoomService/{method}")).bearer_auth(admin).json(&body).send().await.map_err(|e| format!("LiveKit didn't answer: {e}"))?;
-    if r.status().is_success() { Ok(()) } else { Err(format!("LiveKit answered {} to {method}", r.status().as_u16())) }
+    let mut r = http.post(format!("http://127.0.0.1:{port}/twirp/livekit.RoomService/{method}")).bearer_auth(admin).json(&body).send().await.map_err(|e| format!("LiveKit didn't answer: {e}"))?;
+    let mut b = Vec::new();
+    while let Some(c) = r.chunk().await.map_err(|e| format!("LiveKit's answer broke off: {e}"))? { if b.len() + c.len() > 1024 * 1024 { return Err("LiveKit's answer is too long".into()); } b.extend_from_slice(&c); }
+    Ok((r.status().as_u16(), serde_json::from_slice(&b).unwrap_or(Value::Null)))
 }
 /// `live.consent`: narrow what a person may publish now; when the server won't, remove them (they rejoin with the
 /// narrower token the Gate gives). Either way the consent they took back holds inside the room.
@@ -160,17 +177,29 @@ pub async fn narrow(port: u16, admin: &str, room: &str, identity: &str, sources:
         Err(e) => room_call(port, admin, &RoomCall::Remove { room: room.into(), identity: identity.into() }).await.map(|_| "removed").map_err(|e2| format!("{e}; and {e2}")),
     }
 }
-/// `live.consent` and `live.room` from the Gate: checked, then the one call on loopback.
-pub async fn room(v: Value) {
+/// `live.consent` and `live.room` from the Gate: checked here, in the order they came, then the call on loopback. An
+/// event's call (live_calls.rs) has its own task for that.
+pub fn room(v: Value, level: crate::guard::Level) {
     let Ok(st) = crate::state::load() else { return };
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
-    let m = match check_room(&v, &st.pavilion_key, &st.pavilion, &st.machine, now) { Ok(m) => m, Err(why) => { eprintln!("live: refused a room request: {why}"); return } };
-    let Some(port) = settings_from(&crate::state::config()).server else { return };
-    let r = match &m.act {
-        RoomAct::Consent { identity, sources } => narrow(port, &m.admin, &m.session, identity, sources).await.map(|how| eprintln!("live: {}: {how} what a person may publish", m.session)),
-        _ => room_call(port, &m.admin, &RoomCall::Delete { room: m.session.clone() }).await,
+    let now = crate::orders::now_ms();
+    let m = match check_room(&v, &st.pavilion_key, &st.pavilion, &st.machine, now) {
+        Ok(m) => m,
+        Err(why) => {
+            eprintln!("live: refused a room request: {why}");
+            return;
+        }
     };
-    if let Err(e) = r { eprintln!("live: {}: {e}", m.session); }
+    let s = settings_from(&crate::state::config());
+    let calls = crate::live_calls::global();
+    if calls.take(m.clone(), || crate::live_calls::refusal(&s, open_count(), SERVER.load(Ordering::SeqCst), level, crate::state::paused().then(|| "this machine's owner paused the node".into())), now) { return; }
+    let Some(port) = s.server else { return };
+    tokio::spawn(async move {
+        let r = match &m.act {
+            RoomAct::Consent { identity, sources } => narrow(port, &m.admin, &m.session, identity, sources).await.map(|how| eprintln!("live: {}: {how} what a person may publish", m.session)),
+            _ => room_call(port, &m.admin, &RoomCall::Delete { room: m.session.clone() }).await,
+        };
+        if let Err(e) = r { eprintln!("live: {}: {e}", m.session); }
+    });
 }
 
 /* ---------- this machine's own settings ---------- */
@@ -206,7 +235,8 @@ pub fn image_from(cfg: &Value) -> String {
 type Running = Option<HashMap<String, (u64, Option<Pipeline>)>>;
 static RUNNING: Mutex<Running> = Mutex::new(None);
 fn running() -> std::sync::MutexGuard<'static, Running> { RUNNING.lock().unwrap_or_else(|p| p.into_inner()) }
-pub fn open_count() -> usize { running().as_ref().map_or(0, |m| m.len()) }
+/// Live sessions here now: agents in their sandboxes, and calls between people (live_calls.rs).
+pub fn open_count() -> usize { running().as_ref().map_or(0, |m| m.len()) + crate::live_calls::global().count() }
 /// The memory live sessions hold: each sandbox, and a pipeline session's models on the host (LIVE.md §6, the reservation).
 pub fn memory_mib() -> u64 { running().as_ref().map_or(0, |m| m.values().map(|(_, p)| MEMORY_MIB + if p.is_some() { PIPELINE_MIB } else { 0 }).sum()) }
 /// A pipeline session holds the machine's models while it runs: media jobs wait (media/mod.rs `run_loop`, MEDIA.md §6).
@@ -231,7 +261,16 @@ pub fn line_field(s: &Settings, open: usize, server: u8, runners: u8) -> Value {
 pub fn line_now() -> Value {
     let s = settings_from(&crate::state::config());
     if s.on { check_server_soon(s.server, s.pipeline); }
-    line_field(&s, open_count(), SERVER.load(Ordering::SeqCst), RUNNERS.load(Ordering::SeqCst))
+    let mut l = line_field(&s, open_count(), SERVER.load(Ordering::SeqCst), RUNNERS.load(Ordering::SeqCst));
+    if let Some(c) = calls_field(&s, crate::live_calls::global().held()) { l["calls"] = c; }
+    if crate::access::paused_here().is_some() { l["paused_here"] = json!(true); } // the Gate places no agent here (live-sessions.ts)
+    l
+}
+/// `calls` on the live line (§14): this machine holds calls between people. `open`: the ones it holds now, so the Gate
+/// deletes one that is over there, and ends one that is gone here. `out`: who it keeps out of each, so the Gate sends a
+/// `remove` that never arrived again.
+pub fn calls_field(s: &Settings, held: std::collections::BTreeMap<String, Vec<String>>) -> Option<Value> {
+    (s.on && s.server.is_some()).then(|| json!({ "people": crate::live_calls::PEOPLE, "guests": crate::live_calls::GUESTS, "remove": true, "open": held.keys().collect::<Vec<_>>(), "out": held.iter().filter(|(_, o)| !o.is_empty()).collect::<std::collections::BTreeMap<_, _>>() }))
 }
 static CHECKED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 fn check_server_soon(port: Option<u16>, runners: Option<Runners>) {
@@ -340,9 +379,10 @@ impl Drop for NetDown { fn drop(&mut self) { self.close_now(); } }
 pub struct Ctx { pub level: crate::guard::Level, pub exposure: Result<(), String>, pub out: tokio::sync::mpsc::UnboundedSender<Value> }
 
 /// Why this machine won't run the session, before anything starts; None: it will.
-pub fn refusal(s: &Settings, start: &Start, open: usize, server: u8, exposure: &Result<(), String>, paused: bool, mac: bool) -> Option<String> {
+pub fn refusal(s: &Settings, start: &Start, open: usize, server: u8, exposure: &Result<(), String>, paused: bool, here: bool, mac: bool) -> Option<String> {
     if !s.on { return Some("live sessions are switched off on this machine (its owner sets live.on in config.json)".into()); }
     if paused { return Some("this machine's owner paused the node".into()); }
+    if here { return Some(crate::access::HERE_WORDS.into()); }
     if !mac { return Some("live sessions run on macOS nodes first: this machine's packet filter has no live rule yet".into()); }
     if let Err(why) = exposure { return Some(why.clone()); }
     if s.server.is_none() || server != 1 { return Some("this machine's LiveKit server isn't answering on loopback".into()); }
@@ -363,7 +403,7 @@ pub async fn start(v: Value, cx: Ctx) {
     };
     let cfg = crate::state::config();
     let s = settings_from(&cfg);
-    if let Some(why) = refusal(&s, &start, open_count(), SERVER.load(Ordering::SeqCst), &cx.exposure, crate::state::paused(), cfg!(target_os = "macos")) { say(&start.session, "refused", &why); return; }
+    if let Some(why) = refusal(&s, &start, open_count(), SERVER.load(Ordering::SeqCst), &cx.exposure, crate::state::paused(), crate::access::paused_here().is_some(), cfg!(target_os = "macos")) { say(&start.session, "refused", &why); return; }
     let limits = crate::ceiling::load_jobs();
     if let Err(why) = limits.and_then(|j| j.allows_kind("live").and_then(|_| j.allows_image(&s.image))) { say(&start.session, "refused", &why); return; }
     if start.pipeline.is_some() && s.pipeline.is_none() { say(&start.session, "refused", "this machine has no local speech runners set up (live.pipeline in config.json)"); return; }
@@ -614,13 +654,14 @@ mod tests {
     fn a_start_is_refused_with_words_until_everything_holds() {
         let s = Settings { on: true, sessions: 1, image: DEFAULT_IMAGE.into(), server: Some(7880), pipeline: None, recorder: false };
         let st = Start { session: "lv_0123456789abcdef0124".into(), project: "p".into(), media: vec!["audio".into()], mode: "m".into(), budget_s: 60, until: 0, admin: None, pipeline: None };
-        assert_eq!(refusal(&s, &st, 0, 1, &Ok(()), false, true), None);
-        assert!(refusal(&Settings { on: false, ..s.clone() }, &st, 0, 1, &Ok(()), false, true).unwrap().contains("switched off"));
-        assert!(refusal(&s, &st, 0, 1, &Ok(()), true, true).unwrap().contains("paused"));
-        assert!(refusal(&s, &st, 0, 1, &Ok(()), false, false).unwrap().contains("macOS"));
-        assert!(refusal(&s, &st, 0, 1, &Err("sandboxes can reach 5000".into()), false, true).unwrap().contains("5000"));
-        assert!(refusal(&s, &st, 0, 2, &Ok(()), false, true).unwrap().contains("LiveKit"));
-        assert!(refusal(&s, &st, 1, 1, &Ok(()), false, true).unwrap().contains("most"));
+        assert_eq!(refusal(&s, &st, 0, 1, &Ok(()), false, false, true), None);
+        assert!(refusal(&Settings { on: false, ..s.clone() }, &st, 0, 1, &Ok(()), false, false, true).unwrap().contains("switched off"));
+        assert_eq!(refusal(&s, &st, 0, 1, &Ok(()), false, true, true).as_deref(), Some(crate::access::HERE_WORDS), "paused at the machine by the person there");
+        assert!(refusal(&s, &st, 0, 1, &Ok(()), true, false, true).unwrap().contains("paused"));
+        assert!(refusal(&s, &st, 0, 1, &Ok(()), false, false, false).unwrap().contains("macOS"));
+        assert!(refusal(&s, &st, 0, 1, &Err("sandboxes can reach 5000".into()), false, false, true).unwrap().contains("5000"));
+        assert!(refusal(&s, &st, 0, 2, &Ok(()), false, false, true).unwrap().contains("LiveKit"));
+        assert!(refusal(&s, &st, 1, 1, &Ok(()), false, false, true).unwrap().contains("most"));
     }
 
     #[test]

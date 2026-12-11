@@ -59,11 +59,11 @@ else
 fi
 
 # The monitor (macos/monitor/MonitorApp.swift): its own small app inside this one, so the node's identity, and the
-# permissions macOS gave it, stay exactly as they are. It only runs `pavilion-node status --json --follow`.
+# permissions macOS gave it, stay exactly as they are. It only runs fixed commands of `pavilion-node`.
 MON_ARCHS=$([ "${UNIVERSAL:-0}" = 1 ] && echo "arm64 x86_64" || uname -m)
 for arch in $MON_ARCHS; do
   CLANG_MODULE_CACHE_PATH="$CACHE" swiftc -O -parse-as-library -swift-version 5 -target "$arch-apple-macos14" -module-cache-path "$CACHE" \
-    "$NODE_DIR/macos/monitor/MonitorApp.swift" -o "$OUT/pavilion-monitor-$arch"
+    "$NODE_DIR/macos/monitor/MonitorApp.swift" "$NODE_DIR/macos/shared/AdminStep.swift" -o "$OUT/pavilion-monitor-$arch"
 done
 lipo -create -output "$OUT/pavilion-monitor" $(for a in $MON_ARCHS; do echo "$OUT/pavilion-monitor-$a"; done)
 for a in $MON_ARCHS; do rm -f "$OUT/pavilion-monitor-$a"; done
@@ -82,7 +82,7 @@ FW="$OUT/FirewallText.swift"
 printf 'enum FirewallText {\n    static let install = "%s"\n    static let rules = "%s"\n}\n' "$(base64 -i "$NODE_DIR/pf/install.sh" | tr -d '\n')" "$(base64 -i "$NODE_DIR/pf/pavilion.conf" | tr -d '\n')" > "$FW"
 for arch in $MON_ARCHS; do
   CLANG_MODULE_CACHE_PATH="$CACHE" swiftc -O $([ "$TEST" = 1 ] && echo "-D DEBUG") -parse-as-library -swift-version 5 -target "$arch-apple-macos14" -module-cache-path "$CACHE" \
-    "$NODE_DIR"/macos/setup/*.swift "$FW" -o "$OUT/pavilion-setup-$arch"
+    "$NODE_DIR"/macos/setup/*.swift "$NODE_DIR/macos/shared/AdminStep.swift" "$FW" -o "$OUT/pavilion-setup-$arch"
 done
 lipo -create -output "$OUT/pavilion-setup" $(for a in $MON_ARCHS; do echo "$OUT/pavilion-setup-$a"; done)
 for a in $MON_ARCHS; do rm -f "$OUT/pavilion-setup-$a"; done

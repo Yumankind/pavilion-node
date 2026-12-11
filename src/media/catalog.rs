@@ -322,13 +322,35 @@ fn complete(snap: &Path) -> bool {
 
 /* ---------- programs ---------- */
 
-/// A program by name: on PATH, or where uv, Homebrew and pip put tools (a service's PATH is often short).
+/// The media tools `models add` installs, each from its own list of packages with their versions and hashes
+/// (models/tools, made by lock.py). They run on the host with the owner's account, so a package changed on PyPI after the
+/// list was made is refused.
+pub const TOOL_LOCKS: &[(&str, &str)] = &[
+    ("mflux", include_str!("../../models/tools/mflux.txt")),
+    ("mlx-audio", include_str!("../../models/tools/mlx-audio.txt")),
+    ("mlx-whisper", include_str!("../../models/tools/mlx-whisper.txt")),
+    ("parakeet-mlx", include_str!("../../models/tools/parakeet-mlx.txt")),
+];
+pub fn tool_lock(name: &str) -> Option<&'static str> { TOOL_LOCKS.iter().find(|(n, _)| *n == name).map(|(_, t)| *t) }
+pub fn tool_dir(name: &str) -> PathBuf { home().join(".local/share/pavilion-tools").join(name) }
+/// Beside the environment, not in it: the hash of the list it was installed from, written once it's complete.
+pub fn tool_marker(name: &str) -> PathBuf { tool_dir(name).with_extension("lock") }
+pub fn lock_hash(text: &str) -> String { use sha2::{Digest, Sha256}; Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect() }
+/// Whether the tool is installed from the list this node has (an older list still runs; `models add` brings it up to date).
+pub fn tool_current(name: &str) -> bool { tool_lock(name).is_some_and(|t| std::fs::read_to_string(tool_marker(name)).is_ok_and(|m| m.trim() == lock_hash(t))) }
+/// The locked tool a program belongs to.
+fn locked_tool(program: &str) -> Option<&'static str> {
+    Some(match program { "mlx_whisper" => "mlx-whisper", "parakeet-mlx" => "parakeet-mlx", p if p.starts_with("mflux-") => "mflux", p if p.starts_with("mlx_audio.") => "mlx-audio", _ => return None })
+}
+
+/// A program by name: a locked media tool first, then on PATH, or where uv, Homebrew and pip put tools (a service's PATH is often short).
 #[cfg_attr(windows, allow(unreachable_code))]
 pub fn program(name: &str) -> Option<PathBuf> {
     // Windows: programs in the WSL distro, as Windows reaches them (a uv tool's entry there is a link).
     #[cfg(windows)]
     return ["/home/pavilion/.local/bin", "/usr/local/bin", "/usr/bin", "/bin"].iter().map(|d| crate::sandbox::wsl::unc(d).join(name))
         .find(|p| p.is_file() || std::fs::symlink_metadata(p).map(|m| m.file_type().is_symlink()).unwrap_or(false));
+    if let Some(t) = locked_tool(name) { let p = tool_dir(t).join("bin").join(name); if tool_marker(t).is_file() && is_exec(&p) { return Some(p); } }
     let mut dirs: Vec<PathBuf> = std::env::var("PATH").unwrap_or_default().split(':').filter(|d| !d.is_empty()).map(PathBuf::from).collect();
     dirs.extend([home().join(".local/bin"), PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin"), PathBuf::from("/usr/bin")]);
     dirs.into_iter().map(|d| d.join(name)).find(|p| is_exec(p))
@@ -345,7 +367,7 @@ pub fn is_exec(p: &Path) -> bool {
 
 pub struct Entry {
     pub m: Manifest,
-    /// None when available; else "platform", "runner", "memory", "storage", "weights" or "unverified".
+    /// None when available; else "platform", "runner", "memory", "storage", "weights", "unverified" or "off".
     pub missing: Option<&'static str>,
     pub bins: HashMap<String, PathBuf>,
     /// The snapshot folder of the weights, and the HF cache it's in.
@@ -393,6 +415,8 @@ pub fn entry(m: Manifest, st: &Storage, ram_gb: u64, need_verified: bool) -> Ent
         // A real model whose files its runner keeps (ACE-Step, sa3) is checked by a run too.
         missing = Some("unverified");
     }
+    // Turned off on the Models page: kept from jobs here until it is turned on (library.rs).
+    if missing.is_none() && super::library::is_off(&m.id) { missing = Some("off"); }
     Entry { m, missing, bins, weights, hub }
 }
 

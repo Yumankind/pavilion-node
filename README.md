@@ -44,7 +44,12 @@ Then join it from your pavilion: **Machines › Add a machine** gives you the co
 ## Updates
 
 `pavilion-node update --check` looks for a newer release; the node installs one by itself only if the machine's
-root-owned ceiling says `updates: node-only` or higher. Two keys, each able to do one thing:
+root-owned ceiling says `updates: node-only` or higher. `security-packages` and `all` also update the computer's own
+packages on Linux, while no work runs, with a script an administrator installs (below). On a Mac and on Windows they
+update only the node. What each system does:
+[docs/MACHINES.md §4b](../docs/MACHINES.md), point 7.
+
+Two keys, each able to do one thing:
 
 - **The release key says what to install.** Each release has `release.json` (version, and each platform's file with
   its SHA-256 and size), signed by a key in [`release/release-keys.json`](release/release-keys.json): the
@@ -57,6 +62,25 @@ root-owned ceiling says `updates: node-only` or higher. Two keys, each able to d
 The node checks both, refuses anything older than what it has already seen, and checks the downloaded file's SHA-256
 (and on a Mac the app's Developer ID signature) before swapping it in. Check a release yourself with
 `release/verify-release.sh release.json` (OpenSSL 3, minisign).
+
+### Package updates on Linux
+
+With `updates: security-packages` or `updates: all` in `/etc/pavilion-node/ceiling`, a root-owned script installs the
+distribution's own updates (apt, dnf, zypper) once a day while no work runs. Never the kernel, never a restart.
+
+1. As the node's user, `pavilion-node update helper` writes the script.
+2. Read it. Then run this as an administrator, with that user's path. Take it from the README of the version you run, in
+   the public repository or the signed release, not from the computer itself. It copies the script where only root can
+   write, checks the copy and runs only that copy:
+
+```sh
+sudo sh -c 'set -eu; d=$(mktemp -d /run/pavilion-install.XXXXXX); trap "rm -rf $d" EXIT
+cat "$1" > "$d/updates.sh"
+echo "e3a3c8a84811b64a98ae38c92606da8fdfafb5f3e89634ad0035fe2fd90bb0b4  $d/updates.sh" | sha256sum -c -
+sh "$d/updates.sh" install' sh ~/.local/share/pavilion-node/updates.sh
+```
+
+`sudo sh /etc/pavilion-node/updates.sh remove` takes it off.
 
 ## What it does
 
@@ -104,9 +128,9 @@ they open no port, show no keys or job output, and can't start or stop anything 
 unwatched and never need either. More in [docs/DESIGN.md](docs/DESIGN.md#watching-it-work-top-and-pavilion-monitor).
 
 **Load the firewall rule once per machine.** The node runs no jobs until a sandbox can reach nothing on this computer
-(`pavilion-node exposure` checks, over IPv4 and IPv6); the installer prints the command. **Without a ceiling file the
-node runs only its own images** (Alpine for command jobs, its worker images, and the images set in its `config.json`);
-anything else the owner lists in the ceiling's `jobs: images:`.
+(`pavilion-node exposure` checks, over IPv4 and IPv6); the installer prints the command. **Unless the ceiling
+file has an `images:` line, the node runs only its own images** (Alpine for command jobs, its worker images, and the images set in its `config.json`);
+anything else the owner lists in the ceiling's `jobs: images:` (`images: any` allows every image).
 
 **macOS** (Apple Silicon for jobs) needs Apple [`container`](https://github.com/apple/container), plus the firewall
 rule that keeps sandboxes away from your Mac's own services:

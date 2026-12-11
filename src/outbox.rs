@@ -101,8 +101,11 @@ impl Outbox {
         v.into_iter().map(|e| e.msg.clone()).collect()
     }
     /// At start-up: every job still marked running was cut short by the restart; each becomes a failed end. Returns their ids.
-    pub fn recover(&mut self, now: u64) -> Vec<String> {
-        let cut: Vec<String> = std::mem::take(&mut self.book.running).into_keys().collect();
+    /// `saving`: those whose work is saved from their sandboxes first (cut.rs); they stay marked running until then.
+    pub fn recover(&mut self, now: u64, saving: &[String]) -> Vec<String> {
+        let (kept, cut): (BTreeMap<_, _>, BTreeMap<_, _>) = std::mem::take(&mut self.book.running).into_iter().partition(|(j, _)| saving.contains(j));
+        self.book.running = kept;
+        let cut: Vec<String> = cut.into_keys().collect();
         for job in &cut {
             let note = crate::keep::left_note(job).map_or(RESTART_NOTE.to_string(), |l| format!("{RESTART_NOTE}; {l}"));
             self.book.ends.entry(job.clone()).or_insert(End { at: now, msg: json!({ "t": "job", "job": job, "status": "failed", "note": note }) });
@@ -143,7 +146,12 @@ fn send(msg: Value) {
 /// A job started on this node.
 pub fn started(job: &str) { with(|o| o.started(job, now_ms())); }
 /// A job ended (any way it ended): kept, and sent now if the link is up.
-pub fn end(msg: Value) { let msg = told(msg, &mut STOPPED.lock().unwrap_or_else(|p| p.into_inner())); if let Some(m) = with(|o| o.end(msg, now_ms())) { send(m); } }
+pub fn end(msg: Value) { let job = msg["job"].as_str().unwrap_or_default().to_string(); end_keeping(msg); crate::cut::ended(&job); }
+/// The same for a job cut short whose work is still only in its sandbox: cut.rs goes on knowing where.
+pub fn end_keeping(msg: Value) { let msg = told(msg, &mut STOPPED.lock().unwrap_or_else(|p| p.into_inner())); if let Some(m) = with(|o| o.end(msg, now_ms())) { send(m); } }
+/// Whether this job's end waits here for the pavilion.
+pub fn has_end(job: &str) -> bool { with(|o| o.book.ends.contains_key(job)) }
+pub fn connected() -> bool { SOCKET.lock().unwrap_or_else(|p| p.into_inner()).is_some() }
 /// Jobs this node is stopping, and why: whatever the agent answers to being ended, the job failed, in these words. What
 /// its script pushed meanwhile stays in the message (`result`, `output`).
 static STOPPED: Mutex<std::collections::BTreeMap<String, String>> = Mutex::new(std::collections::BTreeMap::new());
@@ -156,7 +164,7 @@ fn told(mut msg: Value, stopped: &mut std::collections::BTreeMap<String, String>
 /// The Gate's `job.ack`.
 pub fn ack(job: &str) { with(|o| { o.ack(job); }); }
 /// At start-up, before the sweep removes this node's sandboxes: the jobs it was running are reported as cut short.
-pub fn recover() -> Vec<String> { with(|o| o.recover(now_ms())) }
+pub fn recover(saving: &[String]) -> Vec<String> { with(|o| o.recover(now_ms(), saving)) }
 /// The link is up (after `hello`): everything waiting is sent again.
 pub fn socket_up(tx: mpsc::UnboundedSender<Value>) {
     let pending = with(|o| o.pending(now_ms()));
@@ -213,7 +221,9 @@ mod tests {
         o.end(done("job_c"), 3);
         drop(o);
         let mut o = Outbox::open(p.clone());
-        assert_eq!(o.recover(100), vec!["job_b".to_string()]);
+        assert_eq!(o.recover(90, &["job_b".to_string()]), Vec::<String>::new(), "its work is being saved: no end yet");
+        assert_eq!(o.running(), vec!["job_b".to_string()]);
+        assert_eq!(o.recover(100, &[]), vec!["job_b".to_string()]);
         assert!(o.running().is_empty());
         let p2 = o.pending(101);
         assert_eq!(p2.len(), 2);
@@ -221,7 +231,7 @@ mod tests {
         assert_eq!((b["t"].as_str(), b["status"].as_str(), b["note"].as_str()), (Some("job"), Some("failed"), Some(RESTART_NOTE)));
         // A second start-up finds nothing more to recover.
         drop(o);
-        assert!(Outbox::open(p).recover(200).is_empty());
+        assert!(Outbox::open(p).recover(200, &[]).is_empty());
         let _ = std::fs::remove_dir_all(d);
     }
 

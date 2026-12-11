@@ -12,8 +12,6 @@ use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 use std::path::{Component, Path, PathBuf};
 
-/// Hosts an install step may fetch from.
-pub const HOSTS: &[&str] = &["huggingface.co", "cdn-lfs.huggingface.co", "github.com", "objects.githubusercontent.com"];
 /// Free space kept on the boot disk: macOS needs room to swap with a model resident.
 pub const BOOT_FLOOR_MB: u64 = 8 * 1024;
 /// Margin kept on any other drive.
@@ -21,29 +19,22 @@ pub const DRIVE_MARGIN_MB: u64 = 2 * 1024;
 
 /* ---------- install steps: a closed vocabulary, never a shell line ---------- */
 
-fn safe_name(s: &str) -> bool { !s.is_empty() && s.len() <= 200 && s.chars().all(|c| c.is_ascii_alphanumeric() || "._-[],=<>!~ @:/+".contains(c)) && !s.starts_with('-') }
-fn url_host(u: &str) -> Option<&str> { u.strip_prefix("https://")?.split('/').next() }
+fn commit_ok(v: &Value) -> bool { v.as_str().is_some_and(|c| c.len() == 40 && c.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))) }
 
-/// Checks one install step: `{kind: "uv_tool", package, with?}`, `{kind: "hf", repo, revision?, include?}`, `{kind: "git", repo, dir}`.
+/// Checks one install step: `{kind: "uv_tool", lock}`, `{kind: "hf", repo, revision, include?}`, `{kind: "git", repo, commit, dir}`.
+/// Each names exactly what it fetches: a hash-locked package list (models/tools) or a commit. What a name means on the day
+/// of the install is never enough, since these tools run on the host.
 pub fn check_step(s: &Value) -> Result<(), String> {
     let repo_ok = |r: &str| { let p: Vec<&str> = r.split('/').collect(); p.len() == 2 && p.iter().all(|x| !x.is_empty() && !x.starts_with('.') && x.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))) };
     match s["kind"].as_str() {
         Some("uv_tool") => {
-            let pkg = s["package"].as_str().ok_or("uv_tool needs a package")?;
-            if !safe_name(pkg) || pkg.contains("://") { return Err(format!("bad package {pkg}")); }
-            for w in s["with"].as_array().cloned().unwrap_or_default() {
-                let w = w.as_str().ok_or("with is a list of packages")?;
-                if !safe_name(w) { return Err(format!("bad package {w}")); }
-                // A direct link (`name @ https://…`) only from an allowed host.
-                if let Some((_, url)) = w.split_once(" @ ") { if !url_host(url.trim()).map_or(false, |h| HOSTS.contains(&h)) { return Err(format!("{url} isn't from an allowed host")); } }
-                else if w.contains("://") { return Err(format!("bad package {w}")); }
-            }
-            Ok(())
+            let l = s["lock"].as_str().ok_or("uv_tool needs a lock")?;
+            catalog::tool_lock(l).map(|_| ()).ok_or_else(|| format!("no lock called {l}"))
         }
         Some("hf") => {
             let r = s["repo"].as_str().ok_or("hf needs a repo")?;
             if !repo_ok(r) { return Err(format!("bad repo {r}")); }
-            if let Some(rev) = s["revision"].as_str() { if !(rev.len() == 40 && rev.chars().all(|c| c.is_ascii_hexdigit())) { return Err("revision is a commit hash".into()); } }
+            if !commit_ok(&s["revision"]) { return Err("hf needs a revision, a commit hash".into()); }
             for p in s["include"].as_array().cloned().unwrap_or_default() { let p = p.as_str().ok_or("include is a list of patterns")?; if p.contains("..") || p.starts_with('/') { return Err(format!("bad pattern {p}")); } }
             Ok(())
         }
@@ -51,6 +42,7 @@ pub fn check_step(s: &Value) -> Result<(), String> {
             let r = s["repo"].as_str().ok_or("git needs a repo")?;
             let r = r.strip_prefix("https://github.com/").or_else(|| r.strip_prefix("github.com/")).unwrap_or(r);
             if !repo_ok(r.trim_end_matches(".git")) { return Err(format!("bad repo {r} (github.com/org/name)")); }
+            if !commit_ok(&s["commit"]) { return Err("git needs a commit, a full hash".into()); }
             let d = s["dir"].as_str().ok_or("git needs a dir")?;
             if !relative_inside(d) { return Err(format!("dir {d} must stay inside model storage")); }
             Ok(())
@@ -188,9 +180,17 @@ pub async fn cli(args: &[String]) -> Result<()> {
                 Some(folder) => choose(Path::new(folder), flag("--move"), flag("--all"), flag("--yes"), opt("--size-gb").and_then(|s| s.parse().ok()).unwrap_or(200)).await,
             }
         }
+        Some("catalog") => { println!("{}", super::library::page().await); Ok(()) }
+        Some(op @ ("off" | "on")) => {
+            let id = args.get(1).ok_or_else(|| anyhow!("which model? pavilion-node models {op} <id>"))?;
+            super::library::set_off(id, op == "off")?;
+            println!("{id}: {}", if op == "off" { "off: no job uses it here until it is turned on" } else { "on" });
+            Ok(())
+        }
+        Some("ollama") => super::library::ollama(&args[1..]).await,
         Some("add") => { let id = args.get(1).ok_or_else(|| anyhow!("which model? pavilion-node models add <id>"))?; add(id, flag("--dry-run")).await }
         Some("verify") => { let id = args.get(1).ok_or_else(|| anyhow!("which model? pavilion-node models verify <id>"))?; super::verify(id).await }
-        Some(x) => bail!("unknown: models {x}. Use: models | models storage [folder] [--move [--all]] | models storage --adopt <path> | models add <id> [--dry-run] | models verify <id>"),
+        Some(x) => bail!("unknown: models {x}. Use: models | models catalog --json | models storage [folder] [--move [--all]] | models storage --adopt <path> | models add <id> [--dry-run] | models verify <id> | models off|on <id> | models ollama pull|rm <name>"),
     }
 }
 
@@ -374,7 +374,7 @@ async fn move_models(old_hub: &Path, new_hub: &Path, all: bool, _from_default: b
 
 /// A Python that has huggingface_hub: one of the media tools' own environments.
 fn hf_python() -> Option<PathBuf> {
-    for tool in ["mflux-generate", "mlx_whisper", "mlx_audio.tts.generate"] {
+    for tool in ["mflux-generate", "mlx_whisper", "mlx_audio.tts.generate", "parakeet-mlx"] {
         let Some(b) = catalog::program(tool) else { continue };
         let Ok(real) = std::fs::canonicalize(b) else { continue };
         let py = real.parent()?.join("python");
@@ -391,12 +391,12 @@ fn root_of(hub: &Path) -> PathBuf { hub.parent().and_then(|p| p.parent()).unwrap
 /// What `models add` would do, step by step.
 pub fn plan_add(m: &Manifest, hub: &Path) -> Vec<String> {
     m.install.iter().map(|s| match s["kind"].as_str().unwrap_or("") {
-        "uv_tool" => format!("uv tool install {}{}", s["package"].as_str().unwrap_or(""), s["with"].as_array().map(|w| w.iter().filter_map(|x| x.as_str()).map(|x| format!(" --with '{x}'")).collect::<String>()).unwrap_or_default()),
+        "uv_tool" => { let l = s["lock"].as_str().unwrap_or(""); format!("install {l} ({} packages, each at a fixed version and hash) into {}", catalog::tool_lock(l).unwrap_or("").lines().filter(|x| x.contains("--hash=")).count(), catalog::tool_dir(l).display()) }
         "hf" => format!("download {}{} from huggingface.co into {}{}", s["repo"].as_str().unwrap_or(""), s["revision"].as_str().map(|r| format!("@{}", &r[..r.len().min(12)])).unwrap_or_default(),
             hub.display(), s["include"].as_array().map(|i| format!(", only {}", i.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" "))).unwrap_or_default()),
         "manual" => format!("by hand: {}", s["note"].as_str().unwrap_or("")),
         "link" => format!("link {} file(s) of {} into {}", s["files"].as_array().map_or(0, |f| f.len()), s["repo"].as_str().unwrap_or(""), root_of(hub).join(s["dir"].as_str().unwrap_or("")).display()),
-        "git" => format!("git clone --depth 1 https://github.com/{} into {}", s["repo"].as_str().unwrap_or("").trim_start_matches("https://github.com/").trim_start_matches("github.com/"), root_of(hub).join(s["dir"].as_str().unwrap_or("")).display()),
+        "git" => format!("git fetch https://github.com/{} at commit {} into {}", s["repo"].as_str().unwrap_or("").trim_start_matches("https://github.com/").trim_start_matches("github.com/"), s["commit"].as_str().unwrap_or("").get(..12).unwrap_or(""), root_of(hub).join(s["dir"].as_str().unwrap_or("")).display()),
         k => format!("unknown step {k}"),
     }).collect()
 }
@@ -421,16 +421,14 @@ async fn add(id: &str, dry_run: bool) -> Result<()> {
         match s["kind"].as_str().unwrap_or("") {
             "uv_tool" => {
                 let uv = catalog::program("uv").ok_or_else(|| anyhow!("uv isn't installed (https://docs.astral.sh/uv/)"))?;
-                let mut a = vec!["tool".to_string(), "install".into(), s["package"].as_str().unwrap_or("").into()];
-                for w in s["with"].as_array().cloned().unwrap_or_default() { a.extend(["--with".into(), w.as_str().unwrap_or("").into()]); }
-                let mut c = std::process::Command::new(uv);
-                c.args(&a);
-                // Windows: in the WSL distro (platform/mod.rs), like every program here.
-                if !crate::platform::linux_cmd(c).status()?.success() { bail!("uv tool install failed"); }
+                let l = s["lock"].as_str().unwrap_or("");
+                if catalog::tool_current(l) { println!("  {l} is there already"); continue; }
+                if super::busy() { bail!("a media job is running; wait for it before installing {l}"); }
+                install_tool(&uv, l)?;
             }
             "hf" => {
                 let repo = s["repo"].as_str().unwrap_or("").to_string();
-                if catalog::hubs(&st).iter().any(|h| catalog::snapshot(h, &repo, s["revision"].as_str()).is_some()) { println!("  {repo} is there already"); continue; }
+                if catalog::hubs(&st).iter().any(|h| catalog::snapshot(h, &repo, s["revision"].as_str()).is_some()) { println!("  {repo} is there already"); for h in catalog::hubs(&st) { name_main(&h, &repo, s["revision"].as_str()); } continue; }
                 let py = hf_python().ok_or_else(|| anyhow!("no Python with huggingface_hub: install the model's runner first"))?;
                 std::fs::create_dir_all(&st.hub)?;
                 let arg = json!({ "repo": repo, "revision": s["revision"], "cache": st.hub.to_string_lossy(), "include": s["include"] }).to_string();
@@ -454,6 +452,7 @@ async fn add(id: &str, dry_run: bool) -> Result<()> {
                 eprintln!();
                 let bad = verify_blobs(&dir)?;
                 if !bad.is_empty() { bail!("checksums don't match for {} file(s) of {repo}; removed them, run it again", bad.len()); }
+                name_main(&st.hub, &repo, s["revision"].as_str());
             }
             "manual" => {
                 if s["done_if"].as_str().map_or(false, |d| root_of(&st.hub).join(d).exists()) { println!("  done already: {}", s["note"].as_str().unwrap_or("")); continue; }
@@ -482,15 +481,69 @@ async fn add(id: &str, dry_run: bool) -> Result<()> {
                 let r = s["repo"].as_str().unwrap_or("").trim_start_matches("https://github.com/").trim_start_matches("github.com/").trim_end_matches(".git").to_string();
                 let dir = root_of(&st.hub).join(s["dir"].as_str().unwrap_or(""));
                 if dir.exists() { println!("  {} is there already", dir.display()); continue; }
-                let mut c = std::process::Command::new("git");
-                c.args(["clone", "--depth", "1", &format!("https://github.com/{r}")]).arg(&dir);
-                if !crate::platform::linux_cmd(c).status()?.success() { bail!("git clone failed"); }
+                fetch_commit(&format!("https://github.com/{r}"), s["commit"].as_str().unwrap_or(""), &dir)?;
             }
             _ => {}
         }
     }
     println!("{id} installed. Check it on this machine: pavilion-node models verify {id}");
     Ok(())
+}
+
+/// A media tool in its own environment, from its lock: every package at the version and hash written there, wheels only
+/// (nothing is built, so no package's code runs while it installs). Its marker is written last: without it the node
+/// doesn't use the folder.
+fn install_tool(uv: &Path, lock: &str) -> Result<()> {
+    let text = catalog::tool_lock(lock).ok_or_else(|| anyhow!("no lock called {lock}"))?;
+    let dir = catalog::tool_dir(lock);
+    let parent = dir.parent().ok_or_else(|| anyhow!("no folder for {lock}"))?;
+    std::fs::create_dir_all(parent)?;
+    let _ = std::fs::remove_file(catalog::tool_marker(lock));
+    let list = parent.join(format!("{lock}.txt"));
+    std::fs::write(&list, text)?;
+    let run = |args: &[&str], path: &Path| -> Result<()> {
+        let mut c = std::process::Command::new(uv);
+        c.arg("--no-config").args(args).arg(path);
+        if !crate::platform::linux_cmd(c).status()?.success() { bail!("installing {lock} failed; run it again"); }
+        Ok(())
+    };
+    run(&["venv", "-q", "--clear", "--python", "3.12"], &dir)?;
+    let py = dir.join("bin/python").to_string_lossy().to_string();
+    run(&["pip", "install", "--python", &py, "--require-hashes", "--only-binary", ":all:", "--no-deps", "-r"], &list)?;
+    std::fs::write(catalog::tool_marker(lock), catalog::lock_hash(text))?;
+    println!("  {lock} installed in {}", dir.display());
+    Ok(())
+}
+
+/// One commit of a repository, in `dir`: fetched by its hash into a folder beside it, checked, then moved into place.
+fn fetch_commit(url: &str, commit: &str, dir: &Path) -> Result<()> {
+    let part = dir.with_file_name(format!("{}.part", dir.file_name().unwrap_or_default().to_string_lossy()));
+    let _ = std::fs::remove_dir_all(&part);
+    std::fs::create_dir_all(&part)?;
+    let git = |args: &[&str]| -> Result<String> {
+        let mut c = std::process::Command::new("git");
+        c.arg("-C").arg(&part).args(args);
+        let mut c = crate::platform::linux_cmd(c);
+        c.stderr(std::process::Stdio::inherit());
+        let o = c.output()?;
+        if !o.status.success() { bail!("git {} failed for {url}", args[0]); }
+        Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
+    };
+    git(&["init", "-q"])?;
+    git(&["fetch", "-q", "--depth", "1", url, commit])?;
+    git(&["checkout", "-q", "--detach", commit])?;
+    let head = git(&["rev-parse", "HEAD"])?;
+    if head != commit { let _ = std::fs::remove_dir_all(&part); bail!("{url} gave {head}, not {commit}"); }
+    std::fs::rename(&part, dir)?;
+    Ok(())
+}
+
+/// A repo downloaded by its commit has no `main` in the cache, and runners that load it by name offline look for one.
+/// Never changes a `main` that is there.
+fn name_main(hub: &Path, repo: &str, revision: Option<&str>) {
+    let (dir, Some(rev)) = (repo_dir(hub, repo), revision) else { return };
+    if !dir.join("snapshots").join(rev).is_dir() || dir.join("refs/main").exists() { return; }
+    if let Err(e) = std::fs::create_dir_all(dir.join("refs")).and_then(|_| std::fs::write(dir.join("refs/main"), rev)) { eprintln!("media: {repo}: {e}"); }
 }
 
 /// LFS blobs are named by their SHA-256: checks each, removes the ones that don't match. Returns those.
@@ -520,18 +573,20 @@ mod tests {
 
     #[test]
     fn install_steps_are_a_closed_vocabulary() {
-        assert!(check_step(&json!({ "kind": "uv_tool", "package": "mflux==0.19.1" })).is_ok());
-        assert!(check_step(&json!({ "kind": "uv_tool", "package": "mlx-audio", "with": ["misaki[en]", "en_core_web_sm @ https://github.com/explosion/spacy-models/releases/download/x.whl"] })).is_ok());
-        assert!(check_step(&json!({ "kind": "uv_tool", "package": "x", "with": ["evil @ https://evil.example/x.whl"] })).is_err());
-        assert!(check_step(&json!({ "kind": "uv_tool", "package": "--index-url=https://evil.example" })).is_err());
-        assert!(check_step(&json!({ "kind": "uv_tool", "package": "x; rm -rf /" })).is_err());
+        const C: &str = "794cd159538149ad9830848508c31f0ea7088e58";
+        assert!(check_step(&json!({ "kind": "uv_tool", "lock": "mflux" })).is_ok());
+        assert!(check_step(&json!({ "kind": "uv_tool", "package": "mflux==0.19.1" })).is_err(), "a version without hashes isn't enough");
+        assert!(check_step(&json!({ "kind": "uv_tool", "lock": "../mflux" })).is_err());
+        assert!(check_step(&json!({ "kind": "hf", "repo": "org/model" })).is_err(), "a model without its commit");
         assert!(check_step(&json!({ "kind": "hf", "repo": "org/model", "revision": "794cd159538149ad9830848508c31f0ea7088e58", "include": ["*.json"] })).is_ok());
-        assert!(check_step(&json!({ "kind": "hf", "repo": "../../etc" })).is_err());
+        assert!(check_step(&json!({ "kind": "hf", "repo": "../../etc", "revision": C })).is_err());
         assert!(check_step(&json!({ "kind": "hf", "repo": "org/model", "revision": "main; x" })).is_err());
-        assert!(check_step(&json!({ "kind": "hf", "repo": "org/model", "include": ["../x"] })).is_err());
-        assert!(check_step(&json!({ "kind": "git", "repo": "comfyanonymous/ComfyUI", "dir": "comfy/ComfyUI" })).is_ok());
-        assert!(check_step(&json!({ "kind": "git", "repo": "comfyanonymous/ComfyUI", "dir": "../../outside" })).is_err());
-        assert!(check_step(&json!({ "kind": "git", "repo": "https://evil.example/x/y", "dir": "x" })).is_err());
+        assert!(check_step(&json!({ "kind": "hf", "repo": "org/model", "revision": C, "include": ["../x"] })).is_err());
+        assert!(check_step(&json!({ "kind": "git", "repo": "comfyanonymous/ComfyUI", "commit": C, "dir": "comfy/ComfyUI" })).is_ok());
+        assert!(check_step(&json!({ "kind": "git", "repo": "comfyanonymous/ComfyUI", "dir": "comfy/ComfyUI" })).is_err(), "a repo without its commit");
+        assert!(check_step(&json!({ "kind": "git", "repo": "comfyanonymous/ComfyUI", "commit": "main", "dir": "comfy/ComfyUI" })).is_err());
+        assert!(check_step(&json!({ "kind": "git", "repo": "comfyanonymous/ComfyUI", "commit": C, "dir": "../../outside" })).is_err());
+        assert!(check_step(&json!({ "kind": "git", "repo": "https://evil.example/x/y", "commit": C, "dir": "x" })).is_err());
         assert!(check_step(&json!({ "kind": "shell", "cmd": "curl | sh" })).is_err());
         assert!(check_step(&json!({ "kind": "manual", "note": "run ./install.sh by hand" })).is_ok());
         assert!(check_step(&json!({ "kind": "manual" })).is_err());
@@ -565,7 +620,7 @@ mod tests {
     fn plan_names_size_and_place() {
         let m = manifests_for_mac().into_iter().find(|m| m.id == "flux2-klein-4b").unwrap();
         let p = plan_add(&m, Path::new("/Volumes/X/huggingface/hub"));
-        assert!(p.iter().any(|s| s.starts_with("uv tool install mflux")));
+        assert!(p.iter().any(|s| s.starts_with("install mflux (60 packages")), "{p:?}");
         assert!(p.iter().any(|s| s.contains("mflux-community/flux2-klein-4b-mflux-q4@794cd1595381 from huggingface.co into /Volumes/X/huggingface/hub")), "{p:?}");
         let ltx = manifests_for_mac().into_iter().find(|m| m.id == "ltx-2.3-distilled-q4").unwrap();
         assert!(plan_add(&ltx, Path::new("/Volumes/X/huggingface/hub")).iter().any(|s| s.ends_with("into /Volumes/X/runners/ltx-2-mlx")));
@@ -609,6 +664,58 @@ mod tests {
         std::fs::create_dir_all(&evil).unwrap();
         symlink("/etc/hosts", evil.join("x")).unwrap();
         assert!(copy_repo(&old, &new, "models--org--evil").unwrap_err().contains("outside"));
+    }
+
+    /// Every step of every model, on every kind of machine, says exactly what it fetches; every locked line has a hash.
+    #[test]
+    fn every_install_is_pinned() {
+        for (name, text) in catalog::TOOL_LOCKS {
+            for l in text.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')) {
+                assert!(l.contains("--hash=sha256:") && (l.contains("==") || l.contains(" @ https://")) && !l.starts_with('-'), "{name}: {l}");
+            }
+        }
+        let mut n = 0;
+        for (os, arch, accel) in [("macos", "arm64", "mlx"), ("linux", "x86_64", "cuda"), ("linux", "x86_64", "cpu"), ("linux", "arm64", "cpu")] {
+            for m in catalog::manifests_for(&catalog::Platform { os: os.into(), arch: arch.into(), accel: accel.into(), vram_gb: Some(48.0) }) {
+                for s in &m.install { check_step(s).unwrap_or_else(|e| panic!("{}: {e}", m.id)); n += 1; }
+                // The locks are for a Mac with Apple silicon.
+                assert!(os == "macos" || m.install.iter().all(|s| s["kind"] != "uv_tool"), "{}", m.id);
+            }
+        }
+        assert!(n > 30);
+    }
+
+    #[test]
+    fn a_commit_is_fetched_by_its_hash_or_not_at_all() {
+        let d = tmp("git");
+        let src = d.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let git = |args: &[&str]| { let o = std::process::Command::new("git").arg("-C").arg(&src).args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]).args(args).output().unwrap(); assert!(o.status.success(), "{args:?} {}", String::from_utf8_lossy(&o.stderr)); String::from_utf8_lossy(&o.stdout).trim().to_string() };
+        git(&["init", "-q"]);
+        git(&["config", "uploadpack.allowAnySHA1InWant", "true"]);
+        std::fs::write(src.join("a"), "tried").unwrap(); git(&["add", "."]); git(&["commit", "-qm", "1"]);
+        let tried = git(&["rev-parse", "HEAD"]);
+        std::fs::write(src.join("a"), "changed later").unwrap(); git(&["commit", "-qam", "2"]);
+        let url = format!("file://{}", src.display());
+        fetch_commit(&url, &tried, &d.join("runners/x")).unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("runners/x/a")).unwrap(), "tried");
+        assert!(fetch_commit(&url, &"0".repeat(40), &d.join("runners/y")).is_err());
+        assert!(!d.join("runners/y").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_model_fetched_by_its_commit_is_found_by_name() {
+        let hub = tmp("main");
+        let r = hub.join("models--org--m");
+        std::fs::create_dir_all(r.join("snapshots/c1")).unwrap();
+        name_main(&hub, "org/m", Some("c2"));
+        assert!(!r.join("refs/main").exists(), "only a commit that is there");
+        name_main(&hub, "org/m", Some("c1"));
+        assert_eq!(std::fs::read_to_string(r.join("refs/main")).unwrap(), "c1");
+        std::fs::create_dir_all(r.join("snapshots/c2")).unwrap();
+        name_main(&hub, "org/m", Some("c2"));
+        assert_eq!(std::fs::read_to_string(r.join("refs/main")).unwrap(), "c1", "one that is there stays");
     }
 
     #[test]

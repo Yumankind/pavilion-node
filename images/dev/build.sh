@@ -1,7 +1,7 @@
 #!/bin/sh
 # Builds the agent worker image (docs/MACHINES.md §5c) with Apple `container` on a Mac, or Podman on Linux.
 #
-#   node/images/dev/build.sh [tag]          default tag: pavilion-dev:3
+#   node/images/dev/build.sh [tag]          default tag: pavilion-dev:4
 #
 # It checks disk first. Apple container keeps images, its builder VM and every unpacked layer under its app root (by
 # default on the boot disk), and unpacking costs far more than the download (docs/MACHINES.md §12: 2.2 GB for a 5 MB
@@ -10,7 +10,7 @@
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../.." && pwd)
-tag=${1:-pavilion-dev:3}
+tag=${1:-pavilion-dev:4}
 NEED_GB=${NEED_GB:-10}
 KEEP_GB=${KEEP_GB:-10}
 

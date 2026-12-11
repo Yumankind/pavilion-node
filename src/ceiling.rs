@@ -15,9 +15,9 @@
 //!   unattended: look, read                  # kinds this computer may allow with nobody here (never captures or acts)
 //! jobs:
 //!   kinds: command, agent, media            # job kinds this computer runs; no kinds line means all four
-//!   images:                                 # the only images a sandbox may run; no images line means any
+//!   images:                                 # the only images a sandbox may run; no images line means the node's own
 //!     - pavilion-dev:1
-//!     - docker.io/library/alpine@sha256:…   # pinned by digest: what the docs recommend
+//!     - docker.io/library/alpine@sha256:…   # pinned by digest: what the docs recommend (`images: any` allows every one)
 //! screen:
 //!   watch: on                               # the pavilion's owners may watch this computer's own screen live
 //!   control: off                            # and drive it (mouse and keys); needs `watch: on`
@@ -26,7 +26,8 @@
 //! Devices: no file, `devices: none`, an unreadable or untrusted file, or any mistake in the section all mean no devices.
 //! Jobs: no file, no `jobs:` section or no `kinds:` line means the node's default kinds: on a machine in signed mode
 //! (orders.rs, every machine joined since 3 Dec 2026) `DEFAULT_KINDS` (command, agent, cli: the sandboxed ones), on a
-//! machine still in the mode it had before, every kind; images default to the node's own (`NODE_IMAGES`). `jobs: none`
+//! machine still in the mode it had before, every kind; with no `images:` line, whatever else the section
+//! says, only the node's own images run (`NODE_IMAGES`), and `images: any` lifts that. `jobs: none`
 //! means no jobs; a `jobs:` section the node can't trust or read, or with any mistake, means no jobs at all.
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -250,7 +251,8 @@ pub const JOB_KINDS: &[&str] = &["command", "agent", "cli", "media", "host", "re
 /// owner's choice, written in the root-owned ceiling (`pavilion-node ceiling jobs …` prints the lines).
 pub const DEFAULT_KINDS: &[&str] = &["command", "agent", "cli"];
 
-/// The `jobs:` section. `None` means no limit from the ceiling; an empty set means nothing is allowed.
+/// The `jobs:` section. An empty set means nothing is allowed. No `kinds`: no limit on them (but see `with_default_kinds`).
+/// No `images`: any image, which only `images: any` in the file gives; a section without an `images:` line has the node's own.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Jobs {
     pub kinds: Option<BTreeSet<String>>,
@@ -291,6 +293,8 @@ pub fn parse_jobs(text: &str) -> Result<Option<Jobs>, String> {
             "images" => {
                 let s = j.images.get_or_insert_with(BTreeSet::new);
                 for x in items {
+                    // Alone, it lifts the list (below, once the whole section is read).
+                    if x == "any" { s.insert(x); continue; }
                     if !image_shape_ok(&x) { return Err(format!("{x:?} isn't an image name (lowercase letters, digits and . / _ : @ -)")); }
                     if x.contains('@') && !pinned(&x) { return Err(format!("{x:?}: a digest is written name@sha256: and 64 hex characters")); }
                     s.insert(x);
@@ -330,7 +334,15 @@ pub fn parse_jobs(text: &str) -> Result<Option<Jobs>, String> {
         add(&mut j, k, list(v))?;
         current = v.is_empty().then(|| k.to_string());
     }
-    Ok(seen.then_some(j))
+    if !seen { return Ok(None); }
+    // A section that says nothing about images is no reason to allow more of them than no section at all (7 Dec 2026: a
+    // `kinds:` line alone used to let any image run).
+    j.images = match j.images {
+        None => Jobs::node_default().images,
+        Some(l) if l.contains("any") => { if l.len() > 1 { return Err("images: any stands alone, with no other name beside it".into()); } None }
+        l => l,
+    };
+    Ok(Some(j))
 }
 
 /// The job limits on disk now. No file, or a file without a `jobs:` section: every kind, but only the images this node
@@ -360,10 +372,10 @@ fn jobs_from(p: &std::path::Path, text: &str, trust: Result<(), String>) -> Resu
     }
 }
 
-/// The images a node runs without a `jobs: images:` list (security audit 23 Nov 2026 #4): what it uses itself. Command
+/// The images a node runs without a `jobs: images:` line (security audit 23 Nov 2026 #4): what it uses itself. Command
 /// jobs get Alpine unless the person named another; agent jobs and hosted roles the worker image; CLI jobs the image the
 /// owner set for each tool. Anything else needs the owner to list it in the ceiling file.
-pub const NODE_IMAGES: &[&str] = &["docker.io/library/alpine:3.22", "docker.io/library/node:24-bookworm-slim", "pavilion-dev:3", "pavilion-dev:2", "pavilion-dev:1"];
+pub const NODE_IMAGES: &[&str] = &["docker.io/library/alpine:3.22", "docker.io/library/node:24-bookworm-slim", "pavilion-dev:5", "pavilion-dev:4", "pavilion-dev:3", "pavilion-dev:2", "pavilion-dev:1"];
 
 impl Jobs {
     /// No `jobs:` section: every kind, the node's own images (and those this machine's owner configured) only.
@@ -409,7 +421,7 @@ impl Jobs {
             Some(k) => format!("job kinds: {} only{}", k.iter().cloned().collect::<Vec<_>>().join(", "), if self.defaulted { " (signed mode's default: the ceiling lists none)" } else { "" }),
         };
         let images = match &self.images {
-            None => "images: any, if the name is sane".to_string(),
+            None => "images: any (the ceiling says images: any)".to_string(),
             Some(l) if l.is_empty() => "images: none listed, so no command, agent or cli job can run".to_string(),
             Some(l) => {
                 let tags = l.iter().filter(|i| !pinned(i)).count();
@@ -747,7 +759,7 @@ pub const NETWORK: &str = "network: each sandbox gets a host-only network of its
 /// The ceiling in one line, for `pavilion-node status`: the job limits, the network, the devices.
 pub fn status_line() -> String {
     let jobs = match load_jobs() {
-        Ok(j) => format!("{}{}", j.describe(), if j == Jobs::default() { " (no jobs: limits in the ceiling)" } else { "" }),
+        Ok(j) => j.describe(),
         Err(why) => format!("jobs: ALL REFUSED: {why}"),
     };
     let c = load();
@@ -770,6 +782,315 @@ pub fn status_line() -> String {
         (false, None) => "h264: its owner may switch it from the console too".into(),
     };
     format!("ceiling ({file}): {jobs} · {NETWORK} · {} · {devices} · {screen} · {h264}", crate::private_net::status_line())
+}
+
+/* ---------- the editor: Pavilion Monitor's Limits page (docs/MACHINES.md §5d) ---------- */
+
+/// The settings the editor may write. Every other line of the file stays byte for byte: `supervised` (chosen only at
+/// the installation), `network`, `screens`, comments, and whatever a later node reads.
+pub const EDITED: &[&str] = &["devices", "jobs", "screen", "remote", "h264", "updates", "commands"];
+/// The largest ceiling the editor writes or a draft may be.
+pub const MAX_TEXT: usize = 64 * 1024;
+
+fn hm(m: u16) -> String { format!("{:02}:{:02}", m / 60, m % 60) }
+fn dur(s: u64) -> String { if s % 3600 == 0 { format!("{}h", s / 3600) } else { format!("{}m", s / 60) } }
+
+/// The file's bytes: empty when there's none. Err when it can't be read: the editor then shows why and writes nothing.
+fn bytes_now(p: &std::path::Path) -> Result<Option<Vec<u8>>, String> {
+    match std::fs::read(p) { Ok(b) => Ok(Some(b)), Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None), Err(e) => Err(format!("can't read {}: {e}", p.display())) }
+}
+/// `text` in the encoding the file already has (`decode`'s other way): a Windows editor's file stays one it can open.
+fn encode(text: &str, like: &[u8]) -> Vec<u8> {
+    match like {
+        [0xFF, 0xFE, ..] => [0xFF, 0xFE].into_iter().chain(text.encode_utf16().flat_map(u16::to_le_bytes)).collect(),
+        [0xFE, 0xFF, ..] => [0xFE, 0xFF].into_iter().chain(text.encode_utf16().flat_map(u16::to_be_bytes)).collect(),
+        [0xEF, 0xBB, 0xBF, ..] => [&[0xEF, 0xBB, 0xBF], text.as_bytes()].concat(),
+        _ => text.as_bytes().to_vec(),
+    }
+}
+
+/// The ceiling as the editor shows it: each setting, what's wrong with each section, the choices. Never fails.
+/// `sha256` is the file's ("" for none): a draft names the file it was made from with it.
+pub fn editor() -> Value {
+    let (p, mut sha) = (path(), String::new());
+    let mut v = match bytes_now(&p) {
+        Ok(None) => editor_from("", false, None),
+        Ok(Some(b)) => { sha = hash(&b); match decode(b) { Ok(t) => editor_from(&t, true, trusted(&p).err()), Err(e) => editor_from("", true, Some(format!("can't read {}: {e}", p.display()))) } }
+        Err(why) => editor_from("", true, Some(why)),
+    };
+    v["sha256"] = json!(sha);
+    v
+}
+fn hash(b: &[u8]) -> String { crate::project::hex(&crate::signing::sha256(b)) }
+
+/// `jobs.kinds` is a list, or "default" (no line: signed mode's kinds, or every kind on an older machine); `jobs.images`
+/// a list, "node" (no line: the node's own) or "any" (`images: any`). A section with a mistake reads as what the node
+/// makes of it: off, or no jobs.
+pub fn editor_from(text: &str, present: bool, problem: Option<String>) -> Value {
+    let devices = match parse(text) {
+        Ok(d) => json!({ "capabilities": d.capabilities, "agents": d.agents, "quiet": d.quiet.map(|(a, b)| format!("{}-{}", hm(a), hm(b))), "unattended": d.unattended, "problem": null }),
+        Err(why) => json!({ "capabilities": [], "agents": [], "quiet": null, "unattended": [], "problem": why }),
+    };
+    let jobs = match parse_jobs(text) {
+        Ok(None) => json!({ "limit": false, "kinds": "default", "images": "node", "problem": null }),
+        Ok(Some(j)) => json!({ "limit": true, "kinds": j.kinds.map_or(json!("default"), |k| json!(k)), "problem": null,
+            "images": match j.images { None => json!("any"), Some(_) if !has_setting(text, "jobs", "images") => json!("node"), Some(l) => json!(l) } }),
+        Err(why) => json!({ "limit": true, "kinds": [], "images": "node", "problem": why }),
+    };
+    let screen = match parse_screen(text) {
+        Ok(s) => json!({ "watch": s.watch, "control": if s.without_asking { "without-asking" } else if s.control { "on" } else { "off" }, "problem": null }),
+        Err(why) => json!({ "watch": false, "control": "off", "problem": why }),
+    };
+    let remote = match parse_remote(text) {
+        Ok(r) => json!({ "unattended": r.unattended, "auto_approve": r.work_after_s.map(dur), "media_on_host": r.media_on_host, "auto_approve_media_on_host": r.media_after_s.map(dur), "problem": null }),
+        Err(why) => json!({ "unattended": false, "auto_approve": null, "media_on_host": false, "auto_approve_media_on_host": null, "problem": why }),
+    };
+    let (h264, h264_problem) = parse_h264(text);
+    let updates = crate::orders::ceiling_line(text, "updates");
+    let updates_ok = updates.as_deref().map_or(true, |u| crate::selfupdate::Level::parse(u).is_some());
+    json!({
+        "file": path().display().to_string(), "present": present, "problem": problem,
+        "devices": devices, "jobs": jobs, "screen": screen, "remote": remote,
+        "h264_local_only": h264, "h264_problem": h264_problem,
+        "updates": if updates_ok { updates.clone().unwrap_or_else(|| "notify".into()) } else { "notify".into() },
+        "updates_problem": (!updates_ok).then(|| format!("updates: {:?} isn't a level; updates stay at notify", updates.unwrap_or_default())),
+        "commands_signed": crate::orders::ceiling_line(text, "commands").as_deref() == Some("signed"),
+        "other_lines": text.lines().filter_map(top_key).any(|k| !EDITED.contains(&k)),
+        "options": { "capabilities": CAPABILITIES, "unattended_kinds": UNATTENDED_KINDS, "job_kinds": JOB_KINDS, "node_images": Jobs::node_default().images,
+            "default_kinds": Jobs::default().with_default_kinds(crate::orders::mode() == crate::orders::Mode::Signed).kinds, "updates": ["notify", "node-only", "security-packages", "all"] },
+    })
+}
+
+/// A line as the parsers see it: without its comment; None when nothing is left.
+fn said(l: &str) -> Option<&str> {
+    let l = l.trim_end_matches(['\n', '\r']).split(" #").next().unwrap_or("");
+    (!l.trim().is_empty() && !l.trim_start().starts_with('#')).then_some(l)
+}
+fn inner(l: &str) -> bool { l.starts_with(' ') || l.starts_with('\t') }
+/// The setting a line at the left edge starts.
+fn top_key(l: &str) -> Option<&str> { said(l).filter(|l| !inner(l)).map(|l| l.split(':').next().unwrap_or("").trim()) }
+fn has_setting(text: &str, section: &str, key: &str) -> bool {
+    let mut at = "";
+    text.lines().any(|l| { if let Some(k) = top_key(l) { at = k; return false; } at == section && said(l).is_some_and(|l| l.trim().split(':').next().unwrap_or("").trim() == key) })
+}
+
+/// One top-level setting as the file says it: nothing at all, `key: word`, or a section with its settings (each one's
+/// lines, indented).
+#[derive(Clone, Debug, PartialEq)]
+enum Sec { Absent, Word(String), Under(Vec<(&'static str, Vec<String>)>) }
+
+/// A draft's setting in the file's own words. Strict: every field must be there and of its type, so one left out can
+/// never mean "no limit", and whatever the parsers would refuse is refused here, with why.
+fn section(key: &str, d: &Value) -> Result<Sec, String> {
+    // A value is one line of the file: no line break, no comment, not long.
+    fn plain(v: &Value) -> bool {
+        match v { Value::String(s) => s.len() <= 200 && !s.chars().any(|c| c.is_control() || c == '#'), Value::Array(a) => a.iter().all(plain), Value::Object(o) => o.iter().all(|(k, v)| k == "problem" || plain(v)), _ => true }
+    }
+    if !plain(d) { return Err(format!("{key}: a value has a line break, a # or more than 200 characters")); }
+    let fields = |names: &[&str]| -> Result<(), String> {
+        let o = d.as_object().ok_or(format!("{key} is a section"))?;
+        if let Some(n) = names.iter().find(|n| !o.contains_key(**n)) { return Err(format!("{key}.{n} is missing")); }
+        match o.keys().find(|k| *k != "problem" && !names.contains(&k.as_str())) { Some(k) => Err(format!("{key}.{k} isn't a setting")), None => Ok(()) }
+    };
+    let on = |v: &Value, what: &str| v.as_bool().ok_or(format!("{what} is true or false"));
+    let word = |v: &Value, what: &str| match v { Value::Null => Ok(None), Value::String(s) => Ok(Some(s.trim().to_string()).filter(|s| !s.is_empty())), _ => Err(format!("{what} is text")) };
+    // Sorted and once each, as the node reads them back. A name is one item: it can't hold a comma or a bracket.
+    let names = |v: &Value, what: &str| -> Result<Vec<String>, String> {
+        let a = v.as_array().ok_or(format!("{what} is a list"))?;
+        if a.len() > 200 { return Err(format!("{what}: at most 200")); }
+        let mut l = a.iter().map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty() && !s.contains([',', '[', ']', '"', '\'', ' '])).map(String::from).ok_or(format!("each of {what} is one name"))).collect::<Result<Vec<_>, _>>()?;
+        l.sort(); l.dedup();
+        Ok(l)
+    };
+    let one = |k: &'static str, v: &str| (k, vec![format!("  {k}: {v}")]);
+    let sec = match key {
+        "devices" => {
+            fields(&["capabilities", "agents", "quiet", "unattended"])?;
+            let (caps, agents, quiet, un) = (names(&d["capabilities"], "devices.capabilities")?, names(&d["agents"], "devices.agents")?, word(&d["quiet"], "devices.quiet")?, names(&d["unattended"], "devices.unattended")?);
+            if caps.is_empty() { return Ok(Sec::Word("none".into())); }
+            let mut s = vec![one("capabilities", &caps.join(", ")), one("agents", &format!("[{}]", agents.join(", ")))];
+            if let Some(q) = quiet { s.push(one("quiet", &q)); }
+            if !un.is_empty() { s.push(one("unattended", &un.join(", "))); }
+            Sec::Under(s)
+        }
+        "jobs" => {
+            fields(&["limit", "kinds", "images"])?;
+            let kinds = match &d["kinds"] { Value::String(s) if s == "default" => None, k => Some(names(k, "jobs.kinds")?) };
+            let images = match &d["images"] {
+                Value::String(s) if s == "node" => None,
+                Value::String(s) if s == "any" => Some(vec!["  images: any".to_string()]),
+                l => {
+                    let l = names(l, "jobs.images")?;
+                    if l.iter().any(|i| i == "any") { return Err("jobs.images: \"any\" isn't an image's name".into()); }
+                    Some(std::iter::once("  images:".to_string()).chain(l.iter().map(|i| format!("    - {i}"))).collect())
+                }
+            };
+            if !on(&d["limit"], "jobs.limit")? { return Ok(Sec::Absent); }
+            if kinds.as_ref().is_some_and(Vec::is_empty) { return Ok(Sec::Word("none".into())); }
+            Sec::Under(kinds.map(|k| one("kinds", &k.join(", "))).into_iter().chain(images.map(|l| ("images", l))).collect())
+        }
+        "screen" => {
+            fields(&["watch", "control"])?;
+            let control = d["control"].as_str().filter(|c| ["on", "off", "without-asking"].contains(c)).ok_or("screen.control is on, without-asking or off")?;
+            match (on(&d["watch"], "screen.watch")?, control) {
+                (false, "off") => Sec::Absent,
+                (false, _) => return Err("the screen can be driven only if it can be watched".into()),
+                (true, c) => Sec::Under(vec![one("watch", "on"), one("control", c)]),
+            }
+        }
+        "remote" => {
+            fields(&["unattended", "auto_approve", "media_on_host", "auto_approve_media_on_host"])?;
+            let (un, mh) = (on(&d["unattended"], "remote.unattended")?, on(&d["media_on_host"], "remote.media_on_host")?);
+            let (aw, am) = (word(&d["auto_approve"], "remote.auto_approve")?, word(&d["auto_approve_media_on_host"], "remote.auto_approve_media_on_host")?);
+            if !un && !mh && aw.is_none() && am.is_none() { return Ok(Sec::Absent); }
+            let mut s = vec![one("unattended", if un { "on" } else { "off" })];
+            if let Some(a) = aw { s.push(one("auto_approve", &a)); }
+            if mh { s.push(one("media_on_host", "on")); }
+            if let Some(a) = am { s.push(one("auto_approve_media_on_host", &a)); }
+            Sec::Under(s)
+        }
+        "h264" => if on(d, "h264_local_only")? { Sec::Word("local-only".into()) } else { Sec::Absent },
+        "commands" => if on(d, "commands_signed")? { Sec::Word("signed".into()) } else { Sec::Absent },
+        "updates" => match d.as_str() {
+            Some("notify") => Sec::Absent,
+            Some(u) if crate::selfupdate::Level::parse(u).is_some() => Sec::Word(u.into()),
+            _ => return Err("updates is notify, node-only, security-packages or all".into()),
+        },
+        _ => return Err(format!("{key:?} isn't a setting the editor writes")),
+    };
+    let t = write(key, &sec, "\n");
+    match key { "devices" => parse(&t).map(drop), "jobs" => parse_jobs(&t).map(drop), "screen" => parse_screen(&t).map(drop), "remote" => parse_remote(&t).map(drop), _ => Ok(()) }?;
+    Ok(sec)
+}
+fn write(key: &str, s: &Sec, nl: &str) -> String {
+    match s {
+        Sec::Absent => String::new(),
+        Sec::Word(w) => format!("{key}: {w}{nl}"),
+        Sec::Under(l) => std::iter::once(format!("{key}:")).chain(l.iter().flat_map(|(_, l)| l.iter().cloned())).map(|l| l + nl).collect(),
+    }
+}
+/// Where a setting is in the editor's JSON.
+fn field(key: &str) -> &str { match key { "h264" => "h264_local_only", "commands" => "commands_signed", k => k } }
+
+/// `key` changed from `was` to `now` in the file's text. Comments stay where they are, and so does every setting in the
+/// section that didn't change. `broken`: the section has a mistake, so all of its settings are written anew.
+fn put(text: &str, key: &str, was: &Sec, now: &Sec, broken: bool) -> String {
+    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let heads: Vec<usize> = (0..lines.len()).filter(|i| top_key(lines[*i]) == Some(key)).collect();
+    let Some(&head) = heads.first() else {
+        let mut out = text.to_string();
+        if !out.is_empty() && !out.ends_with('\n') { out.push_str(nl); }
+        if !out.is_empty() && !matches!(now, Sec::Word(_)) { out.push_str(nl); }
+        return out + &write(key, now, nl);
+    };
+    // Setting by setting only in one sound section that stays one.
+    let each = match (was, now) { (Sec::Under(a), Sec::Under(b)) if !broken && heads.len() == 1 => Some((a, b)), _ => None };
+    let (mut out, mut at, mut cur) = (String::new(), "", String::new());
+    let mut placed: Vec<&str> = Vec::new();
+    let mut end = 0; // where a setting that had no line goes: after the section's last one
+    for (i, l) in lines.iter().enumerate() {
+        // A last line without its line break gets one, since something may follow it now.
+        let whole = |l: &str| if l.ends_with('\n') { l.to_string() } else { format!("{l}{nl}") };
+        if let Some(k) = top_key(l) {
+            at = k;
+            if k != key { out.push_str(l); continue; }
+            if i == head { out.push_str(&if each.is_some() { whole(l) } else { write(key, now, nl) }); end = out.len(); }
+            continue;
+        }
+        let (true, Some(t)) = (at == key, said(l)) else { out.push_str(l); continue };
+        let Some((a, b)) = each else { continue };
+        let first = !t.trim().starts_with('-');
+        if first { cur = t.trim().split(':').next().unwrap_or("").trim().to_string(); }
+        let find = |s: &'_ Vec<(&'static str, Vec<String>)>| s.iter().find(|x| x.0 == cur).cloned();
+        let (old, new) = (find(a), find(b));
+        if old == new { out.push_str(&whole(l)); end = out.len(); if let Some(n) = new { placed.push(n.0); } continue; }
+        if let Some(n) = new.filter(|n| !placed.contains(&n.0)) { for x in &n.1 { out.push_str(x); out.push_str(nl); } placed.push(n.0); end = out.len(); }
+    }
+    if let Some((a, b)) = each {
+        let more: String = b.iter().filter(|n| !placed.contains(&n.0) && !a.contains(n)).flat_map(|n| n.1.iter()).map(|x| format!("{x}{nl}")).collect();
+        out.insert_str(end, &more);
+    }
+    out
+}
+
+/// The whole new text for a draft. Only the settings that changed are written (and those with a mistake, as what the
+/// node made of them); a setting the draft leaves out isn't touched, nor a field of a section: it keeps the file's own
+/// value. The result must read back, by the node's own
+/// parsers, as exactly the draft, with everything else as it was.
+/// A draft's fields over the section as the file has it now.
+fn over(now: &Value, d: &Value) -> Value {
+    match (now, d) { (Value::Object(a), Value::Object(b)) => Value::Object(a.iter().chain(b).map(|(k, v)| (k.clone(), v.clone())).collect()), _ => d.clone() }
+}
+pub fn compose(old: &str, draft: &Value) -> Result<String, String> {
+    let d = draft.as_object().ok_or("the draft is an object")?;
+    if let Some(k) = d.keys().find(|k| !EDITED.iter().any(|e| field(e) == k.as_str())) { return Err(format!("{k:?} isn't a setting the editor writes")); }
+    let now = editor_from(old, true, None);
+    let wrong = |v: &Value, key: &str| match key { "h264" | "updates" => v[format!("{key}_problem")].is_string(), "commands" => false, k => v[k]["problem"].is_string() };
+    let mut out = old.to_string();
+    let mut want = Vec::new();
+    for key in EDITED {
+        let was = section(key, &now[field(key)])?;
+        let new = match d.get(field(key)) { Some(v) => section(key, &over(&now[field(key)], v))?, None => { want.push((key, was, wrong(&now, key))); continue } };
+        let broken = wrong(&now, key);
+        if was != new || broken { out = put(&out, key, &was, &new, broken); }
+        want.push((key, new, false));
+    }
+    if out.len() > MAX_TEXT { return Err("the ceiling would be larger than 64 KiB".into()); }
+    let back = editor_from(&out, true, None);
+    for (key, sec, left) in &want {
+        if wrong(&back, key) != *left || section(key, &back[field(key)])? != *sec { return Err(format!("another line of the file changes {key}: fix the file by hand")); }
+    }
+    let kept = |t: &str| { let mut mine = false; t.lines().filter(|l| { if let Some(k) = top_key(l) { mine = EDITED.contains(&k); } !mine && said(l).is_some() }).map(String::from).collect::<Vec<_>>() };
+    if kept(old) != kept(&out) || parse_supervised(old) != parse_supervised(&out) || parse_network(old) != parse_network(&out) || crate::viewer::parse_rule(old) != crate::viewer::parse_rule(&out) {
+        return Err("this would change a line the editor doesn't write: fix the file by hand".into());
+    }
+    Ok(out)
+}
+
+/// A draft, ready for an administrator to install: the new text, its exact bytes (in the file's own encoding) with their
+/// SHA-256, and the SHA-256 of the file it was made from ("" when there's none), so neither can change on the way.
+/// `from` is the SHA-256 of the file the person was looking at (`editor`): a draft made from an older one is refused, or it
+/// could put an older, wider limit back.
+fn made_from(d: &Value, old: Option<&[u8]>) -> Result<(String, Value), String> {
+    let mut d = d.clone();
+    let from = d.as_object_mut().and_then(|o| o.remove("from")).and_then(|f| f.as_str().map(String::from)).ok_or("the draft doesn't say which file it was made from (from: the sha256 of ceiling show --json)")?;
+    if from == old.map(hash).unwrap_or_default() { Ok((from, d)) } else { Err(CHANGED.into()) }
+}
+fn draft(d: &Value) -> Result<Value, String> {
+    let p = path();
+    let old = bytes_now(&p)?;
+    let (was, d) = made_from(d, old.as_deref())?;
+    // Saving makes the whole file root's. One that somebody else may have written must not become trusted that way.
+    if old.is_some() { trusted(&p).map_err(|why| format!("{why}. Check what it says first"))?; }
+    let old = old.unwrap_or_default();
+    let before = decode(old.clone()).map_err(|e| format!("can't read {}: {e}", p.display()))?;
+    let text = compose(&before, &d)?;
+    let bytes = if text == before { old } else { encode(&text, &old) };
+    if decode(bytes.clone()).ok().as_deref() != Some(text.as_str()) { return Err("the new file didn't read back".into()); }
+    Ok(json!({ "text": text, "bytes": padded(&bytes), "sha256": hash(&bytes), "was": was, "changed": text != before }))
+}
+
+const CHANGED: &str = "the limits changed since they were read here";
+/// For root's `/usr/bin/base64 -D`: the standard alphabet, padded (without padding it drops the last bytes).
+fn padded(b: &[u8]) -> String { base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b) }
+
+/// `pavilion-node ceiling show [--json] | draft '<json>'`. Neither writes the file: it is root's (the monitor saves a
+/// draft through macOS's administrator prompt).
+pub fn cli(args: &[String]) -> anyhow::Result<()> {
+    match args.first().map(String::as_str) {
+        Some("show") | None => {
+            let v = editor();
+            if args.iter().any(|a| a == "--json") { println!("{v}"); } else { println!("{}", serde_json::to_string_pretty(&v)?); }
+            Ok(())
+        }
+        Some("draft") if args.len() == 2 => {
+            if args[1].len() > MAX_TEXT { anyhow::bail!("the draft is larger than 64 KiB"); }
+            println!("{}", draft(&serde_json::from_str(&args[1])?).map_err(|e| anyhow::anyhow!(e))?);
+            Ok(())
+        }
+        _ => anyhow::bail!("usage: pavilion-node ceiling show [--json] | draft '<json>' | jobs … | network … | remote … | unsupervised"),
+    }
 }
 
 /// Minutes after midnight, this computer's local time.
@@ -795,6 +1116,11 @@ pub fn local_tz() -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_limits_bytes_are_what_macos_base64_reads() {
+        assert_eq!(padded(b"jobs: none\n"), "am9iczogbm9uZQo=");
+        assert_eq!(padded(&[0xff, 0xfe, 0xfb]), "//77"); // a UTF-16 file's first bytes, never `_` or `-`
+    }
     #[test]
     fn remote_auto_approval_is_set_only_here_and_only_for_an_unattended_machine() {
         let r = parse_remote("remote:\n  unattended: on\n  auto_approve: 15m\n  media_on_host: on\n  auto_approve_media_on_host: 2h\n").unwrap();
@@ -946,9 +1272,53 @@ mod tests {
         assert!(d.allows_image("docker.io/library/alpine:3.22").is_ok());
         assert!(d.allows_image("--privileged").unwrap_err().contains("isn't an image name"));
         assert_eq!(d.allows_image("").unwrap_err(), "the job names no image");
-        assert_eq!(d.describe(), "job kinds: all · images: any, if the name is sane");
-        // An empty section limits nothing.
-        assert_eq!(parse_jobs("jobs:\n").unwrap(), Some(Jobs::default()));
+        assert_eq!(d.describe(), "job kinds: all · images: any (the ceiling says images: any)");
+        // An empty section changes nothing.
+        assert_eq!(parse_jobs("jobs:\n").unwrap(), Some(Jobs::node_default()));
+    }
+
+    /// 7 Dec 2026: `jobs:` with only `kinds:` (what `pavilion-node ceiling jobs` prints) let any image run.
+    #[test]
+    fn a_jobs_section_never_allows_more_images_than_none() {
+        let own = Jobs::node_default().images;
+        for t in ["jobs:\n", "jobs:\n  kinds: command, agent, media\n", "devices: none\njobs:\n  kinds: host\nscreen:\n  watch: on\n", &jobs_lines(&[]).unwrap(), &jobs_lines(&["host".into()]).unwrap()] {
+            let j = jobs_from(Path::new("/c"), t, Ok(())).unwrap();
+            assert_eq!(j.images, own, "{t}");
+            assert!(j.allows_image("evil/miner:latest").is_err() && j.allows_image("pavilion-dev:4").is_ok(), "{t}");
+            assert!(j.describe().contains("images: only the"), "{}", j.describe());
+        }
+        // Any image: only in so many words, and only alone.
+        for t in ["jobs:\n  images: any\n", "jobs:\n  kinds: command\n  images:\n    - any\n"] {
+            let j = jobs_from(Path::new("/c"), t, Ok(())).unwrap();
+            assert!(j.images.is_none() && j.allows_image("acme/tool:1").is_ok() && j.allows_image("--privileged").is_err(), "{t}");
+            assert!(j.describe().ends_with("images: any (the ceiling says images: any)"));
+        }
+        for t in ["jobs:\n  images: any, pavilion-dev:4\n", "jobs:\n  images:\n    - pavilion-dev:4\n    - any\n"] { assert!(parse_jobs(t).unwrap_err().contains("stands alone"), "{t}"); }
+        assert!(parse_jobs("jobs:\n  kinds: any\n").is_err() && parse_jobs("images: any\n").is_err());
+        // Nothing listed stays nothing.
+        assert_eq!(parse_jobs("jobs:\n  images:\n").unwrap().unwrap().images, Some(BTreeSet::new()));
+    }
+
+    /// The same question for every other section: one line in it switches on that line's own thing and nothing else.
+    #[test]
+    fn one_line_in_a_section_loosens_nothing_else() {
+        let all_day = |t: &str| parse(t).unwrap();
+        // devices: a capability alone lets no agent ask, an agent alone has no capability, and neither answers by itself.
+        assert!(all_day("devices:\n  capabilities: camera\n").allows("camera_snapshot", "agt_a", 0).is_err());
+        assert!(all_day("devices:\n  agents: agt_a\n").allows("camera_snapshot", "agt_a", 0).is_err());
+        assert!(all_day("devices:\n  capabilities: camera\n  agents: agt_a\n").unattended.is_empty());
+        assert_eq!(parse_screen("screen:\n  watch: on\n"), Ok(Screen { watch: true, ..Screen::default() }));
+        assert_eq!(parse_screen("screen:\n"), Ok(Screen::default()));
+        assert_eq!(parse_remote("remote:\n  unattended: on\n"), Ok(Remote { unattended: true, ..Remote::default() }));
+        assert_eq!(parse_remote("remote:\n  media_on_host: on\n"), Ok(Remote { media_on_host: true, ..Remote::default() }));
+        let n = parse_network("network:\n  private:\n    - git.corp.example:443\n").unwrap();
+        assert!(!n.relay_from_cloud && n.proxy.is_none() && n.extra_ca.is_none());
+        assert_eq!(parse_network("network:\n  relay_from_cloud: on\n").unwrap().private, vec![]);
+        // None of them says anything about jobs, the node's updates, H.264 or sharing the machine.
+        for t in ["devices:\n  capabilities: camera\n", "screen:\n  watch: on\n", "remote:\n  unattended: on\n", "network:\n  relay_from_cloud: on\n", "h264: remote\n", "commands: signed\n", "updates: all\n"] {
+            assert_eq!(jobs_from(Path::new("/c"), t, Ok(())).unwrap(), Jobs::node_default(), "{t}");
+            assert!(parse_supervised(t), "{t}");
+        }
     }
 
     #[test]
@@ -1180,5 +1550,131 @@ mod tests {
     fn odd_durations_are_refused_and_never_panic() {
         for bad in ["", "m", "é", "5é", "15", "99999999999999999999h", "18446744073709551615h", "-5m", "1m"] { assert!(parse_duration(bad).is_err(), "{bad}"); }
         assert_eq!((parse_duration("15m"), parse_duration("2h")), (Ok(900), Ok(7200)));
+    }
+
+    /// The editor's own view of a file, as the page sends it back.
+    fn page(text: &str) -> Value {
+        let e = editor_from(text, true, None);
+        let mut d = json!({});
+        for k in EDITED { d[field(k)] = e[field(k)].clone(); }
+        d
+    }
+
+    #[test]
+    fn the_editor_changes_only_what_was_changed() {
+        let example = include_str!("../macos/ceiling.example");
+        assert_eq!(compose(example, &page(example)).unwrap(), example, "nothing changed, not a byte");
+        let mine = format!("{example}supervised: no\nscreens: signed   # mine\nnetwork:\n  private:\n    - git.corp.example:443\n  relay_from_cloud: off\nlater_thing:\n  x: 1\n");
+        let mut d = page(&mine);
+        d["devices"]["quiet"] = json!("22:00-07:00");
+        assert_eq!(compose(&mine, &d).unwrap(), mine.replace("  quiet: 23:00-07:00\n", "  quiet: 22:00-07:00\n"), "one line");
+        d["devices"]["quiet"] = Value::Null;
+        d["devices"]["unattended"] = json!(["look"]);
+        let out = compose(&mine, &d).unwrap();
+        assert!(!out.contains("\n  quiet:") && out.contains("\n  unattended: look\n") && out.contains("  # No requests during these hours"));
+        // Every setting at once; the lines the editor doesn't know stay, in their order, and read the same.
+        d["devices"] = json!({ "capabilities": ["lan", "camera", "lan"], "agents": ["agt_b", "agt_a"], "quiet": "", "unattended": ["look"] });
+        d["jobs"] = json!({ "limit": true, "kinds": ["media", "command"], "images": ["pavilion-dev:3"] });
+        d["screen"] = json!({ "watch": true, "control": "without-asking" });
+        d["remote"] = json!({ "unattended": true, "auto_approve": "15m", "media_on_host": true, "auto_approve_media_on_host": "2h" });
+        (d["h264_local_only"], d["updates"], d["commands_signed"]) = (json!(true), json!("node-only"), json!(true));
+        let out = compose(&mine, &d).unwrap();
+        for l in mine.lines().filter(|l| l.starts_with('#') || l.trim_start().starts_with('#')) { assert!(out.contains(l), "{l}"); }
+        assert!(out.contains("supervised: no\nscreens: signed   # mine\nnetwork:\n  private:\n    - git.corp.example:443\n  relay_from_cloud: off\nlater_thing:\n  x: 1\n"));
+        assert_eq!(compose(&out, &page(&out)).unwrap(), out);
+        assert_eq!(parse(&out).unwrap().agents.len(), 2);
+        assert!(parse_screen(&out).unwrap().without_asking && parse_remote(&out).unwrap().media_after_s == Some(7200));
+        // And back: the settings go, the rest is still there.
+        let off = json!({ "devices": { "capabilities": [], "agents": [], "quiet": null, "unattended": [] }, "screen": { "watch": false, "control": "off" }, "h264_local_only": false });
+        let back = compose(&out, &off).unwrap();
+        assert!(back.contains("\ndevices: none\n") && !back.contains("\nscreen:") && !back.contains("\nh264:") && back.contains("\nsupervised: no\n") && back.contains("\nupdates: node-only\n"));
+        // A file that isn't there yet says only what was chosen.
+        assert_eq!(compose("", &page("")).unwrap(), "");
+        assert_eq!(compose("", &json!({ "commands_signed": true })).unwrap(), "commands: signed\n");
+    }
+
+    #[test]
+    fn a_field_left_out_or_empty_never_lifts_a_limit() {
+        let t = "jobs:\n  kinds: command, agent   # two\n  # ours\n  images:\n    - pavilion-dev:3\n    # later\n    - pavilion-dev:4\ncommands: signed\n";
+        for d in [json!({ "jobs": null }), json!({ "commands_signed": null }),
+            json!({ "jobs": { "limit": true, "kinds": null, "images": null } }), json!({ "jobs": { "limit": true, "kinds": "", "images": "" } }), json!({ "supervised": false }), json!({ "network": {} }), json!({ "jobs": { "limit": true, "kinds": ["command"], "images": ["any"] } })] {
+            assert!(compose(t, &d).is_err(), "{d}");
+        }
+        assert_eq!(compose(t, &json!({})).unwrap(), t);
+        // A field left out is the file's own, never a default.
+        assert_eq!(compose(t, &json!({ "jobs": {} })).unwrap(), t);
+        assert_eq!(compose(t, &json!({ "jobs": { "kinds": ["agent"] } })).unwrap(), t.replace("  kinds: command, agent   # two\n", "  kinds: agent\n"));
+        let home = "devices:\n  capabilities: lan, ble\n  agents: [a]\n  quiet: 23:00-07:00\n";
+        assert_eq!(compose(home, &json!({ "devices": { "capabilities": ["lan"] } })).unwrap(), home.replace("lan, ble", "lan"));
+        // Changing the kinds leaves the images' own lines alone, and the other way round.
+        let mut d = page(t);
+        d["jobs"]["kinds"] = json!(["agent"]);
+        assert_eq!(compose(t, &d).unwrap(), t.replace("  kinds: command, agent   # two\n", "  kinds: agent\n"));
+        let mut d = page(t);
+        d["jobs"]["images"] = json!([]);
+        let out = compose(t, &d).unwrap();
+        assert_eq!(parse_jobs(&out).unwrap().unwrap().images, Some(BTreeSet::new()), "an empty list is none, not any: {out}");
+        assert!(out.contains("  kinds: command, agent   # two\n  # ours\n"));
+        d["jobs"]["kinds"] = json!([]);
+        assert!(compose(t, &d).unwrap().starts_with("jobs: none\n"));
+        // `images: any` and a list that happens to be the node's own stay what they were when the kinds change.
+        for images in ["  images: any\n".to_string(), format!("  images: {}\n", Jobs::node_default().images.unwrap().into_iter().collect::<Vec<_>>().join(", "))] {
+            let t = format!("jobs:\n  kinds: command\n{images}");
+            let mut d = page(&t);
+            d["jobs"]["kinds"] = json!(["agent"]);
+            assert_eq!(compose(&t, &d).unwrap(), format!("jobs:\n  kinds: agent\n{images}"));
+        }
+        // A jobs: section with a mistake runs nothing; saving something else keeps it that way.
+        let bad = "jobs:\n  kinds: comand\nupdates: all\n";
+        assert_eq!(compose(bad, &json!({ "updates": "notify" })).unwrap(), "jobs:\n  kinds: comand\n");
+        assert_eq!(compose(bad, &page(bad)).unwrap(), "jobs: none\nupdates: all\n");
+    }
+
+    #[test]
+    fn a_draft_from_an_older_file_is_refused() {
+        let (old, new) = (b"updates: all\n".as_slice(), b"updates: none\n".as_slice());
+        let d = json!({ "from": hash(old), "commands_signed": true });
+        assert_eq!(made_from(&d, Some(old)).unwrap(), (hash(old), json!({ "commands_signed": true })));
+        for now in [Some(new), None] { assert_eq!(made_from(&d, now).unwrap_err(), CHANGED); }
+        assert!(made_from(&json!({ "from": "" }), None).is_ok());
+        assert_eq!(made_from(&json!({ "from": "" }), Some(new)).unwrap_err(), CHANGED, "a file that wasn't there");
+        for d in [json!({}), json!({ "from": null })] { assert!(made_from(&d, None).is_err(), "a draft that doesn't say"); }
+    }
+
+    #[test]
+    fn a_draft_can_never_sneak_in_a_line_or_a_mistake() {
+        let with = |k: &str, f: &str, v: Value| { let mut d = page(""); d["devices"]["capabilities"] = json!(["lan"]); if f.is_empty() { d[k] = v } else { d[k][f] = v } d };
+        for (d, why) in [
+            (with("devices", "quiet", json!("22:00-07:00\nupdates: all")), "a line break in a value"),
+            (with("devices", "agents", json!(["agt_a\nscreen:"])), "a line break in a list"),
+            (with("devices", "agents", json!(["agt_a, agt_b"])), "two names in one"),
+            (with("devices", "agents", json!(["agt_a #x"])), "a comment in a name"),
+            (with("devices", "capabilities", json!(["lan", "laser"])), "a capability that doesn't exist"),
+            (with("devices", "unattended", json!(["capture"])), "captures never go unattended"),
+            (with("devices", "quiet", json!("25:00-07:00")), "a time that isn't one"),
+            (with("jobs", "", json!({ "limit": true, "kinds": ["shell"], "images": "node" })), "a job kind that doesn't exist"),
+            (with("jobs", "", json!({ "limit": true, "kinds": "default", "images": ["Bad Image"] })), "an image name that isn't one"),
+            (with("screen", "", json!({ "watch": false, "control": "on" })), "control without watch"),
+            (with("remote", "auto_approve", json!("15m")), "auto-approval on a machine someone operates"),
+            (with("updates", "", json!("everything")), "an update level that doesn't exist"),
+        ] { assert!(compose("", &d).is_err(), "refused: {why}"); }
+        // A stray line that breaks a section the draft changes: said, not papered over.
+        assert!(compose("kinds: command\n", &page("kinds: command\n")).unwrap_err().contains("by hand"));
+        assert_eq!(compose("devices:\n  capabilities: lan\ndevices: none\n", &json!({ "devices": page("devices:\n  capabilities: ble\n  agents: [a]\n")["devices"] })).unwrap(), "devices:\n  capabilities: ble\n  agents: [a]\n");
+    }
+
+    #[test]
+    fn a_windows_editors_file_keeps_its_encoding_and_line_ends() {
+        let t = "supervised: no\r\njobs:\r\n  kinds: command\r\n# é\r\nupdates: all";
+        let mut d = page(t);
+        d["jobs"]["kinds"] = json!(["agent"]);
+        (d["updates"], d["commands_signed"]) = (json!("notify"), json!(true));
+        let out = compose(t, &d).unwrap();
+        assert_eq!(out, "supervised: no\r\njobs:\r\n  kinds: agent\r\n# é\r\ncommands: signed\r\n");
+        for mark in [&[][..], &[0xEF, 0xBB, 0xBF], &[0xFF, 0xFE], &[0xFE, 0xFF]] {
+            let b = encode(&out, mark);
+            assert!(b.starts_with(mark));
+            assert_eq!(decode(b).unwrap(), out);
+        }
     }
 }

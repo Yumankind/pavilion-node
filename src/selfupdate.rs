@@ -239,13 +239,14 @@ pub fn status() -> Value {
     s["on"] = json!(l >= Level::NodeOnly && platform().is_some());
     if let Some(p) = problem { s["problem"] = json!(p); }
     crate::rollback::status_fields(&mut s);
+    if let Some(p) = crate::packages::status(l) { s["packages"] = p; }
     s
 }
 
 /// How many jobs the link runs now (link.rs sets it every 2 seconds): an update waits for none.
 static JOBS: AtomicUsize = AtomicUsize::new(0);
 pub fn set_jobs(n: usize) { JOBS.store(n, Ordering::Relaxed); }
-fn idle() -> bool { JOBS.load(Ordering::Relaxed) == 0 && crate::roles::memory_mib() == 0 && !crate::media::busy()
+fn idle() -> bool { !crate::packages::busy() && JOBS.load(Ordering::Relaxed) == 0 && crate::roles::memory_mib() == 0 && !crate::media::busy()
     && crate::live_agent::memory_mib() == 0 && crate::relay::global().running() == 0 }
 /// Waits until nothing runs here, 24 hours at most, or until `until` (Unix seconds). Says whether that came.
 async fn wait_idle(until: u64, every: Duration) -> bool {
@@ -546,7 +547,7 @@ async fn look(apply: bool) {
         Ok(bin) => {
             // A job that started while the files were swapped (a few seconds) finishes first.
             if !wait_idle(u64::MAX, Duration::from_secs(2)).await { eprintln!("update: still busy a day after the new version was put in place; starting it now"); }
-            crate::media::kill_running(); let _ = crate::sandbox::sweep().await; restart(&bin) }
+            crate::media::kill_running(); crate::cut::save_before_stop().await; let _ = crate::sandbox::sweep().await; restart(&bin) }
         Err(e) => { eprintln!("update: {e}"); set_status(json!({ "current": version_text(current()), "latest": version_text(r.version), "checked_at": now_s(), "error": e })); }
     }
 }
@@ -579,11 +580,13 @@ pub async fn run_loop() {
     loop { look(true).await; tokio::time::sleep(Duration::from_secs(86_400)).await; }
 }
 
-/// `pavilion-node update [--check]`: the person at the machine. Checks, and without --check installs (whatever the
+/// `pavilion-node update [--check]` (and `update helper`, packages.rs): the person at the machine. Checks, and without --check installs (whatever the
 /// ceiling's level: they are here). The running service keeps the old version until it starts again.
 pub async fn cli(args: &[String]) -> anyhow::Result<()> {
+    if args.first().map(String::as_str) == Some("helper") { return crate::packages::helper_cli(); }
     let (lvl, problem) = level();
     println!("pavilion-node {} · updates: {}{}", env!("CARGO_PKG_VERSION"), lvl.word(), problem.map(|p| format!(" ({p})")).unwrap_or_default());
+    if let Some(p) = crate::packages::status(lvl) { println!("{}", crate::packages::line(&p)); }
     let r = match check().await.map_err(|e| anyhow::anyhow!(e))? {
         None => {
             let s = status();

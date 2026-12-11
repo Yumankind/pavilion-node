@@ -149,6 +149,7 @@ pub fn level(s: &Sample, l: &Limits, swap_growth_mib_per_min: f64) -> (Level, St
 
 /// Whether a new job fits: level green, its memory within the VM budget next to what's running, its disk above the floor.
 pub fn admit(s: &Sample, l: &Limits, lvl: Level, running_mib: u64, job_mem_mib: u64, job_disk_mib: u64) -> Result<(), String> {
+    if crate::packages::busy() { return Err("this computer is installing its package updates; new jobs wait until that is done".into()); }
     if lvl != Level::Green { return Err(format!("this machine is at {lvl:?}; it takes no new jobs until it's green")); }
     let budget = l.vm_budget_mib(s);
     if running_mib + job_mem_mib > budget { return Err(format!("no memory: {running_mib} MiB running + {job_mem_mib} MiB asked > {budget} MiB budget")); }
