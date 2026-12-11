@@ -113,7 +113,7 @@ mod tests {
         assert!(k.verifying_key().verify(msg.as_bytes(), &sig).is_ok());
         assert!(!signed_headers(&k, "gate.example", "POST", "/x", body).iter().any(|(k, _)| *k == CONTENT_SHA256)); // other calls: as before
     }
-    /// gate/test/fixtures/machine-egress-signed.json: what this node sends, which the Gate's machine-call.ts must accept
+    /// node/test/machine-egress-signed.json: what this node sends, which the Gate's machine-call.ts must accept
     /// (gate/test/machine-call.test.ts). PAVILION_FIXTURE_UPDATE=1 writes it again.
     #[test]
     fn egress_headers_match_the_gate_fixture() {
@@ -123,7 +123,7 @@ mod tests {
         h.push((CONTENT_SHA256, b64(&sha256(body.as_bytes()))));
         let headers: serde_json::Map<String, serde_json::Value> = h.iter().map(|(k, v)| (k.to_string(), serde_json::Value::String(v.clone()))).collect();
         let want = serde_json::json!({ "publicKey": b64(k.verifying_key().as_bytes()), "host": host, "method": method, "path": path, "body": body, "headers": headers });
-        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../gate/test/fixtures/machine-egress-signed.json");
+        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test/machine-egress-signed.json");
         if std::env::var("PAVILION_FIXTURE_UPDATE").is_ok() { std::fs::write(&file, serde_json::to_string_pretty(&want).unwrap() + "\n").unwrap(); }
         let have: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).expect("the fixture")).unwrap();
         assert_eq!(have, want);

@@ -7,7 +7,7 @@
 //!   command's output, a file's lines), with a plain line when something was taken out.
 //!
 //! The rules are the Gate's, to the character: the Unicode sets are the Gate's own regular expressions written out
-//! (visible_tables.rs) and the test runs the Gate's own results (gate/test/fixtures/visible-vectors.json). Tag
+//! (visible_tables.rs) and the test runs the Gate's own results (node/test/visible-vectors.json). Tag
 //! characters (ASCII smuggling), bidi embeddings, overrides and isolates, zero-width characters, variation selectors
 //! that aren't an emoji's, the other controls and the rest of Default_Ignorable go; an emoji's ZWJ and VS16, a ZWNJ or
 //! ZWJ inside Persian, Hindi and the other joining scripts, the England, Scotland and Wales flags, LRM, RLM, ALM, tab,
@@ -253,12 +253,12 @@ mod tests {
 
     fn tags(s: &str) -> String { s.chars().map(|c| char::from_u32(0xE0000 + c as u32).unwrap()).collect() }
 
-    /// What the Gate does to each text (gate/test/fixtures/visible-vectors.json, written by the Gate's own code).
+    /// What the Gate does to each text (node/test/visible-vectors.json, written by the Gate's own code).
     #[test]
     fn the_gates_own_results() {
         #[derive(serde::Deserialize)]
         struct V { #[serde(rename = "in")] input: String, out: String, removed: usize }
-        let all: Vec<V> = serde_json::from_str(include_str!("../../gate/test/fixtures/visible-vectors.json")).unwrap();
+        let all: Vec<V> = serde_json::from_str(include_str!("../test/visible-vectors.json")).unwrap();
         assert!(all.len() > 1000);
         let wrong: Vec<String> = all.iter().filter(|v| visible(&v.input) != (v.out.clone(), v.removed))
             .map(|v| format!("{:?}: {:?} (the Gate: {:?}, {})", v.input, visible(&v.input), v.out, v.removed)).take(10).collect();
@@ -310,12 +310,12 @@ mod tests {
         assert_eq!(clean_request(&mut json!([deep])), Err(TOO_DEEP.to_string()), "too deep: refused");
     }
 
-    /// What the Gate does to whole requests (gate/test/fixtures/visible-requests.json, cleanJsonBytes): the same here.
+    /// What the Gate does to whole requests (node/test/visible-requests.json, cleanJsonBytes): the same here.
     #[test]
     fn the_gates_own_requests() {
         #[derive(serde::Deserialize)]
         struct V { #[serde(rename = "in")] input: String, out: Option<String>, removed: usize }
-        let all: Vec<V> = serde_json::from_str(include_str!("../../gate/test/fixtures/visible-requests.json")).unwrap();
+        let all: Vec<V> = serde_json::from_str(include_str!("../test/visible-requests.json")).unwrap();
         assert!(all.len() >= 13);
         for (k, v) in all.iter().enumerate() {
             let got = read_request(v.input.as_bytes()).and_then(|mut x| clean_request(&mut x).map(|n| (x, n)));

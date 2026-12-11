@@ -1,0 +1,14 @@
+{
+  "body": "{\"messages\":[{\"role\":\"user\",\"content\":\"hi 󠁁\"}]}",
+  "headers": {
+    "x-pavilion-content-sha256": "Y3Wjaj7Eqe51hXQlGyHl42nXau_Qjfnyz3RzTKm018g",
+    "x-pavilion-key": "OF99hXnJqno0cwg6tPNzXo",
+    "x-pavilion-nonce": "bm9uY2Utbm9uY2Utbm9uY2Ut",
+    "x-pavilion-signature": "d9LVCcUgmm5N7jj5rvGevkouZ_KyCQ1gDkgqPzu7QutVKuEAv8LpEEjM2HV5u68qHS5U61v0q8IbQxOV1HbsDg",
+    "x-pavilion-time": "1800000000"
+  },
+  "host": "gate.example:8443",
+  "method": "POST",
+  "path": "/p/acme/node/egress/grt_aaaaaaaaaaaaaaaaaaaaaaaa/api.anthropic.com/v1/messages?beta=true",
+  "publicKey": "GX9rI-FshTLGq8g4-s1ep4m-DHaykgM0A5v6iz02jWE"
+}

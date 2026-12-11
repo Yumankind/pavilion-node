@@ -6,10 +6,12 @@
 # (src/live_agent.rs tests: header {"alg":"HS256"}, payload {"video":{}}), and those tests' room name lv_0123456789abcdef0123.
 # And the call-room vectors (11 Dec 2026): made by gate/test/live-room-vectors.test.ts from Ed25519 seeds 11…11 and 22…22
 # and the LiveKit key APItest / a-test-secret, so its tokens and signatures protect nothing.
+# And the signed-egress fixture: headers signed by the test key of 32 bytes 42 (src/signing.rs); x-pavilion-key is its
+# public half.
 [extend]
 useDefault = true
 
 [allowlist]
 description = "test fixtures"
-paths = ['''src/devices/standards/testdata/cast-key\.pem''', '''test/iot-vectors\.json''', '''test/live-room-vectors\.json''']
+paths = ['''src/devices/standards/testdata/cast-key\.pem''', '''test/iot-vectors\.json''', '''test/live-room-vectors\.json''', '''test/machine-egress-signed\.json''']
 regexes = ['''^lv_0123456789abcdef0123$''', '''sk-proj-SECRETSECRETSECRET123''', '''eyJhbGciOiJIUzI1NiJ9\.eyJ2aWRlbyI6e319\.c2ln''']
