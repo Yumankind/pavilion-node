@@ -699,10 +699,9 @@ async fn handle_job(st: &mut State, ev: &Value, running: &Arc<Mutex<HashMap<Stri
     let memory_mib = cli_job.as_ref().map(|c| c.memory_mib).unwrap_or_else(|| agent.as_ref().map_or(env["memoryMiB"].as_u64().unwrap_or(1024), |a| a.memory_mib));
     // On a subscription, its login VM runs beside the job's (plan_box.rs).
     let login = crate::plan_box::memory_mib(agent.as_ref().and_then(|a| a.slot.as_deref()));
-    let s = guard::sample();
-    let used = (running.lock().await.values().map(|r| r.memory_mib).sum::<u64>() + sandbox::warm_idle_memory_mib().await + crate::roles::memory_mib()).max(sandbox::running_memory_mib().await);
     // A first pull unpacks the image; count 3 GiB of disk for it (we saw 2.2 GB for a 5 MB image).
-    if let Err(why) = guard::admit(&s, &guard::Limits::defaults(&s), level, used, memory_mib + login, 3 * 1024) {
+    let keep = match &agent { Some(a) => Some(crate::agent::warm_key(a)), None => env["warm"]["key"].as_str().map(String::from) };
+    if let Err(why) = admit_job(running, level, memory_mib + login, 3 * 1024, keep.as_deref()).await {
         report(&job, "refused", json!({ "note": why })); return;
     }
     let grants = crate::agent::grants_of(&env);
@@ -776,6 +775,26 @@ async fn handle_job(st: &mut State, ev: &Value, running: &Arc<Mutex<HashMap<Stri
 
 /// An `ios-build` (a fresh macOS VM) or an `ios-release` (signing and the upload, on this Mac outside any VM).
 #[allow(clippy::too_many_arguments)]
+/// Whether a new job fits. When only memory is short, idle warm sandboxes (kept for another task's next step) give theirs
+/// back first and it's asked again: 11 Dec 2026, an idle 4 GiB sandbox of a failed task turned a new job away, since only
+/// memory pressure freed them. `keep` is the warm sandbox this job would carry on in.
+async fn admit_job(running: &Arc<Mutex<HashMap<String, Running>>>, level: Level, need_mib: u64, disk_mib: u64, keep: Option<&str>) -> Result<(), String> {
+    let mut freed = false;
+    loop {
+        let s = guard::sample();
+        let used = (running.lock().await.values().map(|r| r.memory_mib).sum::<u64>() + sandbox::warm_idle_memory_mib().await + crate::roles::memory_mib()).max(sandbox::running_memory_mib().await);
+        match guard::admit(&s, &guard::Limits::defaults(&s), level, used, need_mib, disk_mib) {
+            Err(why) if !freed && why.starts_with("no memory") => {
+                let n = sandbox::reap_warm_for(keep).await;
+                if n == 0 { return Err(why); }
+                eprintln!("guard: removed {n} idle warm sandbox(es) to make room for a new job");
+                freed = true;
+            }
+            r => return r,
+        }
+    }
+}
+
 async fn handle_ios(st: &State, env: Value, job: &str, kind: &str, now: u64, running: &Arc<Mutex<HashMap<String, Running>>>, out: &mpsc::UnboundedSender<Value>, level: Level) {
     let report = |status: &str, extra: Value| {
         if status == "running" { crate::monitor::begin(kind, job, ""); } else { crate::monitor::end(kind, job, status, extra["note"].as_str().unwrap_or("")); }
@@ -797,9 +816,7 @@ async fn handle_ios(st: &State, env: Value, job: &str, kind: &str, now: u64, run
             if let Some(why) = mvm::why_not(&ms, mvm::helper().as_deref(), &imgs) { report("refused", json!({ "note": why })); return; }
             if let Some(why) = mvm::image_refusal(&ms, &imgs, &b.image) { report("refused", json!({ "note": why })); return; }
             if mvm::running() >= ms.max.min(mvm::LICENCE_MAX) { report("refused", json!({ "note": if ms.max >= 2 { "both macOS VMs on this Mac are busy" } else { "this Mac's macOS VM is busy" } })); return; }
-            let s = guard::sample();
-            let used = (running.lock().await.values().map(|r| r.memory_mib).sum::<u64>() + sandbox::warm_idle_memory_mib().await + crate::roles::memory_mib()).max(sandbox::running_memory_mib().await);
-            if let Err(why) = guard::admit(&s, &guard::Limits::defaults(&s), level, used, ms.memory_mib, 0) { report("refused", json!({ "note": why })); return; }
+            if let Err(why) = admit_job(running, level, ms.memory_mib, 0, None).await { report("refused", json!({ "note": why })); return; }
             begin(running, job.to_string(), Running { started_ms: now, memory_mib: ms.memory_mib }).await;
             report("running", json!({}));
             let (running, job, kind) = (running.clone(), job.to_string(), kind.to_string());
@@ -871,11 +888,9 @@ async fn handle_macos_command(st: &State, env: Value, agent: Option<crate::agent
             if let Some(why) = crate::agent::macos_refusal(a, &agents) { report("refused", json!({ "note": why })); return; }
         }
         if mvm::running() >= ms.max.min(mvm::LICENCE_MAX) { report("refused", json!({ "note": if ms.max >= 2 { "both macOS VMs on this Mac are busy" } else { "this Mac's macOS VM is busy" } })); return; }
-        let s = guard::sample();
         let login = crate::plan_box::memory_mib(agent.as_ref().and_then(|a| a.slot.as_deref()));
-        let used = (running.lock().await.values().map(|r| r.memory_mib).sum::<u64>() + sandbox::warm_idle_memory_mib().await + crate::roles::memory_mib()).max(sandbox::running_memory_mib().await);
         // The guard's large slot: the VM's whole memory, fixed when it starts. Disk is checked on the store's own drive.
-        if let Err(why) = guard::admit(&s, &guard::Limits::defaults(&s), level, used, ms.memory_mib + login, 0) { report("refused", json!({ "note": why })); return; }
+        if let Err(why) = admit_job(running, level, ms.memory_mib + login, 0, None).await { report("refused", json!({ "note": why })); return; }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
         let spec = sandbox::JobSpec { job: job.to_string(), project: env["project"].as_str().unwrap_or("default").into(), image: image.clone(), cmd: env["cmd"].as_str().unwrap_or_default().into(),
             cpus: ms.cpus, memory_mib: ms.memory_mib, timeout_s: env["timeoutS"].as_u64().unwrap_or(1800).clamp(5, 4 * 3600), grants: crate::agent::grants_of(&env), env: vec![], warm: None, slot: None, packages: vec![], rosetta: false, private: vec![] };
@@ -926,9 +941,7 @@ async fn handle_remote(st: &State, r: crate::remote::RemoteJob, askers: Vec<Stri
     if !exposure.open.is_empty() { report("refused", json!({ "note": format!("sandboxes on this machine can reach its own services ({}). Load the firewall rule: {}", exposure.open.join(", "), crate::platform::firewall_hint()) })); return; }
     if !exposure.checked { report("refused", json!({ "note": format!("couldn't check whether sandboxes can reach this machine's services: {}", exposure.error.clone().unwrap_or_else(|| "not checked yet".into())) })); return; }
     let login = crate::plan_box::memory_mib(r.slot.as_deref());
-    let s = guard::sample();
-    let used = (running.lock().await.values().map(|r| r.memory_mib).sum::<u64>() + sandbox::warm_idle_memory_mib().await + crate::roles::memory_mib()).max(sandbox::running_memory_mib().await);
-    if let Err(why) = guard::admit(&s, &guard::Limits::defaults(&s), level, used, r.memory_mib + login, 3 * 1024) { report("refused", json!({ "note": why })); return; }
+    if let Err(why) = admit_job(running, level, r.memory_mib + login, 3 * 1024, None).await { report("refused", json!({ "note": why })); return; }
     let slot = r.slot.clone();
     if let (Some(sl), Some(h)) = (&slot, harness) { if let Err(why) = crate::accounts::take(sl, job, h, &askers, &st.owner_key_id) { report("refused", json!({ "note": why })); return; } }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;

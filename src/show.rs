@@ -1,5 +1,5 @@
 //! Pictures an agent job shows with its result (11 Dec 2026): screenshots of what it built, a chart it drew. The job's
-//! prompt names the folder (gate/src/job-context.ts SHOW_DIR) on nodes that say `jobs:show`; when the job ends this
+//! prompt names the folder (gate/src/job-context.ts SHOW_DIR) on nodes that say `jobs:pictures`; when the job ends this
 //! node reads the pictures out of its sandbox and sends them, one signed request each, to
 //! `PUT /p/:pav/node/jobs/:job/shown?name=` (gate/src/index.ts), which keeps them as files of the task's project.
 //!
@@ -11,7 +11,7 @@ use std::{collections::HashSet, sync::{Mutex, OnceLock}, time::Duration};
 use base64::{engine::general_purpose::STANDARD, Engine};
 
 /// The folder in the sandbox (gate/src/job-context.ts SHOW_DIR).
-pub const DIR: &str = "/pavilion/show";
+pub const DIR: &str = "/tmp/pavilion-show";
 /// Up to this many pictures, each up to this size (gate/src/worker-loop.ts PROOF_MAX_BYTES, job-context.ts SHOWN_MAX).
 const MOST: usize = 12;
 const EACH: u64 = 5 * 1024 * 1024;
@@ -19,13 +19,13 @@ const EACH: u64 = 5 * 1024 * 1024;
 const WIRE: usize = 34_000_000;
 
 /// Before the job, in its sandbox (new or reused): the folder, empty, for whoever the agent runs as.
-const START: &str = r#"D=/pavilion/show
+const START: &str = r#"D=/tmp/pavilion-show
 rm -rf "$D" && mkdir -p "$D" && chmod 1777 "$D"
 "#;
 /// After the job: `F <name> <content>` in base64 for each picture, by name, `E` last. Regular files at the top of the
 /// folder only, never a link; named like a picture; up to 12, 5 MB each, 24 MB together.
 const COLLECT: &str = r#"export LC_ALL=C
-D=/pavilion/show
+D=/tmp/pavilion-show
 cd "$D" 2>/dev/null || { echo "E"; exit 0; }
 b() { base64 | tr -d '\n'; }
 n=0 sum=0
@@ -151,9 +151,9 @@ mod tests {
     }
     #[test]
     fn the_scripts_touch_only_the_folder() {
-        assert!(START.contains("D=/pavilion/show") && COLLECT.contains("D=/pavilion/show"));
+        assert!(START.contains("D=/tmp/pavilion-show") && COLLECT.contains("D=/tmp/pavilion-show"));
         assert!(COLLECT.contains("[ ! -L \"$f\" ]"), "never a link");
         assert!(COLLECT.contains("5242880") && COLLECT.contains("-lt 12"));
-        assert_eq!(DIR, "/pavilion/show");
+        assert_eq!(DIR, "/tmp/pavilion-show");
     }
 }

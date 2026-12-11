@@ -120,11 +120,14 @@ fn warm_boxes() -> &'static tokio::sync::Mutex<HashMap<String, WarmBox>> {
 pub async fn warm_keys() -> Vec<String> { let mut k: Vec<String> = warm_boxes().lock().await.keys().cloned().collect(); k.sort(); k.truncate(20); k }
 pub async fn warm_idle_memory_mib() -> u64 { warm_boxes().lock().await.values().filter(|b| !b.busy).map(|b| b.memory_mib).sum() }
 /// Removes warm sandboxes idle past their time, or every idle one when `all` (the guard needs memory back).
-pub async fn reap_warm(all: bool) -> usize {
+pub async fn reap_warm(all: bool) -> usize { reap_where(|_, b| all || b.last.elapsed() > b.keep).await }
+/// Removes every idle warm sandbox but `keep` (the one a new job would carry on in), so the job gets their memory.
+pub async fn reap_warm_for(keep: Option<&str>) -> usize { reap_where(|k, _| Some(k) != keep).await }
+async fn reap_where(take: impl Fn(&str, &WarmBox) -> bool) -> usize {
     let Ok(rt) = detect() else { return 0 };
     let gone: Vec<String> = {
         let mut m = warm_boxes().lock().await;
-        let keys: Vec<String> = m.iter().filter(|(_, b)| !b.busy && (all || b.last.elapsed() > b.keep)).map(|(k, _)| k.clone()).collect();
+        let keys: Vec<String> = m.iter().filter(|(k, b)| !b.busy && take(k.as_str(), b)).map(|(k, _)| k.clone()).collect();
         keys.iter().filter_map(|k| m.remove(k).map(|b| b.name)).collect()
     };
     for n in &gone { remove(&rt, n).await; }

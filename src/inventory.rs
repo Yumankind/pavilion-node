@@ -258,8 +258,8 @@ fn capabilities(gpus: &Value, tools: &Value, models: &Value, sandboxes: &Value, 
         c.push("agent-jobs:merge".into()); }
     // `jobs:keep`: the files of a job without a repository go back to the pavilion (keep.rs).
     if c.iter().any(|x| x.starts_with("sandbox:")) { c.push("jobs:keep".into()); }
-    // `jobs:show`: an agent job's pictures, saved in /pavilion/show, go with its result (show.rs).
-    if c.iter().any(|x| x.starts_with("sandbox:")) { c.push("jobs:show".into()); }
+    // `jobs:pictures`: an agent job's pictures, saved in /tmp/pavilion-show, go with its result (show.rs).
+    if c.iter().any(|x| x.starts_with("sandbox:")) { c.push("jobs:pictures".into()); }
     for h in agent_harnesses { c.push(format!("agent-jobs:{h}")); }
     c.sort(); c.dedup(); c
 }

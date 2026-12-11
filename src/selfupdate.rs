@@ -584,6 +584,11 @@ pub async fn run_loop() {
 /// ceiling's level: they are here). The running service keeps the old version until it starts again.
 pub async fn cli(args: &[String]) -> anyhow::Result<()> {
     if args.first().map(String::as_str) == Some("helper") { return crate::packages::helper_cli(); }
+    // Only `update` installs: anything else it doesn't know (`--help`, a typo) says so and changes nothing (11 Dec 2026:
+    // `update --help` installed 0.5.0).
+    if let Some(w) = args.iter().find(|a| a.as_str() != "--check") {
+        anyhow::bail!("pavilion-node update doesn't take {w:?}. `pavilion-node update --check` says whether a release is out; `pavilion-node update` installs it.");
+    }
     let (lvl, problem) = level();
     println!("pavilion-node {} · updates: {}{}", env!("CARGO_PKG_VERSION"), lvl.word(), problem.map(|p| format!(" ({p})")).unwrap_or_default());
     if let Some(p) = crate::packages::status(lvl) { println!("{}", crate::packages::line(&p)); }
