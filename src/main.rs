@@ -82,6 +82,7 @@ mod outbox;
 mod packages;
 mod plan_box;
 mod agent_image;
+mod job_sources;
 mod plan_usage;
 mod platform;
 mod project;

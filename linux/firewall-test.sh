@@ -59,6 +59,11 @@ say job 10.89.8.2 10.89.7.1 otherjob;     check "a job as another job" "$(heard 
 say own 10.88.0.2 10.88.0.1 mine;         check "your own container to this machine" "$(heard heard mine)" heard
 say own 10.88.0.2 192.0.2.9 mineout;      check "your own container to the LAN" "$(heard heard-lan mineout)" heard
 check "your own container to a service" "$(tcp own 10.88.0.1 8080)" open
+check "your own container to a broker port" "$(tcp own 10.88.0.1 47100)" shut
+check "a LAN computer to a broker port" "$(tcp lan 192.0.2.1 47100)" shut
+check "a LAN computer to another service" "$(tcp lan 192.0.2.1 8080)" open
+check "this machine to a broker port" "$(python3 /tmp/tcp.py 127.0.0.1 47100)" open
+check "this machine to a broker port on its own LAN address" "$(python3 /tmp/tcp.py 192.0.2.1 47100)" open
 say lan 192.0.2.9 192.0.2.1 lan;          check "a LAN computer to this machine" "$(heard heard lan)" heard
 kill $(jobs -p) 2>/dev/null || true
 exit $bad

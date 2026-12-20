@@ -1,16 +1,19 @@
 //! The media runner (docs/MEDIA.md, step 2): takes media jobs from the pavilion, one at a time (one GPU), and runs them
 //! on this machine's own models.
 //!
-//!   1. Ask: signed `POST /node/media/next` every few seconds while idle and the guard is below red.
+//!   1. Ask: signed `POST /node/media/next` while idle and the guard is below red: when the pavilion says there is work
+//!      (`media.wake` on the link) and once a minute besides; every few seconds with a pavilion that doesn't say.
 //!   2. Check: the model is in the catalog and available here, the task is one of its tasks, the inputs fit its schema,
 //!      its references, its sizes; the boot disk has room and memory has headroom.
 //!   3. Inputs: each file the job names is fetched into the job's own folder and re-encoded in a VM (vm.rs); without a
 //!      VM, jobs with files are refused.
 //!   4. Run: the runner's argv (adapters.rs) in its own process group, in the job folder, with a short environment that
 //!      can't download anything; progress goes to `/progress`, whose answer says whether to stop.
-//!   5. Outputs: typed from their bytes, a provenance note added, uploaded with a JSON sidecar, then `/done`.
+//!   5. Outputs: typed from their bytes, a provenance note added, uploaded with a JSON sidecar, then `/done`, sent again until it is
+//!      answered (ends.rs).
 pub mod adapters;
 pub mod catalog;
+pub mod ends;
 pub mod library;
 pub mod provenance;
 pub mod quiet;
@@ -37,7 +40,28 @@ use vm::Kind;
 pub const TASKS: &[&str] = &["image.generate", "image.edit", "video.generate", "video.from_image", "music.generate", "audio.generate", "speech", "speech.clone", "speech.transcribe", "upscale"];
 const POLL: Duration = Duration::from_secs(3);
 const POLL_WARM: Duration = Duration::from_secs(1);
+/// Between asks while the pavilion says when there is work: only what it might not have said (a budget raised, a pause
+/// ended). Shorter while a voice model is warm, as somebody is talking.
+const ASK: Duration = Duration::from_secs(60);
+const ASK_WARM: Duration = Duration::from_secs(5);
+
+/* ---------- when to ask (docs/MEDIA.md §4c) ---------- */
+
+/// There may be work: asked for at the next moment this machine can take it.
+static WAKE: AtomicBool = AtomicBool::new(true);
+static NUDGE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+/// The link is up and its pavilion says when there is media work.
+static TOLD: AtomicBool = AtomicBool::new(false);
+/// `media.wake` from the pavilion (link.rs), or a reason of this machine's own.
+pub fn wake() { WAKE.store(true, Ordering::SeqCst); NUDGE.notify_one(); }
+/// The link's `ready`: whether this pavilion wakes its machines. Whatever was missed meanwhile is asked for now.
+pub fn link_up(ready: &Value) { TOLD.store(ready["media_wake"] == true, Ordering::SeqCst); ends::soon(); wake(); }
+pub fn link_down() { TOLD.store(false, Ordering::SeqCst); }
+/// The most time between two asks.
+fn every(told: bool, warm: bool) -> Duration { match (told, warm) { (false, false) => POLL, (false, true) => POLL_WARM, (true, false) => ASK, (true, true) => ASK_WARM } }
 const MAX_OUTPUTS: usize = 16;
+/// Tries after the first for one upload: 2, 5, 15, 30 and 60 seconds apart.
+const UPLOAD_TRIES: u32 = 5;
 const MAX_OUTPUT_BYTES: u64 = 50 * 1024 * 1024;
 /// How long a job waits for memory to free up before it fails.
 const MEMORY_WAIT: Duration = Duration::from_secs(300);
@@ -61,7 +85,10 @@ static LOADED: Mutex<Option<String>> = Mutex::new(None);
 pub fn loaded_model() -> Option<String> { LOADED.lock().unwrap().clone() }
 fn level_of(n: u8) -> Level { match n { 0 => Level::Green, 1 => Level::Amber, 2 => Level::Red, _ => Level::Critical } }
 /// The link's guard tells the runner its level (it has the swap history).
-pub fn set_level(l: Level) { LEVEL.store(l as u8, Ordering::Relaxed); }
+pub fn set_level(l: Level) {
+    let was = level_of(LEVEL.swap(l as u8, Ordering::Relaxed));
+    if was >= Level::Red && l < Level::Red { wake(); } // what was said meanwhile, or to another machine
+}
 /// The worse of the link's level and a fresh sample (the runner keeps going while the link reconnects).
 pub(crate) fn level_now() -> (Level, String) {
     let s = guard::sample();
@@ -126,14 +153,7 @@ impl Gate {
         if !body.is_empty() { rb = rb.header("content-type", ctype).body(body); }
         Ok((rb.send().await.map_err(|e| format!("the Gate: {e}"))?, nonce))
     }
-    async fn post(&self, p: &str, body: &Value) -> Result<Value, String> {
-        let r = self.send("POST", &self.path(p), "application/json", serde_json::to_vec(body).unwrap()).await?;
-        let status = r.status();
-        let v: Value = r.json().await.unwrap_or(json!({}));
-        if !status.is_success() || v.get("error").is_some() { return Err(v["error"].as_str().unwrap_or(status.as_str()).to_string()); }
-        Ok(v)
-    }
-    /// The same for an answer the pavilion signs when it `matters` (a job given, a job stopped). The second half is why
+    /// An answer the pavilion signs when it `matters` (a job given, a job stopped). The second half is why
     /// such an answer wasn't believed, with what it said outside its signature.
     async fn post_signed(&self, p: &str, body: &Value, kind: &str, matters: impl Fn(&Value) -> bool) -> Result<Result<Value, (Value, String)>, String> {
         let (r, nonce) = self.send_as("POST", &self.path(p), "application/json", serde_json::to_vec(body).unwrap()).await?;
@@ -145,6 +165,13 @@ impl Gate {
         } else { raw };
         if !status.is_success() || v.get("error").is_some() { return Err(v["error"].as_str().unwrap_or(status.as_str()).to_string()); }
         Ok(Ok(v))
+    }
+    /// How a job ended, and what the pavilion said to it (ends.rs sends it again when it must).
+    async fn post_end(&self, job: &str, body: &Value) -> ends::Sent {
+        match self.send("POST", &self.path(&format!("/jobs/{job}/done")), "application/json", serde_json::to_vec(body).unwrap()).await {
+            Ok(r) => { let status = r.status().as_u16(); let v: Value = r.json().await.unwrap_or(json!({})); ends::answer(status, v["error"].as_str()) }
+            Err(e) => ends::Sent::Unreachable(e),
+        }
     }
     /// Fetches one input into `dest`, at most `cap` bytes. `sha`: the hash the signed job gives for it. Returns its media type.
     async fn fetch(&self, job: &str, asset: &str, sha: Option<&str>, dest: &Path, cap: u64) -> Result<String, String> {
@@ -165,12 +192,25 @@ impl Gate {
         same_file(asset, sha, &sha2::Digest::finalize(h))?;
         Ok(ctype)
     }
-    async fn upload(&self, job: &str, name: &str, ctype: &str, bytes: Vec<u8>) -> Result<String, String> {
-        let r = self.send("PUT", &format!("{}?name={name}", self.path(&format!("/jobs/{job}/outputs"))), ctype, bytes).await?;
-        let status = r.status();
-        let v: Value = r.json().await.unwrap_or(json!({}));
-        if !status.is_success() || v.get("error").is_some() { return Err(format!("uploading {name}: {}", v["error"].as_str().unwrap_or(status.as_str()))); }
-        Ok(v["asset"].as_str().unwrap_or("").to_string())
+    /// Sends one finished file. The work is done by now, so a network that drops or a Gate being updated is waited for
+    /// (about two minutes), not a failed job. The same file twice is one file there.
+    async fn upload(&self, job: &str, name: &str, ctype: &str, bytes: Vec<u8>, ctl: &Ctl) -> Result<String, String> {
+        for n in 0.. {
+            let (why, again) = match self.send("PUT", &format!("{}?name={name}", self.path(&format!("/jobs/{job}/outputs"))), ctype, bytes.clone()).await {
+                Ok(r) => {
+                    let status = r.status();
+                    let v: Value = r.json().await.unwrap_or(json!({}));
+                    if status.is_success() && v.get("error").is_none() { return Ok(v["asset"].as_str().unwrap_or("").to_string()); }
+                    (v["error"].as_str().unwrap_or(status.as_str()).to_string(), status.as_u16() == 429 || status.is_server_error())
+                }
+                Err(e) => (e, true),
+            };
+            if !again || n >= UPLOAD_TRIES || ctl.stopped() { return Err(format!("uploading {name}: {why}")); }
+            eprintln!("media: {job}: uploading {name}: {why}; trying again");
+            tokio::time::sleep(ends::pause(n)).await;
+            if ctl.stopped() { return Err(format!("uploading {name}: {why}")); }
+        }
+        unreachable!()
     }
 }
 
@@ -593,10 +633,10 @@ async fn run_job(gate: &Arc<Gate>, job: &Value, ctl: &Arc<Ctl>, dir: &Path) -> R
             if let Some(o) = v.as_object_mut() { o.insert("provenance".into(), note.clone()); }
             serde_json::to_vec_pretty(&v).unwrap()
         } else { provenance::embed(bytes, ext, &note) };
-        assets.push(gate.upload(id, &format!("{stem}.{ext}"), ctype, bytes).await.map_err(Stop::Failed)?);
+        assets.push(gate.upload(id, &format!("{stem}.{ext}"), ctype, bytes, ctl).await.map_err(|e| if ctl.stopped() { Stop::from(ctl) } else { Stop::Failed(e) })?);
         let kind = ctype.split('/').next().unwrap_or("file");
         let side = provenance::sidecar(kind, model, task, &inputs, &at, &gate.pav, id, ctype);
-        gate.upload(id, &format!("{stem}.{ext}.provenance.json"), "application/json", serde_json::to_vec_pretty(&side).unwrap()).await.map_err(Stop::Failed)?;
+        gate.upload(id, &format!("{stem}.{ext}.provenance.json"), "application/json", serde_json::to_vec_pretty(&side).unwrap(), ctl).await.map_err(|e| if ctl.stopped() { Stop::from(ctl) } else { Stop::Failed(e) })?;
     }
     Ok((result, assets))
 }
@@ -615,15 +655,17 @@ fn job_dir(id: &str) -> PathBuf { crate::platform::media_dir().join("jobs").join
 
 fn job_id(id: &str) -> bool { id.starts_with("mj_") && id.len() <= 27 && id[3..].chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()) }
 
-async fn handle(gate: Arc<Gate>, job: Value) {
+/// Runs one job to its end and reports it. True when another may be asked for at once (not when this one was given back).
+async fn handle(gate: Arc<Gate>, job: Value) -> bool {
     let id = job["id"].as_str().unwrap_or("").to_string();
-    if !job_id(&id) { eprintln!("media: a job with a bad id; ignored"); return; }
+    if !job_id(&id) { eprintln!("media: a job with a bad id; ignored"); return false; }
+    ends::started(&id);
     eprintln!("media: {id} · {} · {}", job["task"].as_str().unwrap_or(""), job["model"].as_str().unwrap_or(""));
     let _busy = BusyGuard::take();
     crate::monitor::begin("media", &id, &format!("{} · {}", job["task"].as_str().unwrap_or(""), job["model"].as_str().unwrap_or("")));
     let dir = job_dir(&id);
     let _ = std::fs::remove_dir_all(&dir);
-    if let Err(e) = std::fs::create_dir_all(&dir) { let _ = gate.post(&format!("/jobs/{id}/done"), &json!({ "ok": false, "error": format!("making the job folder: {e}") })).await; return; }
+    if let Err(e) = std::fs::create_dir_all(&dir) { ends::ended(&id, json!({ "ok": false, "error": format!("making the job folder: {e}") })); ends::deliver(&gate).await; return false; }
     #[cfg(unix)]
     { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)); }
     let ctl = Arc::new(Ctl::guarded());
@@ -650,8 +692,9 @@ async fn handle(gate: Arc<Gate>, job: Value) {
     };
     let (state, note) = match &r { Ok(_) => ("done", String::new()), Err(Stop::Canceled) => ("stopped", String::new()), Err(Stop::Failed(e)) => ("failed", clean(e)), Err(Stop::Requeue(why)) => ("requeued", clean(why)) };
     crate::monitor::end("media", &id, state, &note);
-    if let Err(e) = gate.post(&format!("/jobs/{id}/done"), &body).await { eprintln!("media: reporting {id}: {e}"); }
-    let _ = std::fs::remove_dir_all(&dir);
+    ends::ended(&id, body);
+    let _ = std::fs::remove_dir_all(&dir); // its files are with the pavilion, or given up
+    ends::deliver(&gate).await && !matches!(r, Err(Stop::Requeue(_)))
 }
 
 /// Takes media jobs while the node runs, one at a time.
@@ -659,15 +702,20 @@ pub async fn run_loop() {
     // Job folders left by a node that stopped mid-job.
     let _ = std::fs::remove_dir_all(crate::platform::media_dir().join("jobs"));
     warmvm::clear_leftovers();
+    ends::recover();
+    let mut asked: Option<Instant> = None;
     let mut quiet_until = Instant::now();
     let mut refused: Option<String> = None; // why the ceiling refuses media jobs, said once each time it changes
     loop {
-        // While a voice model is loaded (a conversation in Talk mode), work is asked for every second: a turn's next job
-        // starts sooner.
-        tokio::time::sleep(if warm::any().await { POLL_WARM } else { POLL }).await;
+        // This look around is the machine's own; what it asks the pavilion is further down. While a voice model is loaded
+        // (a conversation in Talk mode) it is every second, so a turn's next job starts sooner.
+        let pause = if warm::any().await { POLL_WARM } else { POLL };
+        tokio::select! { _ = tokio::time::sleep(pause) => {}, _ = NUDGE.notified() => {} }
         resident::reap_idle(catalog::ram_gb()).await;
         warm::reap_idle().await;
         warmvm::reap_idle().await;
+        // An end the pavilion doesn't have yet comes before any new work, also while memory is short (ends.rs).
+        if ends::waiting() { match Gate::new() { Ok(g) if ends::deliver(&g).await => {} _ => continue } }
         let red = level_now().0 >= Level::Red;
         // Memory short: voice models and re-encoding VMs kept for a conversation give theirs back (the next turn starts
         // them again).
@@ -680,7 +728,11 @@ pub async fn run_loop() {
         let why = crate::ceiling::load_jobs().and_then(|j| j.allows_kind("media")).err();
         if why != refused { if let Some(w) = &why { eprintln!("media: not asking for work: {w}"); } else { eprintln!("media: the ceiling allows media jobs again"); } refused = why; }
         if refused.is_some() { continue; }
+        let most = every(TOLD.load(Ordering::SeqCst), warm::any().await);
+        if !WAKE.load(Ordering::SeqCst) && asked.is_some_and(|t| t.elapsed() < most) { continue; }
         let Ok(gate) = Gate::new() else { continue };
+        WAKE.store(false, Ordering::SeqCst); // before the ask: what is said during it counts for the next
+        asked = Some(Instant::now());
         let _ = store::ensure_attached();
         let job = match gate.post_signed("/next", &json!({ "loaded_model": loaded_model() }), "media.next", |v| v["job"].is_object()).await {
             Ok(Ok(v)) => v["job"].clone(),
@@ -688,15 +740,16 @@ pub async fn run_loop() {
             // for ten minutes, so a Gate put back to an older version doesn't fail its whole queue here.
             Ok(Err((v, why))) => {
                 eprintln!("media: a job was {why}");
-                if let Some(id) = v["job"]["id"].as_str().filter(|i| job_id(i)) { let _ = gate.post(&format!("/jobs/{id}/done"), &json!({ "ok": false, "error": why })).await; }
+                if let Some(id) = v["job"]["id"].as_str().filter(|i| job_id(i)) { ends::ended(id, json!({ "ok": false, "error": why })); ends::deliver(&gate).await; }
                 quiet_until = Instant::now() + Duration::from_secs(600);
                 continue;
             }
-            Err(e) => { eprintln!("media: asking for work: {e}"); quiet_until = Instant::now() + Duration::from_secs(30); continue; }
+            Err(e) => { eprintln!("media: asking for work: {e}"); quiet_until = Instant::now() + Duration::from_secs(30); WAKE.store(true, Ordering::SeqCst); continue; }
         };
         if !job.is_object() { continue; }
         *LOADED.lock().unwrap() = job["model"].as_str().map(String::from);
-        handle(Arc::new(gate), job).await;
+        // Straight to the next one; a job given back is left a moment, so this machine doesn't take it again at once.
+        if handle(Arc::new(gate), job).await { wake(); } else { WAKE.store(true, Ordering::SeqCst); }
     }
 }
 
@@ -934,5 +987,88 @@ mod tests {
         // And the time limit stops it the same way, as a failure.
         let ctl = Ctl::default();
         match run_plan(&Sleeper, &p, None, Duration::from_millis(600), &ctl).await { Err(Stop::Failed(e)) => assert!(e.contains("time limit"), "{e}"), _ => panic!("expected a failure") }
+    }
+
+    #[test]
+    fn how_often_it_asks() {
+        assert_eq!(every(false, false), POLL); // a pavilion that doesn't say when there is work: as before
+        assert_eq!(every(false, true), POLL_WARM);
+        assert_eq!(every(true, false), Duration::from_secs(60));
+        assert_eq!(every(true, true), Duration::from_secs(5));
+    }
+    #[test]
+    fn the_link_says_whether_the_pavilion_wakes_this_machine() {
+        link_down();
+        WAKE.store(false, Ordering::SeqCst);
+        link_up(&json!({ "t": "ready", "media_wake": true }));
+        assert!(TOLD.load(Ordering::SeqCst) && WAKE.load(Ordering::SeqCst), "what was missed while it was down is asked for");
+        link_up(&json!({ "t": "ready" }));
+        assert!(!TOLD.load(Ordering::SeqCst), "an older pavilion says nothing: it is asked every few seconds");
+        link_up(&json!({ "t": "ready", "media_wake": true }));
+        link_down();
+        assert!(!TOLD.load(Ordering::SeqCst));
+        WAKE.store(false, Ordering::SeqCst);
+        wake();
+        assert!(WAKE.load(Ordering::SeqCst));
+    }
+
+    /// A Gate that gives the answers it is told to, one for each call, and counts them.
+    async fn fake_gate(answers: Vec<(u16, &'static str)>) -> (Gate, Arc<std::sync::atomic::AtomicU32>) {
+        use tokio::io::AsyncWriteExt;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = l.local_addr().unwrap().to_string();
+        let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let n = calls.clone();
+        tokio::spawn(async move {
+            for (status, body) in answers {
+                let Ok((mut s, _)) = l.accept().await else { return };
+                let (mut got, mut buf) = (Vec::new(), [0u8; 4096]);
+                // The whole request: its head, then as many bytes as it says.
+                loop {
+                    let k = s.read(&mut buf).await.unwrap_or(0);
+                    if k == 0 { break; }
+                    got.extend_from_slice(&buf[..k]);
+                    if let Some(i) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&got[..i]).to_lowercase();
+                        let len = head.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
+                        if got.len() >= i + 4 + len { break; }
+                    }
+                }
+                n.fetch_add(1, Ordering::SeqCst);
+                let _ = s.write_all(format!("HTTP/1.1 {status} X\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}", body.len()).as_bytes()).await;
+                let _ = s.shutdown().await;
+            }
+        });
+        (Gate { http: crate::tls::builder().build().unwrap(), base: format!("http://{at}"), host: at, pav: "acme".into(), key: ed25519_dalek::SigningKey::from_bytes(&[7; 32]) }, calls)
+    }
+    #[tokio::test]
+    async fn an_upload_waits_for_a_gate_being_updated() {
+        let (g, calls) = fake_gate(vec![(503, "{}"), (200, r#"{"ok":true,"asset":"ast_1"}"#)]).await;
+        assert_eq!(g.upload("mj_aaaaaaaaaaaa", "a.png", "image/png", vec![1, 2, 3], &Ctl::default()).await, Ok("ast_1".into()));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+    #[tokio::test]
+    async fn an_upload_the_pavilion_refuses_is_not_sent_again() {
+        let (g, calls) = fake_gate(vec![(403, r#"{"error":"not an open job of this machine"}"#), (200, "{}")]).await;
+        let e = g.upload("mj_aaaaaaaaaaaa", "a.png", "image/png", vec![1], &Ctl::default()).await.unwrap_err();
+        assert!(e.contains("not an open job"), "{e}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // One stopped meanwhile isn't waited for either.
+        let (g, calls) = fake_gate(vec![(503, "{}"), (200, "{}")]).await;
+        let ctl = Ctl::default();
+        ctl.stop(None);
+        assert!(g.upload("mj_aaaaaaaaaaaa", "a.png", "image/png", vec![1], &ctl).await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+    #[tokio::test]
+    async fn an_end_is_taken_refused_for_now_or_final() {
+        let (g, _) = fake_gate(vec![(200, r#"{"ok":true,"status":"succeeded"}"#), (503, "{}"), (400, r#"{"error":"not your job"}"#)]).await;
+        let b = json!({ "ok": true });
+        assert_eq!(g.post_end("mj_aaaaaaaaaaaa", &b).await, ends::Sent::Taken);
+        assert!(matches!(g.post_end("mj_aaaaaaaaaaaa", &b).await, ends::Sent::Refused(_)));
+        assert_eq!(g.post_end("mj_aaaaaaaaaaaa", &b).await, ends::Sent::Never("not your job".into()));
+        drop(g);
+        let dead = Gate { http: crate::tls::builder().build().unwrap(), base: "http://127.0.0.1:9".into(), host: "127.0.0.1:9".into(), pav: "acme".into(), key: ed25519_dalek::SigningKey::from_bytes(&[7; 32]) };
+        assert!(matches!(dead.post_end("mj_aaaaaaaaaaaa", &b).await, ends::Sent::Unreachable(_)));
     }
 }

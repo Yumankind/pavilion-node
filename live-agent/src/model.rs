@@ -1,8 +1,9 @@
 //! The session's realtime model, spoken through the broker's `/live/realtime`, which the Gate carries to the provider
 //! with the key added there (docs/LIVE.md §5: no key is ever in this sandbox). Each provider has its own events; this
 //! file turns ours into theirs and theirs into ours, and nothing else.
-//!   - OpenAI Realtime (the beta events, as the Gate opens it with `openai-beta: realtime=v1`): G.711 µ-law both ways,
-//!     `g711_ulaw`, so the room's own bytes go straight in and out.
+//!   - OpenAI Realtime (the current interface; the beta was shut off on 12 May 2026): G.711 µ-law both ways,
+//!     `audio/pcmu`, so the room's own bytes go straight in and out. An agent from before said it in the beta's shape,
+//!     which the Gate still translates (gate/src/realtime-providers.ts `openaiToday`).
 //!   - xAI Grok Voice (docs.grok.com voice agent, read 2 Dec 2026): OpenAI-shaped, `audio/pcmu` both ways.
 //!   - Gemini Live (`BidiGenerateContent`): 16-bit PCM in at 16 kHz, out at 24 kHz, resampled here; the first message is
 //!     `setup` (the Gate fixes its model); a connection lasts about 10 minutes, so `goAway` and
@@ -60,9 +61,10 @@ impl Model {
     pub fn setup(&self, instructions: &str, tools: &[Tool], resume: Option<&str>) -> Vec<String> {
         match self.provider {
             Provider::OpenAi | Provider::StandIn => vec![json!({ "type": "session.update", "session": {
-                "modalities": ["audio", "text"], "instructions": instructions, "voice": self.voice,
-                "input_audio_format": "g711_ulaw", "output_audio_format": "g711_ulaw",
-                "input_audio_transcription": { "model": "whisper-1" }, "turn_detection": { "type": "server_vad" },
+                "type": "realtime", "output_modalities": ["audio"], "instructions": instructions,
+                // OpenAI ends whisper-1 on 26 Feb 2027 and names gpt-transcribe instead; try that with a key before then.
+                "audio": { "input": { "format": { "type": "audio/pcmu" }, "transcription": { "model": "whisper-1" }, "turn_detection": { "type": "server_vad" } },
+                    "output": { "format": { "type": "audio/pcmu" }, "voice": self.voice } },
                 "tools": openai_tools(tools), "tool_choice": "auto" } }).to_string()],
             Provider::Xai => vec![json!({ "type": "session.update", "session": {
                 "instructions": instructions, "voice": self.voice, "turn_detection": { "type": "server_vad" },
@@ -182,7 +184,8 @@ mod tests {
         let m = Model::new(Provider::OpenAi, "gpt-realtime-mini", None);
         let s: Value = serde_json::from_str(&m.setup("Be kind.", &tools(), None)[0]).unwrap();
         assert_eq!(s["type"], "session.update");
-        assert_eq!((s["session"]["input_audio_format"].as_str(), s["session"]["output_audio_format"].as_str()), (Some("g711_ulaw"), Some("g711_ulaw")));
+        assert_eq!((&s["session"]["type"], &s["session"]["output_modalities"]), (&json!("realtime"), &json!(["audio"])));
+        assert_eq!(s["session"]["audio"], json!({ "input": { "format": { "type": "audio/pcmu" }, "transcription": { "model": "whisper-1" }, "turn_detection": { "type": "server_vad" } }, "output": { "format": { "type": "audio/pcmu" }, "voice": "alloy" } }));
         assert_eq!(s["session"]["tools"][0], json!({ "type": "function", "name": "create_task", "description": "Make a task", "parameters": { "type": "object", "properties": { "title": { "type": "string" } } } }));
         assert_eq!(s["session"]["instructions"], "Be kind.");
         let x: Value = serde_json::from_str(&Model::new(Provider::Xai, "grok-voice", Some("ara")).setup("i", &[], None)[0]).unwrap();

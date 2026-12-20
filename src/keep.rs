@@ -245,11 +245,15 @@ fn shown(p: &Path) -> String {
     let s = p.display().to_string();
     match std::env::var("HOME") { Ok(h) if h.len() > 1 && s.starts_with(&h) => format!("~{}", &s[h.len()..]), _ => s }
 }
-/// The commits of a job cut short that the pavilion no longer takes (cut.rs), as one file git can read. Where they are, in words.
-pub fn leave_bundle(job: &str, b: &[u8]) -> Result<String, String> {
+/// The commits of a job cut short that the pavilion no longer takes (cut.rs), as files git can read: one for each of its
+/// code sources. Where they are, in words.
+pub fn leave_bundles(job: &str, files: Vec<(String, Vec<u8>)>) -> Result<String, String> {
     let d = left_dir().join(job);
-    leave(&d, &[("work.bundle".into(), b.to_vec())]).map_err(|e| format!("its commits couldn't be left on this machine: {e}"))?;
-    Ok(format!("what it had done is on this machine, in {} (git fetch reads it)", shown(&d.join("work.bundle"))))
+    leave(&d, &files).map_err(|e| format!("its commits couldn't be left on this machine: {e}"))?;
+    Ok(match files.as_slice() {
+        [(f, _)] => format!("what it had done is on this machine, in {} (git fetch reads it)", shown(&d.join(f))),
+        _ => format!("what it had done is on this machine, in {} (one file for each code source; git fetch reads them)", shown(&d)),
+    })
 }
 /// For a job cut short by a restart: where its files are, when they were already read out.
 pub fn left_note(job: &str) -> Option<String> { let d = left_dir().join(job); d.is_dir().then(|| format!("its files are on this machine, in {}", shown(&d))) }

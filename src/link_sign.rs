@@ -33,9 +33,9 @@ pub const PREFIX: &str = "pavilion-link-v1";
 /// The kinds the pavilion signs this way (gate/src/machine-link.ts LINK_KINDS). `media.*` and `host.next` are answers to
 /// this machine's own HTTP calls; `host.roles` is the same answer on the socket or over HTTP.
 pub const KINDS: &[&str] = &["media.next", "media.stop", "stream.open", "screen.sources", "screen.sealed", "still.lease", "still.sealed", "job.stop", "job.ack", "turn.stop",
-    "host", "host.roles", "host.next", "h264.set", "live.end", "model.cancel", "remote.asked", "node.update"];
+    "host", "host.roles", "host.next", "h264.set", "live.end", "model.cancel", "remote.asked", "node.update", "media.wake"];
 /// What only ends, acknowledges or nudges: still taken unsigned on a connection whose Gate signs nothing at all.
-const SOFT: &[&str] = &["media.stop", "job.stop", "job.ack", "turn.stop", "host", "live.end", "model.cancel", "remote.asked", "node.update"];
+const SOFT: &[&str] = &["media.stop", "job.stop", "job.ack", "turn.stop", "host", "live.end", "model.cancel", "remote.asked", "node.update", "media.wake"];
 /// What only ends work: never too late.
 const ENDS: &[&str] = &["media.stop", "job.stop", "turn.stop", "live.end", "model.cancel"];
 /// The clocks may differ by five minutes (the Gate's own limit for a signed request), plus one on the way.

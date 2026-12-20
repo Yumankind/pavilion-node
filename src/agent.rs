@@ -89,6 +89,9 @@ pub struct AgentJob {
     /// Where commits go that can't join the branch (another run of the task pushed something that conflicts): a new
     /// branch, `<branch>-rescue-job_…`, for a person to merge.
     pub rescue: Option<String>,
+    /// Which code source `repo` is (`src.…`), and the task's other ones, side by side with it (job_sources.rs).
+    pub key: Option<String>,
+    pub sources: Vec<crate::job_sources::Extra>,
     pub timeout_s: u64,
     pub account: Account,
     /// `claude-code`, `codex` or `gemini-cli`: which CLI runs in the VM. Codex and Gemini run on a slot only.
@@ -213,8 +216,9 @@ pub fn validate(env: &Value, now_ms: u64) -> Result<AgentJob, String> {
         .filter(|t| t.strip_prefix("tsk_").is_some_and(|x| !x.is_empty() && x.len() <= 40 && x.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))).map(|t| format!("task/{t}"));
     let rescue = match &env["rescue"] {
         Value::Null => None,
-        v => Some(v.as_str().filter(|r| !scratch && ref_ok(r) && r.strip_prefix(branch).is_some_and(|x| x.starts_with("-rescue-job_") && !x.contains('/'))).ok_or("bad rescue branch")?.to_string()),
+        v => Some(v.as_str().filter(|r| !scratch && crate::job_sources::rescue_ok(r, branch)).ok_or("bad rescue branch")?.to_string()),
     };
+    let (key, sources) = (crate::job_sources::key_of(env)?, crate::job_sources::extras_of(env, repo)?);
     if scratch && !env["expect"].is_null() { return Err("a job with no repository has no heads to expect".into()); }
     let timeout_s = match &env["timeoutS"] {
         Value::Null => DEFAULT_TIMEOUT_S,
@@ -273,7 +277,7 @@ pub fn validate(env: &Value, now_ms: u64) -> Result<AgentJob, String> {
     }
     Ok(AgentJob {
         job: job.into(), project: project.into(), prompt: prompt.into(), repo: repo.into(), branch: branch.into(), base: base.into(), scratch,
-        scratch_task, kept: scratch && env["keep"].is_object() && env["sandbox"] != "macos-vm", rescue,
+        scratch_task, kept: scratch && env["keep"].is_object() && env["sandbox"] != "macos-vm", rescue, key, sources,
         timeout_s, account, harness, slot, requested_by, model,
         memory_mib: env["memoryMiB"].as_u64().unwrap_or(4096).clamp(2048, 8192), cpus: env["cpus"].as_u64().unwrap_or(4).clamp(1, 8) as u32, grants, expect, budget,
         packages: packages_of(env), private: vec![],
@@ -295,6 +299,7 @@ pub fn env(a: &AgentJob) -> Vec<(String, String)> {
     if a.scratch { e.push(("PAVILION_SCRATCH".into(), "1".into())); }
     if a.kept { e.push(("PAVILION_KEPT".into(), "1".into())); }
     if let Some(r) = &a.rescue { e.push(("PAVILION_RESCUE".into(), r.clone())); }
+    e.extend(crate::job_sources::env(a.key.as_deref(), &a.sources));
     e.extend(harness_env_for(a.harness, a.model.as_deref(), a.account, crate::accounts::key_kind(a.slot.as_deref())));
     // This person's own service keys (Prson): only for their own work, a job holding one of this machine's slots for them.
     if a.account == Account::Slot { e.extend(service_env(&a.job)); }
@@ -426,25 +431,55 @@ pub fn service_env(job: &str) -> Vec<(String, String)> {
     ]).collect()
 }
 
+/// The task's code sources in the script (job_sources.rs): the first, then each other one, with its folder, repository,
+/// branches and key in `R REPO B BASE N` and its name in `S` (empty for the first). Read from descriptor 3, so a git in
+/// the loop can't eat the rest of the list.
+macro_rules! sources { () => { r#"S="" N=${PAVILION_RESCUE:-} K1=${PAVILION_SSH_KEY:-} B1=$B BASE1=$BASE
+tell() { say "${S:+in $S: }$*"; }
+each_source() {
+  [ -n "${PAVILION_SOURCES:-}" ] || return 0
+  while IFS='|' read -r dir PAVILION_SSH_KEY REPO B BASE N S <&3; do
+    [ -n "$dir" ] || continue
+    export PAVILION_SSH_KEY; R=$W/sources/$dir
+    "$@"
+  done 3<<EOS
+$PAVILION_SOURCES
+EOS
+  S="" R=$W/repo B=$B1 BASE=$BASE1 N=${PAVILION_RESCUE:-} PAVILION_SSH_KEY=$K1
+  cd "$R" 2>/dev/null
+  return 0
+}
+# What changed in all of them as one `git diff --stat`: a source's files under its folder, and one line of totals.
+stat_of() { git diff --stat "refs/remotes/origin/$BASE...HEAD" | if [ -z "$S" ]; then cat; else sed "s#^ \(.* | \)# ${R##*/}/\1#"; fi; }
+one_total() {
+  f=0 a=0 d=0
+  while IFS= read -r l; do
+    case $l in *" | "*) printf '%s\n' "$l"; continue;; " "[0-9]*" changed"*) ;; *) printf '%s\n' "$l"; continue;; esac
+    set -- $l; f=$((f + $1))
+    while [ $# -gt 1 ]; do case $2 in insertion*) a=$((a + $1));; deletion*) d=$((d + $1));; esac; shift; done
+  done
+  [ $f = 0 ] || printf ' %s file%s changed, %s insertions(+), %s deletions(-)\n' $f "$([ $f = 1 ] || echo s)" $a $d
+}
+all_changed() { if [ -z "${PAVILION_SOURCES:-}" ]; then what_changed; else { what_changed; each_source what_changed; } | one_total; fi; }
+"# } }
+
 /// The end of every agent job with a repository: commit, join what was pushed meanwhile, push, or the rescue branch. The same
 /// text after the agent and, for a job cut short by a crash or a power cut, at the node's next start (`CUT_SCRIPT`).
-macro_rules! finish { () => { r#"# 5. Commit what changed, naming the task, and push the branch (no repository: nothing to commit).
-pcode=0 pushed=no
-if [ "${PAVILION_SCRATCH:-}" = 1 ]; then
-  pushed=nothing
-else
-  lost="" N=${PAVILION_RESCUE:-}
+macro_rules! finish { () => { r#"# 5. Commit what changed, naming the task, and push the branch (no repository: nothing to commit). Each code source the
+# same way, whatever happened to another; what is said of one beside the first starts with "in <its name>: ".
+save_source() {
+  lost="" pushed=no
   # A hook the agent's tools installed can't hold it back, nor the index lock of a git that was stopped halfway.
   git add -A >/dev/null 2>&1 || { sleep 1; rm -f "$(git rev-parse --git-path index.lock)"; git add -A --ignore-errors >/dev/null 2>&1; } || lost="some files couldn't be added"
   # A new file whose name says it holds keys is never committed for the agent (gate/src/work-saves.ts SECRET_GREP).
   git -c core.quotePath=false diff --cached --name-only --diff-filter=A | grep -Ei '(^|/)(\.env(\..*)?|id_(rsa|dsa|ecdsa|ed25519)(_sk)?|\.netrc|_netrc|\.npmrc|\.pypirc|\.git-credentials|\.pgpass|\.htpasswd|credentials|credentials\.json|service-account.*\.json|.*\.(pem|key|p8|p12|pfx|jks|keystore|kdbx|ppk|mobileprovision))$|(^|/)\.(ssh|aws|gnupg|azure|gcloud|kube|docker)/' | grep -vi '\.env\.example$' | while IFS= read -r f; do git reset --quiet -- ":(top,literal)$f" && say "left out: $f (may hold a secret)"; done
   { printf '%s: %s\n\n' "$B" "$(head -n 1 "$D/prompt" | cut -c1-72)"
     printf 'Done by %s in a Cloud Pavilion sandbox (job %s).\nRequested by %s.\n' "$name" "${PAVILION_JOB:-?}" "${PAVILION_REQUESTED_BY:-?}"; } > "$D/message"
-  git diff --cached --quiet || git commit --quiet --no-verify -F "$D/message" || { say "the commit failed"; lost="some files couldn't be committed"; }
+  git diff --cached --quiet || git commit --quiet --no-verify -F "$D/message" || { tell "the commit failed"; lost="some files couldn't be committed"; }
   # Another branch (or none) left checked out: its commits join $B, unless the two can't be merged.
   cur=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || echo ""); tip=$(git rev-parse HEAD)
   if [ -z "$lost" ] && [ "$cur" != "$B" ]; then
-    say "$name left ${cur:-a commit} checked out, not $B"
+    tell "$name left ${cur:-a commit} checked out, not $B"
     if git rev-parse --verify --quiet "refs/heads/$B" >/dev/null; then git checkout --quiet "$B" -- || lost="$B couldn't be checked out"; else git checkout --quiet -b "$B" || lost="$B couldn't be made"; fi
     [ -n "$lost" ] || git merge --quiet --no-edit --no-verify "$tip" >/dev/null 2>&1 || { git merge --abort >/dev/null 2>&1; lost="work on ${cur:-a commit} conflicts with $B"; }
   fi
@@ -461,7 +496,8 @@ else
     done
   fi
   [ -z "$lost" ] || pushed=no
-  say "head $(git rev-parse HEAD)"
+  # One of several that nothing was done in has no branch on the remote: no head to remember (the pavilion checks heads).
+  { [ "$pushed" = nothing ] && [ -n "${PAVILION_SOURCES:-}" ]; } || tell "head $(git rev-parse HEAD)"
   # What isn't on the remote goes to the rescue branch, made new. Two lines of work that can't be merged are held by one
   # commit with both as parents: nothing is dropped (gate/src/cloud-repo.ts finishScript, the same).
   if [ "$pushed" = no ] && [ -n "$N" ]; then
@@ -474,8 +510,19 @@ else
     # It is there already: the node was cut off after this push, and this is its next start (cut.rs).
     elif [ "${PAVILION_CUT:-}" = 1 ] && git rev-parse --verify --quiet "refs/remotes/origin/$N" >/dev/null; then pushed=kept; fi
   fi
-  case "$pushed" in no|kept) pcode=76 pushed="$pushed (${lost:-the push was refused})";; esac
-fi
+  case "$pushed" in no|kept) pushed="$pushed (${lost:-the push was refused})";; esac
+}
+# How it ended, the worst of them all: not pushed, on a rescue branch, pushed, already there, nothing to push.
+rank() { case $1 in "no "*) echo 4;; kept*) echo 3;; yes) echo 2;; already) echo 1;; *) echo 0;; esac; }
+save_one() {
+  reach; case $? in 0) save_source;; 1) pushed=nothing;; *) pushed="no (its folder is gone)";; esac
+  [ -z "$S" ] || { tell "pushed: $pushed"; case $pushed in "no "*|kept*) pushed="${pushed%% *} (in $S: ${pushed#*[(]}";; esac; }
+  [ "$(rank "$pushed")" -le "$(rank "$worst")" ] || worst=$pushed
+}
+pcode=0 worst=nothing
+if [ "${PAVILION_SCRATCH:-}" != 1 ]; then save_one; each_source save_one; fi
+pushed=$worst
+case $pushed in "no "*|kept*) pcode=76;; esac
 say "pushed: $pushed"
 "# } }
 
@@ -501,7 +548,7 @@ tmo() {
 sha() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
 W=${PAVILION_WORK:-/work} D=${HOME:-/tmp}/.pavilion
 R=$W/repo B=${PAVILION_BRANCH:-} BASE=${PAVILION_BASE:-}
-mkdir -p "$D" "$W" || { say "couldn't make the work folders"; exit 70; }
+"#, sources!(), r#"mkdir -p "$D" "$W" || { say "couldn't make the work folders"; exit 70; }
 printf %s "${PAVILION_PROMPT_B64:-}" | base64 -d > "$D/prompt" || { say "the prompt didn't decode"; exit 70; }
 unset PAVILION_PROMPT_B64
 export GIT_TERMINAL_PROMPT=0
@@ -512,43 +559,53 @@ R=$W/scratch
 mkdir -p "$R" && cd "$R" || { say "couldn't make the work folder"; exit 70; }
 say "no repository: working in a folder of its own"
 else
-git check-ref-format --branch "$B" >/dev/null 2>&1 && git check-ref-format --branch "$BASE" >/dev/null 2>&1 || { say "bad branch names"; exit 70; }
+checkout() {
+git check-ref-format --branch "$B" >/dev/null 2>&1 && git check-ref-format --branch "$BASE" >/dev/null 2>&1 || { tell "bad branch names"; exit 70; }
 # 1. The repository: cloned the first time, fetched when this task's sandbox is reused.
+# A source's folder that held another repository (the sources were renamed meanwhile) is set aside, not mixed.
+[ -z "$S" ] || [ ! -d "$R/.git" ] || [ "$(git -C "$R" remote get-url origin 2>/dev/null)" = "$REPO" ] || mv "$R" "$R.before-$$" || exit 70
 if [ -d "$R/.git" ]; then
-  say "fetching $PAVILION_REPO"
-  git -C "$R" remote set-url origin "$PAVILION_REPO" && git -C "$R" fetch --prune --quiet origin || { say "couldn't fetch $PAVILION_REPO"; exit 75; }
+  tell "fetching $REPO"
+  git -C "$R" remote set-url origin "$REPO" && git -C "$R" fetch --prune --quiet origin || { tell "couldn't fetch $REPO"; exit 75; }
 else
-  say "cloning $PAVILION_REPO"
-  rm -rf "$R" && git clone --quiet --no-checkout -- "$PAVILION_REPO" "$R" || { say "couldn't clone $PAVILION_REPO"; exit 75; }
+  tell "cloning $REPO"
+  mkdir -p "${R%/*}" && rm -rf "$R" && git clone --quiet --no-checkout -- "$REPO" "$R" || { tell "couldn't clone $REPO"; exit 75; }
 fi
 cd "$R" || exit 70
+# With several sources, the agent's own fetches name theirs too.
+[ -z "${PAVILION_SOURCES:-}" ] || git config core.sshCommand "PAVILION_SSH_KEY=$PAVILION_SSH_KEY ${GIT_SSH_COMMAND:-ssh}" || exit 70
 git config user.name "${PAVILION_GIT_NAME:-Claude Code (Cloud Pavilion)}" && git config user.email "${PAVILION_GIT_EMAIL:-agent@cloudpavilion.invalid}" || exit 70
 # The heads as fetched: the pavilion keeps them, and a resumed item stops here if either moved while it was paused.
 bh=$(git rev-parse --verify --quiet "refs/remotes/origin/$BASE^{commit}") || bh=none
 th=$(git rev-parse --verify --quiet "refs/remotes/origin/$B^{commit}") || th=none
-say "heads $bh $th"
-if [ -n "${PAVILION_EXPECT_BASE:-}${PAVILION_EXPECT_BRANCH:-}" ]; then
+tell "heads $bh $th"
+if [ -z "$S" ] && [ -n "${PAVILION_EXPECT_BASE:-}${PAVILION_EXPECT_BRANCH:-}" ]; then
   if { [ -n "${PAVILION_EXPECT_BASE:-}" ] && [ "$PAVILION_EXPECT_BASE" != "$bh" ]; } || { [ -n "${PAVILION_EXPECT_BRANCH:-}" ] && [ "$PAVILION_EXPECT_BRANCH" != "$th" ]; }; then
-    say "the repository moved while this work was paused ($BASE ${PAVILION_EXPECT_BASE:-?} -> $bh, $B ${PAVILION_EXPECT_BRANCH:-?} -> $th); not run, the pavilion decides"
+    tell "the repository moved while this work was paused ($BASE ${PAVILION_EXPECT_BASE:-?} -> $bh, $B ${PAVILION_EXPECT_BRANCH:-?} -> $th); not run, the pavilion decides"
     exit 78
   fi
 fi
 # 2. The task branch: this sandbox's copy, else the remote's, else a new one from the base.
-git rev-parse --verify --quiet "refs/remotes/origin/$BASE" >/dev/null || { say "the base branch $BASE isn't on the remote"; exit 75; }
+git rev-parse --verify --quiet "refs/remotes/origin/$BASE" >/dev/null || { tell "the base branch $BASE isn't on the remote"; exit 75; }
 if git rev-parse --verify --quiet "refs/heads/$B" >/dev/null; then
-  git checkout --quiet "$B" -- || { say "couldn't check out $B"; exit 75; }
+  git checkout --quiet "$B" -- || { tell "couldn't check out $B"; exit 75; }
   if git rev-parse --verify --quiet "refs/remotes/origin/$B" >/dev/null; then
     # Work of the last run that went to its rescue branch is safe there: this run starts from the branch itself.
     if [ -z "$(git rev-list -n 1 "refs/heads/$B" --not --remotes=origin)" ] && git diff --quiet HEAD; then git merge --ff-only --quiet "refs/remotes/origin/$B" 2>/dev/null || git reset --quiet --hard "refs/remotes/origin/$B"
-    else git merge --quiet --no-edit --no-verify "refs/remotes/origin/$B" >/dev/null 2>&1 || { git merge --abort >/dev/null 2>&1; say "the remote $B moved on and can't be merged here; working on this sandbox's copy"; }
+    else git merge --quiet --no-edit --no-verify "refs/remotes/origin/$B" >/dev/null 2>&1 || { git merge --abort >/dev/null 2>&1; tell "the remote $B moved on and can't be merged here; working on this sandbox's copy"; }
     fi
   fi
 elif git rev-parse --verify --quiet "refs/remotes/origin/$B" >/dev/null; then
-  git checkout --quiet -b "$B" "refs/remotes/origin/$B" || { say "couldn't check out $B"; exit 75; }
+  git checkout --quiet -b "$B" "refs/remotes/origin/$B" || { tell "couldn't check out $B"; exit 75; }
 else
-  git checkout --quiet -b "$B" "refs/remotes/origin/$BASE" || { say "couldn't make $B from $BASE"; exit 75; }
-  say "new branch $B from $BASE"
+  git checkout --quiet -b "$B" "refs/remotes/origin/$BASE" || { tell "couldn't make $B from $BASE"; exit 75; }
+  tell "new branch $B from $BASE"
 fi
+}
+REPO=$PAVILION_REPO
+checkout
+each_source checkout
+[ -z "${PAVILION_SOURCES:-}" ] || unset GIT_SSH_COMMAND
 # 3. Dependencies come from the image (there is no registry from here): the Gate's, when the lock files match.
 deps=/opt/pavilion/gate-deps
 if [ -f gate/pnpm-lock.yaml ] && [ -d "$deps/node_modules" ] && [ ! -e gate/node_modules ]; then
@@ -573,7 +630,14 @@ fi
     printf '%s\n' "There is no repository for this task: you are in an empty folder, deleted when you finish. Your answer is the result the person reads."
   else
   printf 'Repository: %s\nBranch: %s (made from %s)\n' "$PAVILION_REPO" "$B" "$BASE"
+  if [ -n "${PAVILION_SOURCES:-}" ]; then
+    place() { printf '%s: %s\nBranch: %s (made from %s), in %s\n' "$S" "$REPO" "$B" "$BASE" "$R"; }
+    printf '%s\n' "This task has more code sources, each a clone of its own:"
+    each_source place
+    printf '%s\n' "- Change every one the task needs, keep them working together, and leave the others as they are. The pavilion commits and pushes each one's branch when you finish: don't push, and don't switch branches."
+  else
   printf '%s\n' "- Stay on this branch. Don't push and don't switch branches: when you finish, the pavilion commits what changed and pushes the branch."
+  fi
   fi
   if [ -n "${PAVILION_PACKAGES:-}" ]; then
     printf '%s\n' "- There is no internet here. Packages come through the pavilion's package door, for these registries only: $PAVILION_PACKAGES. npm install, pnpm install and npx work as usual (npm_config_registry and pnpm_config_registry point at the door); nothing else on the internet is reachable, so don't try other downloads."
@@ -637,10 +701,13 @@ esac
 [ -s "$D/summary" ] || { [ -f "$D/agent.log" ] && tail -c 4000 "$D/agent.log" > "$D/summary"; }
 [ "$code" -eq 124 ] && say "$name was stopped at its time limit; committing what it had done"
 say "$name exited $code"
+# Where a source's work is: this one's folder, unless the agent removed it (2).
+reach() { [ -z "$S" ] || cd "$R" 2>/dev/null || return 2; }
 "#, finish!(), r#"# 6. The result: Claude Code's summary, the branch, and what differs from the base.
 printf '%s\n' "$(tail -c 8000 "$D/summary" | sed 's/^pavilion: /pavilion - /')"
 printf 'branch: %s\n' "$B"
-[ "${PAVILION_SCRATCH:-}" = 1 ] || git diff --stat "refs/remotes/origin/$BASE...HEAD"
+what_changed() { [ -z "$S" ] || cd "$R" 2>/dev/null || return 0; stat_of; }
+[ "${PAVILION_SCRATCH:-}" = 1 ] || all_changed
 [ "$code" -ne 0 ] && exit "$code"
 exit "$pcode"
 "#);
@@ -654,23 +721,33 @@ say() { printf 'pavilion: %s\n' "$*"; }
 W=${PAVILION_WORK:-/work} D=${HOME:-/tmp}/.pavilion
 R=$W/repo B=${PAVILION_BRANCH:-} BASE=${PAVILION_BASE:-} name=${PAVILION_AGENT_NAME:-The agent}
 export GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null GIT_CONFIG_KEY_1=core.fsmonitor GIT_CONFIG_VALUE_1=false
-[ -d "$R/.git" ] && cd "$R" || { say "pushed: nothing"; exit 0; }
+"#, sources!(), r#"# Whether a source's folder holds work of this job (1: none), ready to be saved.
+reach() {
+[ -d "$R/.git" ] && cd "$R" || return 1
 find .git -name '*.lock' -type f -exec rm -f {} + 2>/dev/null
 find .git/objects -type f -size 0 -exec rm -f {} + 2>/dev/null
 git ls-files >/dev/null 2>&1 || { rm -f .git/index; git reset --quiet 2>/dev/null; }
-git fetch --quiet origin || say "couldn't reach the repository"
-git rev-parse --verify --quiet "refs/remotes/origin/$BASE^{commit}" >/dev/null && git rev-parse --verify --quiet "HEAD^{commit}" >/dev/null || { say "pushed: nothing"; exit 0; }
+git fetch --quiet origin || tell "couldn't reach the repository"
+git rev-parse --verify --quiet "refs/remotes/origin/$BASE^{commit}" >/dev/null && git rev-parse --verify --quiet "HEAD^{commit}" >/dev/null || return 1
 if [ "$(cat "$D/started" 2>/dev/null)" != "${PAVILION_JOB:-?}" ]; then
-  git rev-parse --verify --quiet "refs/heads/$B" >/dev/null && [ -n "$(git rev-list -n 1 "refs/heads/$B" --not --remotes=origin)" ] || { say "pushed: nothing"; exit 0; }
-  git reset --quiet --hard && git checkout --quiet -f "$B" -- || { say "couldn't check out $B"; exit 75; }
+  git rev-parse --verify --quiet "refs/heads/$B" >/dev/null && [ -n "$(git rev-list -n 1 "refs/heads/$B" --not --remotes=origin)" ] || return 1
+  git reset --quiet --hard && git checkout --quiet -f "$B" -- || { tell "couldn't check out $B"; exit 75; }
 fi
+found=1
+}
+found=0
 [ -f "$D/prompt" ] || { mkdir -p "$D" && : > "$D/prompt"; }
-"#, finish!(), r#"printf 'branch: %s\n' "$B"
-git diff --stat "refs/remotes/origin/$BASE...HEAD"
+"#, finish!(), r#"[ "$found" = 1 ] || exit 0
+what_changed() { [ -d "$R/.git" ] && cd "$R" || return 0; stat_of; }
+printf 'branch: %s\n' "$B"
+all_changed
 exit "$pcode"
 "#);
 /// The commits of a job cut short that couldn't be pushed, as one file for the person (`git fetch <file>`).
-pub const BUNDLE_SCRIPT: &str = r#"cd "${PAVILION_WORK:-/work}/repo" && GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git bundle create --quiet - HEAD --branches --not --remotes=origin"#;
+/// Its first argument is the source's folder in the sandbox's work folder; one with nothing unpushed gives nothing.
+pub const BUNDLE_SCRIPT: &str = r#"cd "${PAVILION_WORK:-/work}/${1:-repo}" 2>/dev/null || { [ -n "${1:-}" ] && exit 0; exit 1; }
+[ -z "${1:-}" ] || [ -n "$(git rev-list -n 1 HEAD --branches --not --remotes=origin 2>/dev/null)" ] || exit 0
+GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git bundle create --quiet - HEAD --branches --not --remotes=origin"#;
 
 /// The warm sandbox's key: one per project, repository and branch, so a task's next job carries on where it stopped. With
 /// no repository, one per task (or per job, when it names none): two tasks never share a folder.
@@ -1283,6 +1360,85 @@ mod tests {
         assert_eq!((code, git(&origin, &["show", "task/fix-flaky:aside.txt"])), (0, "aside".into()), "{out}");
         assert_eq!(git(&origin, &["show", "main:a.txt"]), "one");
         let _ = std::fs::remove_dir_all(&t);
+    }
+    /// Several code sources (docs/CODE-SOURCES.md): the same script clones each, the agent changes them together, each one's
+    /// branch is pushed on its own, and one that can't be pushed is named. Then the same job cut short.
+    #[cfg(unix)]
+    #[test]
+    fn several_code_sources_side_by_side() {
+        use std::process::Command;
+        for shell in ["/bin/sh", "/bin/dash"] {
+            if !std::path::Path::new(shell).exists() { continue; }
+            let t = std::env::temp_dir().join(format!("pav-sources-{}-{}", std::process::id(), rand::random::<u32>()));
+            let (bin, home, work) = (t.join("bin"), t.join("home"), t.join("work"));
+            for d in [&bin, &home, &work] { std::fs::create_dir_all(d).unwrap(); }
+            let git = |dir: &std::path::Path, args: &[&str]| {
+                let o = Command::new("git").current_dir(dir).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").output().unwrap();
+                assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+                String::from_utf8_lossy(&o.stdout).trim().to_string()
+            };
+            let made = |name: &str, base: &str| {
+                let (origin, seed) = (t.join(format!("{name}.git")), t.join(format!("seed-{name}")));
+                std::fs::create_dir_all(&seed).unwrap();
+                git(&t, &["init", "-q", "--bare", "-b", base, origin.to_str().unwrap()]);
+                git(&seed, &["init", "-q", "-b", base]);
+                std::fs::write(seed.join("a.txt"), format!("{name}\n")).unwrap();
+                git(&seed, &["add", "."]); git(&seed, &["commit", "-q", "-m", "first"]); git(&seed, &["push", "-q", origin.to_str().unwrap(), base]);
+                origin
+            };
+            let (api, web, app) = (made("api", "main"), made("web", "trunk"), made("app", "main"));
+            for (n, s) in [("timeout", "#!/bin/sh\nshift\nexec \"$@\"\n"), ("claude", "#!/bin/sh\ncat >/dev/null\necho \"key ${PAVILION_SSH_KEY:-none}\"\neval \"$DO\"\n[ -z \"${DIE:-}\" ] || kill -9 $PPID\n")] {
+                std::fs::write(bin.join(n), s).unwrap(); Command::new("chmod").arg("+x").arg(bin.join(n)).status().unwrap();
+            }
+            let mut e = with("rescue", json!("task/fix-flaky-rescue-job_a1"));
+            e["key"] = json!("src.main");
+            let more = |name: &str, dir: &str, key: &str, base: &str| json!({ "name": name, "dir": dir, "key": key, "repo": format!("git@github.com:acme/{dir}.git"), "branch": "task/fix-flaky", "base": base, "rescue": "task/fix-flaky-rescue-job_a1" });
+            e["sources"] = json!([more("Web shop", "web", "src.webwebwebweb", "trunk"), more("App", "app", "src.appappappapp", "main")]);
+            let a = validate(&e, now()).unwrap();
+            // The addresses a job may name are SSH ones; the test's repositories are folders here.
+            let local = |v: String| v.replace("git@github.com:acme/web.git", web.to_str().unwrap()).replace("git@github.com:acme/app.git", app.to_str().unwrap());
+            let run = |script: &str, job: &str, what: &str, die: bool| {
+                let mut c = Command::new(shell);
+                c.arg("-c").arg(script).env_clear().env("PATH", format!("{}:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin", bin.display())).env("HOME", &home).env("PAVILION_WORK", &work)
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").env("DO", what).env("PAVILION_JOB", job);
+                if die { c.env("DIE", "1"); }
+                for (k, v) in crate::sandbox::with_broker(&super::env(&a), "http://127.0.0.1:1") { c.env(k, local(v)); }
+                let o = c.env("PAVILION_REPO", &api).output().unwrap();
+                (o.status.code().unwrap_or(-1), String::from_utf8_lossy(&o.stdout).to_string())
+            };
+            // Two of the three change, together. The third isn't pushed at all.
+            let (code, out) = run(SCRIPT, "job_a1", "echo v2 > a.txt; echo v2 > ../sources/web/a.txt; cat ../sources/app/a.txt", false);
+            assert_eq!(code, 0, "{out}");
+            assert!(out.contains("key src.main") && out.contains("\napp\n"), "{out}");
+            let r = parse_result(&out);
+            assert_eq!((r.pushed.as_deref(), r.branch.as_deref()), (Some("yes"), Some("task/fix-flaky")), "{out}");
+            assert!(out.contains("pavilion: in Web shop: pushed: yes") && out.contains("pavilion: in App: pushed: nothing"), "{out}");
+            assert!(r.diff_stat.contains(" web/a.txt | 2 +-") && r.diff_stat.lines().filter(|l| l.contains("changed")).collect::<Vec<_>>() == [" 2 files changed, 2 insertions(+), 2 deletions(-)"], "{}", r.diff_stat);
+            assert!(r.heads.as_ref().unwrap().0 == git(&api, &["rev-parse", "main"]), "{out}");
+            assert_eq!((git(&api, &["show", "task/fix-flaky:a.txt"]), git(&web, &["show", "task/fix-flaky:a.txt"])), ("v2".into(), "v2".into()));
+            assert!(git(&app, &["branch", "--list", "task/*"]).is_empty());
+            assert_eq!(git(&work.join("sources/web"), &["config", "core.sshCommand"]), "PAVILION_SSH_KEY=src.webwebwebweb ssh");
+            assert!(std::fs::read_to_string(home.join(".pavilion/system.md")).unwrap().contains("Web shop: ") );
+            // Someone else pushed the same line in one of them: that one is kept apart and named, the others are pushed.
+            let other = format!("git clone -q -b task/fix-flaky {0} {1}/o && cd {1}/o && echo theirs > a.txt && git -c user.name=o -c user.email=o@o commit -qam o && git push -q origin HEAD", web.display(), t.display());
+            let (code, out) = run(SCRIPT, "job_a1", &format!("({other}); echo v3 > a.txt; echo mine > ../sources/web/a.txt; echo v3 > ../sources/app/a.txt"), false);
+            assert_eq!(code, 76, "{out}");
+            assert!(parse_pushed(&out).unwrap().starts_with("kept (in Web shop: it conflicts with work pushed to task/fix-flaky meanwhile"), "{out}");
+            assert_eq!((git(&api, &["show", "task/fix-flaky:a.txt"]), git(&app, &["show", "task/fix-flaky:a.txt"])), ("v3".into(), "v3".into()));
+            assert_eq!((git(&web, &["show", "task/fix-flaky:a.txt"]), git(&web, &["show", "task/fix-flaky-rescue-job_a1:a.txt"])), ("theirs".into(), "mine".into()));
+            // Cut short: what was in each is saved, and the one nobody touched is left alone.
+            let (_, out) = run(SCRIPT, "job_b2", "echo cut > a.txt; echo cut > ../sources/app/b.txt", true);
+            assert!(parse_pushed(&out).is_none(), "{out}");
+            let (code, out) = run(CUT_SCRIPT, "job_b2", "", false);
+            assert_eq!((code, parse_pushed(&out).as_deref()), (0, Some("yes")), "{out}");
+            assert_eq!((git(&api, &["show", "task/fix-flaky:a.txt"]), git(&app, &["show", "task/fix-flaky:b.txt"])), ("cut".into(), "cut".into()));
+            // Commits that could not go: one file for each source that has some, and nothing for the others.
+            std::fs::write(work.join("sources/app/c.txt"), "late\n").unwrap();
+            git(&work.join("sources/app"), &["add", "."]); git(&work.join("sources/app"), &["commit", "-qm", "late"]);
+            let bundle = |dir: &str| { let o = Command::new(shell).arg("-c").arg(BUNDLE_SCRIPT).arg("sh").arg(dir).env("PAVILION_WORK", &work).output().unwrap(); assert!(o.status.success()); o.stdout.len() };
+            assert!(bundle("sources/app") > 0 && bundle("sources/web") == 0 && bundle("repo") == 0);
+            let _ = std::fs::remove_dir_all(&t);
+        }
     }
     #[cfg(unix)]
     fn script_scenario(shell: &str) {

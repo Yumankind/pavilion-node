@@ -255,7 +255,9 @@ fn capabilities(gpus: &Value, tools: &Value, models: &Value, sandboxes: &Value, 
     // `agent-jobs:scratch`: this node takes agent jobs with no repository (agent.rs `scratch`); the Gate sends one only then.
     if agent_jobs { c.push("agent-jobs".into()); c.push("agent-jobs:scratch".into());
         // `agent-jobs:merge`: two runs of one task may push its branch at once (agent.rs, the rescue branch).
-        c.push("agent-jobs:merge".into()); }
+        c.push("agent-jobs:merge".into());
+        // `agent-jobs:sources`: a job may have several code sources side by side (job_sources.rs).
+        c.push("agent-jobs:sources".into()); }
     // `jobs:keep`: the files of a job without a repository go back to the pavilion (keep.rs).
     if c.iter().any(|x| x.starts_with("sandbox:")) { c.push("jobs:keep".into()); }
     // `jobs:pictures`: an agent job's pictures, saved in /tmp/pavilion-show, go with its result (show.rs).

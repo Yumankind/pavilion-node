@@ -335,6 +335,29 @@ final class Feed: ObservableObject {
             }
         }
         if buffer.count > 4 << 20 { buffer.removeAll() } // never grow without end
+        if Date().timeIntervalSince(looked) > 60 { looked = Date(); Fresh.reopenIfReplaced() }
+    }
+    private var looked = Date.distantPast
+}
+
+/// An update replaces this app on disk, not the copy already running in the menu bar, and its feed (`status --follow`)
+/// is a process of its own that outlives the node's restarts. 11 Dec 2026: the copy opened on 10 Dec kept showing 0.4.0's
+/// screens, graphs missing, through two updates. So once a minute: when the app on disk says another version than this
+/// copy, this opens that one and quits (its feed stops with it). Once per run, so a failed open never loops.
+enum Fresh {
+    static let running = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
+    static var onDisk: String? {
+        (NSDictionary(contentsOf: Bundle.main.bundleURL.appendingPathComponent("Contents/Info.plist")) as? [String: Any])?["CFBundleShortVersionString"] as? String
+    }
+    private static var tried = false
+    static func reopenIfReplaced() {
+        guard !tried, let r = running, let d = onDisk, d != r else { return }
+        tried = true
+        let c = NSWorkspace.OpenConfiguration()
+        c.createsNewApplicationInstance = true
+        NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: c) { app, err in
+            DispatchQueue.main.async { if app != nil && err == nil { NSApp.terminate(nil) } }
+        }
     }
 }
 

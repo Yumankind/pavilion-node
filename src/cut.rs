@@ -39,7 +39,9 @@ pub const INTERRUPTED: &str = "interrupted: this machine's node stopped while it
 #[serde(tag = "work", rename_all = "lowercase")]
 pub enum Work {
     /// An agent's job on a task branch.
-    Repo { branch: String, base: String, rescue: Option<String>, by: String, agent: String },
+    Repo { branch: String, base: String, rescue: Option<String>, by: String, agent: String,
+        /// The first code source's key and the others beside it (job_sources.rs).
+        #[serde(default, skip_serializing_if = "Option::is_none")] key: Option<String>, #[serde(default, skip_serializing_if = "Vec::is_empty")] sources: Vec<crate::job_sources::Extra> },
     /// A job without a repository, whose files are kept.
     Files,
 }
@@ -85,7 +87,7 @@ fn next<R>(f: impl FnOnce(&mut HashMap<String, Cut>) -> R) -> R { f(NEXT.lock().
 /// This job's work is worth saving: an agent's on a branch (`a`), or a job's whose files are kept.
 pub fn expect(st: &state::State, job: &str, a: Option<&agent::AgentJob>, memory_mib: u64) {
     let work = match a.filter(|a| !a.scratch) {
-        Some(a) => Work::Repo { branch: a.branch.clone(), base: a.base.clone(), rescue: a.rescue.clone(), by: a.requested_by.0.clone(), agent: agent::agent_name(a.harness).into() },
+        Some(a) => Work::Repo { branch: a.branch.clone(), base: a.base.clone(), rescue: a.rescue.clone(), by: a.requested_by.0.clone(), agent: agent::agent_name(a.harness).into(), key: a.key.clone(), sources: a.sources.clone() },
         None => Work::Files,
     };
     next(|m| m.insert(job.into(), Cut { job: job.into(), pavilion: st.pavilion.clone(), machine: st.machine.clone(), sandbox: String::new(), memory_mib, at: now_ms(), work, cut: false, told: false }));
@@ -249,9 +251,10 @@ async fn save(c: &Cut, tried: u32) -> Result<Value, String> {
             let r = keep::deliver(&c.job, &st.gate, &st.pavilion, &key).await;
             Ok(end_of(&c.job, "", &r.err().map(capital).unwrap_or_default()))
         }
-        Work::Repo { branch, base, rescue, by, agent: name } => {
+        Work::Repo { branch, base, rescue, by, agent: name, key: source, sources } => {
             let mut env: Vec<(String, String)> = [("PAVILION_CUT", "1"), ("PAVILION_BRANCH", branch), ("PAVILION_BASE", base), ("PAVILION_REQUESTED_BY", by), ("PAVILION_AGENT_NAME", name)].map(|(k, v)| (k.to_string(), v.to_string())).into();
             if let Some(r) = rescue { env.push(("PAVILION_RESCUE".into(), r.clone())); }
+            env.extend(crate::job_sources::env(source.as_deref(), sources));
             let o = sandbox::save_in(&c.sandbox, &c.job, env, agent::CUT_SCRIPT, &st.gate, &st.pavilion, key).await.map_err(|e| e.to_string())?;
             let Some(pushed) = agent::parse_pushed(&o.output) else { return Err(format!("git didn't finish: {} {}", o.note, o.output.lines().last().unwrap_or_default())) };
             // Only our own lines: the pavilion looks for a model's limit in a failed job's output, and file names are in the rest.
@@ -259,8 +262,14 @@ async fn save(c: &Cut, tried: u32) -> Result<Value, String> {
             let mut more = String::new();
             if pushed != "nothing" && pushed.starts_with("no") {
                 if tried < 3 { return Err(pushed); }
-                let b = sandbox::exec_bytes(&c.sandbox, agent::BUNDLE_SCRIPT, "", None, BUNDLE, Duration::from_secs(120)).await.map_err(|e| format!("its commits couldn't be read out: {e}"))?;
-                more = capital(keep::leave_bundle(&c.job, &b)?);
+                let mut left: Vec<(String, Vec<u8>)> = vec![];
+                // Several code sources: each one's commits in a file of its own, the first one's too only if it has some.
+                let dirs: Vec<(String, String)> = if sources.is_empty() { vec![(String::new(), "work.bundle".into())] } else { std::iter::once(("repo".to_string(), "work.bundle".to_string())).chain(sources.iter().map(|s| (format!("sources/{}", s.dir), format!("{}.bundle", s.dir)))).collect() };
+                for (dir, file) in dirs {
+                    let b = sandbox::exec_bytes(&c.sandbox, agent::BUNDLE_SCRIPT, &dir, None, BUNDLE, Duration::from_secs(120)).await.map_err(|e| format!("its commits couldn't be read out: {e}"))?;
+                    if sources.is_empty() || !b.is_empty() { left.push((file, b)); }
+                }
+                more = capital(keep::leave_bundles(&c.job, left)?);
             }
             let mut m = end_of(&c.job, &said, &more);
             m["result"] = agent::parse_result(&o.output).to_json();
@@ -281,7 +290,7 @@ mod tests {
     fn what_was_cut_short_is_found_once_and_only_for_this_join() {
         let d = dir("find");
         let st = state::State { pavilion: "pv".into(), machine: "mch_1".into(), ..Default::default() };
-        let repo = Cut { work: Work::Repo { branch: "task/a".into(), base: "main".into(), rescue: None, by: "Ana".into(), agent: "Codex".into() }, ..cut("job_repo") };
+        let repo = Cut { work: Work::Repo { branch: "task/a".into(), base: "main".into(), rescue: None, by: "Ana".into(), agent: "Codex".into(), key: None, sources: vec![] }, ..cut("job_repo") };
         for c in [cut("job_a"), repo.clone(), cut("job_ended"), Cut { machine: "mch_old".into(), ..cut("job_other") }, Cut { told: true, ..cut("job_told") }] { write(&d, &c); }
         let found = |now| find_in(&d, &st, now, |j| j == "job_ended" || j == "job_told");
         let f = found(2_000);

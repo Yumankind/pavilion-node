@@ -164,6 +164,7 @@ pub async fn run_forever() -> Result<()> {
         crate::roles::socket_down(); // host renewals go back to HTTP until the socket is up again
         crate::outbox::socket_down(); // job ends wait on disk until the next socket (outbox.rs)
         crate::live::socket_down();
+        crate::media::link_down(); // nobody says when there is media work: asked for every few seconds again
         crate::platform::sleep::link_down();
         let jitter = rand::random::<u64>() % 1000;
         tokio::time::sleep(Duration::from_millis(backoff * 1000 + jitter)).await;
@@ -290,7 +291,7 @@ async fn session(running: Arc<Mutex<HashMap<String, Running>>>) -> Result<End> {
                 if v["t"] == "ready" || v["t"] == "pong" {
                     // The Gate took this machine's hello (`ready`) and answered a heartbeat (`pong`): a new version on
                     // trial after a self-update has proved itself (rollback.rs).
-                    if v["t"] == "ready" { got_ready = true } else { got_pong = true }
+                    if v["t"] == "ready" { got_ready = true; crate::media::link_up(&v) } else { got_pong = true }
                     if got_ready && got_pong && !proved {
                         proved = true; crate::rollback::healthy();
                         // Only now: going back to the version before this one would still need them.
@@ -337,6 +338,8 @@ async fn session(running: Arc<Mutex<HashMap<String, Running>>>) -> Result<End> {
                     if let Some(job) = v["job"].as_str().filter(|j| j.len() <= 64) { crate::outbox::ack(job); }
                 } else if v["t"] == "host" {
                     crate::roles::nudge(); // a role changed, or work is waiting for one this machine holds
+                } else if v["t"] == "media.wake" {
+                    crate::media::wake(); // media work may wait for this machine: it asks now (media/mod.rs run_loop)
                 } else if v["t"] == "host.roles" {
                     crate::roles::socket_answer(&v); // the answer to a renewal sent on this socket
                 } else if v["t"] == "model.call" {
@@ -1030,6 +1033,6 @@ mod tests {
     #[test]
     fn while_paused_only_what_ends_work_or_shows_the_pause_gets_in() {
         for t in ["ready", "pong", "job.stop", "turn.stop", "live.end", "model.cancel", "job.ack", "keys", "access"] { assert!(while_paused(t), "{t}"); }
-        for t in ["model.call", "stream.open", "screen.sources", "live.start", "live.consent", "live.room", "still.lease", "still.sealed", "screen.sealed", "sim", "device", "h264", "remote.asked", "host", "update", ""] { assert!(!while_paused(t), "{t}"); }
+        for t in ["model.call", "stream.open", "screen.sources", "live.start", "live.consent", "live.room", "still.lease", "still.sealed", "screen.sealed", "sim", "device", "h264", "remote.asked", "host", "media.wake", "update", ""] { assert!(!while_paused(t), "{t}"); }
     }
 }

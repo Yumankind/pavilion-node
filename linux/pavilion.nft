@@ -19,6 +19,9 @@ table inet pavilion {
     ip saddr 10.89.0.0/16 tcp dport 47100-47199 fib daddr . iif type local accept
     # Everything else from a job network: this machine's services, its DNS (aardvark), its LAN address.
     ip saddr 10.89.0.0/16 drop
+    # The brokers' ports from anywhere else: another computer on the network, your own containers. The broker already
+    # answers only the job it belongs to; this way nobody else gets to speak to it at all. This machine itself (lo) may.
+    iifname != "lo" tcp dport 47100-47199 drop
   }
   chain forward {
     type filter hook forward priority -10; policy accept;
