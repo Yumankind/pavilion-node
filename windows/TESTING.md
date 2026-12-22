@@ -120,6 +120,12 @@ A warm task (two steps with the same warm key) reuses one sandbox; it goes after
 - `pavilion-node service install`, sign out and in: the task "Cloud Pavilion node" runs, no console window appears
   (conhost --headless), the machine shows online. `schtasks /End /TN "Cloud Pavilion node"`, run it again: leftovers
   are swept. `pavilion-node service uninstall`.
+- After a crash: with the service running, end `pavilion-node.exe` in Task Manager. The task is set to start again after
+  a minute (`RestartOnFailure`), but Task Scheduler may count a killed program as finished: note whether it comes back
+  by itself, and after how long. If it doesn't, the machine stays offline until the next sign-in.
+- An account whose name has accents (`José`): `service install`, then `schtasks /Query /TN "Cloud Pavilion node" /XML`
+  names it by its number (`S-1-5-21-…`), and it starts at the next sign-in.
+- A join left half way (close the terminal at the 6 digits), then `join` again: expect it to go on, not "has a key already".
 - Key file: `icacls %LOCALAPPDATA%\pavilion-node\node.key` lists only you (no inherited entries); same for the folder.
 
 ## 12. A media job on CUDA
@@ -140,7 +146,8 @@ A warm task (two steps with the same warm key) reuses one sandbox; it goes after
 5. `pavilion-node models verify whisper-small`, then a transcription job (a voice message) from the console. During
    it, `nvidia-smi` on Windows shows whisper-cli's memory. The input was re-encoded first (`podman ps` shows a
    pav-media-… container for a moment). Cancel one mid-run: the runner and its children stop
-   (`wsl -d pavilion -u pavilion --exec pgrep -a whisper` empty).
+   (`wsl -d pavilion -u pavilion --exec pgrep -a whisper` empty). Start another job within 3 seconds of the cancel: it
+   runs to its end. Afterwards `ls -a /home/pavilion` in the distro shows no `.runner.*.pid`.
 
 ## 13. Unplugging the storage drive
 
@@ -168,6 +175,10 @@ Nothing here goes through WSL: check with Task Manager that no `wsl.exe` starts 
    `devices status` lists them. `icacls %ProgramData%\pavilion-node\ceiling`: owner Administrators, Users read only.
    Then, as a normal user, try to edit the file (expect access denied); copy it elsewhere, set
    `PAVILION_CEILING` to the copy and run `devices status`: expect it set aside ("isn't owned by Administrators").
+   The trap (audit of 21 Dec 2026; the script was only read, never run): delete `%ProgramData%\pavilion-node`, then as a
+   normal user `mklink /J %ProgramData%\pavilion-node C:\Users\Public\trap`, and run `ceiling.ps1` as administrator:
+   expect it to stop with "is a link to somewhere else", and nothing written in `trap`. Again with a plain folder made
+   by the normal user: expect "was made by an account that isn't an administrator".
 3. `pavilion-node devices scan lan --no-send`: expect services on the network (a printer, a TV, another computer).
    Windows Firewall may ask about pavilion-node on the first run: note what it asked.
 4. `pavilion-node devices scan ble --no-send` near a Bluetooth LE device (a phone with Bluetooth on is enough):

@@ -51,6 +51,9 @@ pub fn parse_ipv4s(out: &str) -> Vec<std::net::Ipv4Addr> {
     v.sort(); v.dedup(); v
 }
 
+/// Every address in a list of them, one a line, this computer's own ones: IPv6 too (`fe80::1%12`: the zone goes) and loopback.
+pub fn parse_ips(out: &str) -> Vec<std::net::IpAddr> { out.lines().filter_map(|l| l.trim().split('%').next()?.parse().ok()).collect() }
+
 /// The SID in `whoami /user /fo csv /nh` ("pc\name","S-1-5-21-…").
 pub fn parse_sid(out: &str) -> Option<String> {
     out.split(',').map(|f| f.trim().trim_matches('"')).find(|f| f.starts_with("S-1-") && f.len() < 200 && f[4..].bytes().all(|b| b.is_ascii_digit() || b == b'-')).map(String::from)
@@ -134,8 +137,9 @@ mod win {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     fn sys(name: &str) -> std::process::Command { let mut c = std::process::Command::new(system32(name)); c.creation_flags(CREATE_NO_WINDOW); c }
     fn powershell(script: &str) -> Option<String> {
-        let out = sys(r"WindowsPowerShell\v1.0\powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", script]).output().ok()?;
-        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).to_string())
+        let mut c = sys(r"WindowsPowerShell\v1.0\powershell.exe");
+        c.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+        crate::probe::run_cmd(c, 30, 1 << 20) // the link waits for some of these: never for ever
     }
     fn wide(p: &Path) -> Vec<u16> {
         let mut s = p.as_os_str().to_os_string();
@@ -192,7 +196,14 @@ mod win {
     /// The local ceiling must be owned by Administrators or SYSTEM, so a program running as this user can't have
     /// written it (ceiling.rs). node/windows/ceiling.ps1 makes the folder and file that way.
     /// Its folder too: whoever owns the folder can put another file in its place, or none.
-    pub fn admin_owned(p: &Path) -> std::result::Result<(), String> { owned_by_admins(p)?; p.parent().map_or(Ok(()), owned_by_admins) }
+    /// Neither may be a link (a junction needs no rights to make): what it leads to can be changed after it was looked at.
+    pub fn admin_owned(p: &Path) -> std::result::Result<(), String> {
+        for x in std::iter::once(p).chain(p.parent()) {
+            if std::fs::symlink_metadata(x).is_ok_and(|m| std::os::windows::fs::MetadataExt::file_attributes(&m) & 0x400 != 0) { return Err(format!("{} is a link to somewhere else, so the node can't trust it", x.display())); }
+            owned_by_admins(x)?;
+        }
+        Ok(())
+    }
 
     /// `C:\ProgramData` as Windows itself says it. The `ProgramData` variable can be set by anything that runs as this user,
     /// and would point the node at another ceiling, or none.
@@ -230,21 +241,9 @@ mod win {
         t.wHour * 60 + t.wMinute
     }
 
-    pub fn pid_alive(pid: i32) -> bool {
-        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
-        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
-        if pid <= 0 { return false; }
-        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid as u32) };
-        if h.is_null() { return false; }
-        let mut code = 0u32;
-        let ok = unsafe { GetExitCodeProcess(h, &mut code) } != 0;
-        unsafe { CloseHandle(h) };
-        ok && code == STILL_ACTIVE as u32
-    }
-
     pub fn exposed_ports() -> Vec<u16> {
         let mut all = String::new();
-        for p in ["TCP", "TCPv6"] { if let Ok(o) = sys("netstat.exe").args(["-ano", "-p", p]).output() { all.push_str(&String::from_utf8_lossy(&o.stdout)); } }
+        for p in ["TCP", "TCPv6"] { let mut c = sys("netstat.exe"); c.args(["-ano", "-p", p]); if let Some(o) = crate::probe::run_cmd(c, 15, 16 << 20) { all.push_str(&o); all.push('\n'); } }
         parse_netstat(&all)
     }
 
@@ -252,6 +251,9 @@ mod win {
     pub fn host_ipv4s() -> Vec<String> {
         powershell("Get-NetIPAddress -AddressFamily IPv4 | ForEach-Object IPAddress").map(|o| parse_ipv4s(&o).iter().map(|i| i.to_string()).collect()).unwrap_or_default()
     }
+
+    /// All of this PC's addresses, IPv6 and loopback included; none when PowerShell gave no answer (caps.rs refuses then).
+    pub fn own_ips() -> Vec<std::net::IpAddr> { powershell("Get-NetIPAddress | ForEach-Object IPAddress").map(|o| parse_ips(&o)).unwrap_or_default() }
 
     /// Some(true) when BitLocker protects drive `root` ("D:\"), read the way Explorer does (no administrator needed,
     /// and unlike manage-bde's output, not translated).
@@ -286,8 +288,8 @@ mod win {
 
     fn install() -> Result<String> {
         let exe = std::env::current_exe()?.to_string_lossy().to_string();
-        let user = String::from_utf8_lossy(&sys("whoami.exe").output()?.stdout).trim().to_string();
-        if user.is_empty() { bail!("couldn't tell who is logged on (whoami)"); }
+        // By the account's number, not its name: whoami writes a name with accents in the console's old alphabet.
+        let user = sid().context("couldn't tell who is logged on (whoami)")?;
         let x = task_xml(&exe, &user).map_err(|e| anyhow!(e))?;
         // Task Scheduler reads UTF-16 with a byte order mark.
         let f = crate::state::dir().join("task.xml");
@@ -299,7 +301,8 @@ mod win {
         Ok(user)
     }
     fn task_exists() -> bool { sys("schtasks.exe").args(["/Query", "/TN", TASK]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().map_or(false, |s| s.success()) }
-    /// Windows has no run lock yet (state.rs): the node runs when it wrote live.json in the last few seconds.
+    /// Whether a node runs and answers: it wrote live.json in the last few seconds. (Its lock, state.rs `run_lock`, says
+    /// only that one started.)
     fn wait_running(secs: u64, want: bool) -> bool {
         let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
         loop {
@@ -391,10 +394,22 @@ mod tests {
         assert!(parse_netstat("").is_empty());
     }
 
+    /// windows/ceiling.ps1, checked as text (nothing here runs PowerShell): it looks at a folder that is there already
+    /// before it uses it, closes it, and only then makes the file, new.
+    #[test]
+    fn the_ceilings_folder_is_checked_and_closed_before_the_file_is_made() {
+        let s = include_str!("../../windows/ceiling.ps1");
+        let at = |x: &str| s.find(x).unwrap_or_else(|| panic!("{x}"));
+        let steps = [at("Assert-Plain $Dir"), at("GetOwner("), at("New-Item -ItemType Directory"), at("icacls.exe $Dir /inheritance:r"), at("Remove-Item -Force -LiteralPath $File"), at("[IO.FileMode]::CreateNew")];
+        assert!(steps.windows(2).all(|w| w[0] < w[1]), "{steps:?}");
+        assert!(!s.contains("Copy-Item") && !s.contains("New-Item -ItemType Directory -Force"));
+    }
+
     #[test]
     fn addresses_sids_and_bitlocker() {
         assert_eq!(parse_ipv4s("192.168.1.20\r\n127.0.0.1\r\n172.22.16.1\r\n169.254.3.4\r\nnot an ip\r\n192.168.1.20\r\n").iter().map(|i| i.to_string()).collect::<Vec<_>>(),
             vec!["172.22.16.1", "192.168.1.20"]);
+        assert_eq!(parse_ips("fe80::a1%12\r\n192.168.1.20\r\n::1\r\n127.0.0.1\r\nnot an ip\r\n").iter().map(|i| i.to_string()).collect::<Vec<_>>(), ["fe80::a1", "192.168.1.20", "::1", "127.0.0.1"]);
         assert_eq!(parse_sid("\"desktop-1\\bruno\",\"S-1-5-21-111-222-333-1001\"\r\n").as_deref(), Some("S-1-5-21-111-222-333-1001"));
         assert_eq!(parse_sid("\"x\",\"S-1-5-21-1; del *\""), None);
         assert_eq!(icacls_args(r"C:\Users\b\AppData\Local\pavilion-node", "S-1-5-21-1-1001", true),

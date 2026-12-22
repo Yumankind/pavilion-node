@@ -92,9 +92,10 @@ pub async fn ensure(spec: Spec<'_>, ctl: &Ctl) -> Result<String, Stop> {
     let mut sc = std::process::Command::new(&spec.argv[0]);
     sc.args(&spec.argv[1..]).current_dir(spec.cwd).env_clear().envs(spec.env.iter().cloned()).stdin(std::process::Stdio::null())
         .stdout(log.try_clone().map_err(|e| Stop::Failed(e.to_string()))?).stderr(log);
-    let mut cmd = tokio::process::Command::from(crate::platform::runner_cmd(sc));
+    let (sc, run) = crate::platform::runner_cmd(sc);
+    let mut cmd = tokio::process::Command::from(sc);
     let child = cmd.spawn().map_err(|e| Stop::Failed(format!("couldn't start the {} server: {e}", spec.name)))?;
-    let pgid = child.id().unwrap_or(0) as i32;
+    let pgid = crate::platform::runner_id(child.id(), run);
     PGID.store(pgid, Ordering::Relaxed);
     eprintln!("media: starting the {} server on 127.0.0.1:{}", spec.name, spec.port);
     *slot().lock().await = Some(Running { name: spec.name, port: spec.port, pgid, last: Instant::now(), child });

@@ -1,15 +1,11 @@
 //! What this machine has (docs/MACHINES.md §4). A claim, used to pick machines, never to trust them.
 //! No serial numbers, MAC addresses or user names. `pavilion-node inventory` prints exactly what would be sent.
 use serde_json::{json, Value};
-use std::process::Command;
 use std::time::Duration;
 
-fn run(cmd: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(cmd).args(args).output().ok()?;
-    if !out.status.success() { return None; }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if s.is_empty() { None } else { Some(s) }
-}
+/// One of the system's own programs, 20 s at most: a driver's tool that hangs (nvidia-smi after a driver update does)
+/// costs one line of the inventory, not the whole of it (audit of 21 Dec 2026).
+fn run(cmd: &str, args: &[&str]) -> Option<String> { crate::probe::run(cmd, args, 20, 8 << 20) }
 
 fn first_line(s: Option<String>) -> Option<String> { s.map(|s| s.lines().next().unwrap_or("").trim().to_string()) }
 
@@ -283,8 +279,10 @@ fn hardware_capabilities(hw: &Value) -> Vec<String> {
 pub async fn collect() -> Value {
     let s = crate::guard::sample();
     let limits = crate::guard::Limits::defaults(&s);
-    let (g, t, sb) = (gpus(), tools(), sandboxes());
-    let hw = tokio::task::spawn_blocking(crate::hardware::collect).await.unwrap_or(Value::Null);
+    // Each of these starts programs and waits for them: on threads of their own, never on the ones the link runs on.
+    let aside = |f: fn() -> Value| async move { tokio::task::spawn_blocking(f).await.unwrap_or(Value::Null) };
+    let (g, t, sb, hw, osv, cpuv, xc, pw, mvm) = tokio::join!(aside(gpus), aside(tools), aside(sandboxes), aside(crate::hardware::collect), aside(os), aside(cpu), aside(xcode), aside(power), aside(macos_vm));
+    let platform = aside(|| json!(crate::media::catalog::platform())).await;
     let caps_hw = hardware_capabilities(&hw);
     let cfg = crate::state::config();
     let runtimes = model_runtimes(&crate::relay::Bases::from_config(&cfg)).await;
@@ -297,14 +295,13 @@ pub async fn collect() -> Value {
     let mut caps = capabilities(&g, &t, &m, &sb, &harnesses); caps.extend(caps_hw);
     // macOS VMs (sandbox/macos_vm.rs, MACHINES.md §13c): the helper and at least one ready Xcode image. The router
     // places `sandbox: macos-vm` work only where this is reported, and counts `macos_vms` on the live line.
-    let mvm = macos_vm();
     if mvm["ready"] == true { caps.push("sandbox:macos-vm".into()); }
     // Work from members' own agents (remote.rs, MACHINES.md §5e): a worker image here, a strong sandbox, and the ceiling's
     // jobs: kinds allowing `remote`. The pavilion also needs the owner's switch; this says only that the node can.
     if agent.is_some() && !cfg!(windows) && crate::ceiling::load_jobs().is_ok_and(|j| j.allows_kind("remote").is_ok()) { caps.push("remote-jobs".into()); }
     caps.sort(); caps.dedup();
     let mut v = json!({
-        "os": os(), "cpu": cpu(),
+        "os": osv, "cpu": cpuv,
         "memory_mib": s.mem_total_mib,
         "disk": { "free_mib": s.disk_free_mib, "total_mib": s.disk_total_mib },
         "gpus": g, "sandboxes": sb, "tools": t, "local_models": m,
@@ -320,12 +317,12 @@ pub async fn collect() -> Value {
         "slots": { "vm_budget_mib": limits.vm_budget_mib(&s), "small_1gib": crate::guard::slots(&s, &limits, 1024), "large_3gib": crate::guard::slots(&s, &limits, 3072),
                    "small_now": crate::guard::slots_now(&s, &limits, 1024, 0), "large_now": crate::guard::slots_now(&s, &limits, 3072, 0), "vm_storage": s.storage,
                    "owner_reserve_mib": limits.owner_reserve_mib, "disk_floor_mib": limits.disk_floor_mib },
-        "platform": crate::media::catalog::platform(),
+        "platform": platform,
         "media_models": crate::media::catalog::report(&crate::media::catalog::catalog()),
         "model_storage": crate::media::catalog::storage_report(&crate::media::catalog::storage()),
         "media_loaded_model": crate::media::loaded_model(),
         // The capability record's new fields (docs/WORK-ROUTING.md §4): simulators for iOS work, and the power state.
-        "xcode": xcode(), "power": power(),
+        "xcode": xc, "power": pw,
         // What the macOS VMs offer: images by name with their Xcode, runtimes and devices; why not, when they can't run.
         "macos_vm": mvm,
         // This machine's own account slots (accounts.rs, WORK-ROUTING §9): labels and states only, never a credential.
@@ -377,6 +374,7 @@ pub async fn cli(what: Option<&str>) -> anyhow::Result<()> {
         None => {
             println!("{}", serde_json::to_string_pretty(&collect().await)?);
             eprintln!("(the software list goes as its own message: pavilion-node inventory software; devices on the network: pavilion-node inventory lan)");
+            for l in crate::platform::gaps::hardware(crate::platform::gaps::HERE) { eprintln!("Not in it: {l}."); }
         }
         Some("software") => println!("{}", serde_json::to_string_pretty(&tokio::task::spawn_blocking(crate::software::collect).await?)?),
         Some("lan") => match crate::lan::collect().await {

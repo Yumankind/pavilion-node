@@ -742,7 +742,7 @@ async fn fetch_identity(gate: &str, pavilion: &str, key: &ed25519_dalek::Signing
     for (k, v) in crate::signing::signed_headers(key, &host, "POST", &path, &body) { rb = rb.header(k, v); }
     let r = rb.body(body).send().await?;
     let st = r.status();
-    let b = r.bytes().await?;
+    let b = crate::devices::standards::net::body_capped(r, 4 << 20, "the pavilion's answer").await.map_err(|e| anyhow!(e))?;
     if !st.is_success() { return Err(anyhow!("the pavilion didn't give the signing identity: {}", serde_json::from_slice::<Value>(&b).ok().and_then(|v| v["error"].as_str().map(String::from)).unwrap_or_else(|| st.to_string()))); }
     let v: Value = serde_json::from_slice(&b)?;
     let sealed = crate::signing::unb64(v["sealed"].as_str().ok_or_else(|| anyhow!("nothing sealed"))?).map_err(|_| anyhow!("the sealed identity isn't base64url"))?;

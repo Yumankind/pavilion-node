@@ -86,19 +86,19 @@ pub fn dir() -> PathBuf { crate::state::dir().join("devices") }
 pub struct Seen { path: PathBuf, lock: std::sync::Mutex<()> }
 impl Seen {
     pub fn at(dir: &Path) -> Seen { Seen { path: dir.join("seen.json"), lock: std::sync::Mutex::new(()) } }
-    fn read(&self) -> serde_json::Map<String, Value> { std::fs::read(&self.path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| v.as_object().cloned()).unwrap_or_default() }
-    pub fn contains(&self, act: &str) -> bool { let _g = self.lock.lock().unwrap(); self.read().contains_key(act) }
+    fn read(&self) -> Result<serde_json::Map<String, Value>, String> { crate::orders::used(&self.path) }
+    pub fn contains(&self, act: &str) -> bool { let _g = self.lock.lock().unwrap(); self.read().is_ok_and(|m| m.contains_key(act)) }
     /// Marks `act` seen. false if it already was. Entries are kept a day past their expiry.
     pub fn first_time(&self, act: &str, expires_at: u64, now: u64) -> Result<bool, String> {
         let _g = self.lock.lock().unwrap();
-        let mut m = self.read();
+        let mut m = self.read()?;
         if m.contains_key(act) { return Ok(false); }
         m.retain(|_, v| v.as_u64().unwrap_or(0) + 86_400 > now);
         m.insert(act.to_string(), json!(expires_at));
         write_private(&self.path, &serde_json::to_vec(&m).unwrap()).map_err(|e| format!("can't remember the action: {e}"))?;
         Ok(true)
     }
-    pub fn len(&self) -> usize { self.read().len() }
+    pub fn len(&self) -> usize { self.read().map_or(0, |m| m.len()) }
 }
 
 /// The history the person can read: one JSON line per action, newest last.
@@ -346,6 +346,8 @@ pub async fn handle(side: &dyn Side, ctx: &Ctx, payload: &str, sig: &str) -> Out
     }
 }
 
+/// Photos, recordings and pictures of the screen left by a run that stopped in the middle of one: gone at the next start.
+fn clear_captures(dir: &Path) { for d in ["capture", "preview"] { let _ = std::fs::remove_dir_all(dir.join(d)); } }
 /// Captures are written to a private folder only while they're shown, then removed.
 fn preview_file(dir: &Path, act: &str, ctype: &str, bytes: &[u8]) -> Option<PathBuf> {
     let ext = match ctype { "image/jpeg" => "jpg", "image/png" => "png", "video/mp4" => "mp4", "audio/mp4" => "m4a", "audio/wav" => "wav", _ => return None };
@@ -433,7 +435,7 @@ impl Real {
         if !body.is_empty() || method != "GET" { rb = rb.header("content-type", ctype).body(body); }
         let r = rb.send().await.map_err(|e| failure_words(&e, &self.host, self.timeout_s))?;
         let s = r.status().as_u16();
-        Ok((s, r.bytes().await.map_err(|e| failure_words(&e, &self.host, self.timeout_s))?.to_vec()))
+        Ok((s, standards::net::body_capped(r, 256 << 20, "the Gate's answer").await?))
     }
 }
 impl video::Link for Real {
@@ -517,6 +519,7 @@ pub fn incoming(v: &Value) -> bool {
 
 /// Polls the inbox (the fallback when a socket message is lost) and keeps the Gate's copy of the ceiling current.
 pub async fn run_loop() {
+    clear_captures(&dir());
     let mut mirrored: Option<String> = None;
     let mut quiet_404 = false;
     let mut backoff = Backoff::default();
@@ -572,6 +575,10 @@ pub async fn cli(args: &[String]) -> anyhow::Result<()> {
         // Only the device side (inbox polling and the ceiling mirror), without jobs: for trying devices on a computer.
         ["run"] => { run_loop().await; Ok(()) }
         ["history"] => history(20),
+        ["forget-certificate", hub] => {
+            println!("{}", if standards::net::forget_certificate(&dir().join(standards::net::CERTS), hub)? { format!("Forgotten. The next certificate {hub} shows is the one kept.") } else { format!("No certificate is kept for {hub}.") });
+            Ok(())
+        }
         ["history", n] => history(n.parse().unwrap_or(20)),
         ["scan", kind, rest @ ..] if *kind == "ble" || *kind == "lan" => {
             #[cfg(target_os = "macos")]
@@ -588,7 +595,7 @@ pub async fn cli(args: &[String]) -> anyhow::Result<()> {
             if helper::delegate_to_app(args)? { return Ok(()); }
             test(tool, rest.first().copied()).await
         }
-        _ => anyhow::bail!("usage: pavilion-node devices status [--json] | history [n] | scan ble|lan|obd|home|cast|printers|cameras [seconds] [--no-send] [--no-ble] | scan modbus <host[:port]> | test <tool>|ask|preview ['{{json args}}'] | run"),
+        _ => anyhow::bail!("usage: pavilion-node devices status [--json] | history [n] | forget-certificate <hub> | scan ble|lan|obd|home|cast|printers|cameras [seconds] [--no-send] [--no-ble] | scan modbus <host[:port]> | test <tool>|ask|preview ['{{json args}}'] | run"),
     }
 }
 
@@ -604,6 +611,7 @@ async fn status() -> anyhow::Result<()> {
         println!("  quiet hours: {}", d.quiet.map(|(a, b)| format!("{}–{} {}", hm(a), hm(b), ceiling::local_tz())).unwrap_or_else(|| "none".into()));
         println!("  allowed with nobody here: {}", if d.unattended.is_empty() { "nothing (every action asks)".into() } else { d.unattended.iter().cloned().collect::<Vec<_>>().join(", ") });
     }
+    if let Some(l) = asking_line(crate::platform::gaps::HERE) { println!("{l}"); }
     match crate::state::load() { Ok(s) => println!("Pavilion: {} as {}", s.pavilion, s.machine), Err(_) => println!("Pavilion: not joined (`pavilion-node join`)") }
     println!("Actions remembered (single use): {}", Seen::at(&dir()).len());
     #[cfg(target_os = "macos")]
@@ -615,6 +623,9 @@ async fn status() -> anyhow::Result<()> {
     println!("{}", windows::status());
     Ok(())
 }
+
+/// "every action asks" above is only half of it where nothing can ask.
+fn asking_line(s: crate::platform::gaps::System) -> Option<String> { crate::platform::gaps::asking(s).map(|l| format!("Asking: {l}.")) }
 
 /// The same as `status`, for Pavilion Monitor's Devices page: what the ceiling allows, this Mac's permissions for the
 /// app (read without asking), the last 20 device actions. No keys, no payloads.
@@ -630,7 +641,7 @@ async fn status_json() -> Value {
     json!({ "ceiling": { "source": c.source, "problem": c.problem, "capabilities": c.devices.capabilities, "agents": c.devices.agents,
             "unattended": c.devices.unattended, "quiet": c.devices.quiet.map(|(a, b)| format!("{:02}:{:02}-{:02}:{:02}", a / 60, a % 60, b / 60, b % 60)) },
         "permissions": permissions, "history": history,
-        "joined": crate::state::load().is_ok(), "scans": ["ble", "lan", "home", "cast", "printers", "cameras", "obd"] })
+        "asking": crate::platform::gaps::asking(crate::platform::gaps::HERE), "joined": crate::state::load().is_ok(), "scans": ["ble", "lan", "home", "cast", "printers", "cameras", "obd"] })
 }
 
 fn history(n: usize) -> anyhow::Result<()> {
@@ -725,6 +736,21 @@ async fn test(tool: &str, args: Option<&str>) -> anyhow::Result<()> {
 mod tests {
     use super::envelope::tests::{envelope, gate_key, signed, ME, NOW, PAV};
     use super::*;
+
+    #[test]
+    fn a_damaged_list_of_used_actions_lets_nothing_through_and_captures_dont_stay() {
+        let d = std::env::temp_dir().join(format!("pav-seen-{}", rand::random::<u32>()));
+        let s = Seen::at(&d);
+        assert!(s.first_time("act_1", 100, 50).unwrap() && !s.first_time("act_1", 100, 50).unwrap());
+        std::fs::write(d.join("seen.json"), b"{\"act_1\": 1").unwrap();
+        assert!(s.first_time("act_1", 100, 50).unwrap_err().contains("Delete that file"));
+        // The same rule for signed orders (orders.rs).
+        assert!(crate::orders::used(&d.join("seen.json")).is_err() && crate::orders::used(&d.join("none.json")).unwrap().is_empty());
+        for f in ["capture/a.jpg", "preview/b.png"] { std::fs::create_dir_all(d.join(f).parent().unwrap()).unwrap(); std::fs::write(d.join(f), b"x").unwrap(); }
+        clear_captures(&d);
+        assert!(!d.join("capture").exists() && !d.join("preview").exists() && d.join("seen.json").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
     use std::sync::Mutex;
 
     /// A stand-in for the Gate, the person and the hardware: records every Gate call, answers as scripted.

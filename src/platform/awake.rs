@@ -8,7 +8,9 @@
 //! Either way only on mains power, and never while the node is paused: on macOS it is `caffeinate -s -w <node pid>`,
 //! whose assertion counts on AC power only (on battery the Mac sleeps as usual) and ends with this process however it
 //! ends. The display still sleeps; closing a laptop's lid still sleeps it unless macOS keeps it awake for an external
-//! display. Other systems: the setting is kept and shown, nothing is held (their service managers decide).
+//! display. Other systems: the setting is kept, nothing is held, and every place that
+//! shows the setting says so (gaps.rs).
+use super::gaps::{self, System};
 use serde_json::{json, Value};
 use std::sync::Mutex;
 
@@ -57,27 +59,31 @@ fn start() -> Option<std::process::Child> {
 fn start() -> Option<std::process::Child> { None }
 
 /// For the Settings page.
-pub fn state(live: &Value) -> Value { json!({ "mode": mode().word(), "holding": live["awake"].as_bool().unwrap_or(false) }) }
+pub fn state(live: &Value) -> Value { shown(mode(), live, gaps::HERE) }
+fn shown(m: Mode, live: &Value, s: System) -> Value {
+    json!({ "mode": m.word(), "holding": live["awake"].as_bool().unwrap_or(false), "works_here": gaps::keep_awake(s).is_none(), "note": gaps::keep_awake(s) })
+}
 
 /// `pavilion-node keep-awake [off|working|always]`.
 pub fn cli(args: &[String]) -> anyhow::Result<()> {
     match args.first().map(|s| s.as_str()) {
-        None => { println!("keep awake: {}", explain(mode())); Ok(()) }
+        None => { println!("keep awake: {}", explain(mode(), gaps::HERE)); Ok(()) }
         Some(w) => {
             let m = Mode::parse(w).ok_or_else(|| anyhow::anyhow!("usage: pavilion-node keep-awake off|working|always"))?;
             crate::state::set_config("keep_awake", json!(m.word()))?;
-            println!("keep awake: {} (the running node picks it up within 10 s)", explain(m));
+            println!("keep awake: {}{}", explain(m, gaps::HERE), if gaps::keep_awake(gaps::HERE).is_none() { " (the running node picks it up within 10 s)" } else { "" });
             Ok(())
         }
     }
 }
 
-pub fn explain(m: Mode) -> &'static str {
-    match m {
+pub fn explain(m: Mode, s: System) -> String {
+    let words = match m {
         Mode::Off => "off: this computer sleeps as usual",
         Mode::Working => "while work runs here, on mains power",
         Mode::Always => "always while the node runs, on mains power",
-    }
+    };
+    match gaps::keep_awake(s) { Some(why) if m != Mode::Off => format!("{} chosen, but {why}", m.word()), _ => words.to_string() }
 }
 
 #[cfg(test)]
@@ -93,5 +99,19 @@ mod tests {
         assert_eq!(Mode::parse("always"), Some(Mode::Always));
         assert_eq!(Mode::parse("on"), None, "only the three words");
         for m in [Mode::Off, Mode::Working, Mode::Always] { assert_eq!(Mode::parse(m.word()), Some(m)); }
+    }
+
+    /// Audit of 21 Dec 2026: Linux and Windows took the choice, said "always while the node runs", and held nothing.
+    #[test]
+    fn a_choice_that_does_nothing_here_says_so() {
+        for s in [System::Linux, System::Windows] {
+            for m in [Mode::Working, Mode::Always] { let t = explain(m, s); assert!(t.contains("does nothing") && !t.contains("while the node runs"), "{t}"); }
+            assert_eq!(explain(Mode::Off, s), "off: this computer sleeps as usual");
+            let v = shown(Mode::Always, &json!({}), s);
+            assert!(v["works_here"] == false && v["note"].as_str().unwrap().contains("does nothing"), "{v}");
+        }
+        assert!(explain(Mode::Always, System::Mac).contains("while the node runs"));
+        let v = shown(Mode::Always, &json!({ "awake": true }), System::Mac);
+        assert!(v["works_here"] == true && v["holding"] == true && v["note"].is_null(), "{v}");
     }
 }

@@ -290,8 +290,12 @@ impl Bridge {
     /// Sends one batch. A 401 means the bridge was removed from the pavilion: it stops.
     pub async fn send(&mut self, http: &reqwest::Client) -> Result<Value> {
         let (dev, pav) = (self.cfg.device.clone().ok_or_else(|| anyhow!("not joined"))?, self.cfg.joined.clone().unwrap_or_default());
+        let (had, lan) = (self.buf.clone(), self.kept_on_lan);
         let body = self.batch(now_s());
-        let (s, v) = self.call(http, &dev, &format!("/p/{pav}/iot/up"), &body).await?;
+        let sent = self.call(http, &dev, &format!("/p/{pav}/iot/up"), &body).await;
+        // Not taken (no network, a Gate in trouble, or asked to wait): the readings go with the next batch, not lost.
+        if !matches!(sent, Ok((s, _)) if s != 429 && s < 500) { (self.buf, self.kept_on_lan) = (had, lan); }
+        let (s, v) = sent?;
         match s {
             200 => { self.note_answer(&v); Ok(v) }
             401 => bail!("the pavilion removed this bridge: {}", v["error"].as_str().unwrap_or("")),
@@ -315,30 +319,48 @@ pub async fn run(dir: &Path) -> Result<()> {
     let broker = parse_broker(&b.cfg.broker).map_err(|e| anyhow!(e))?;
     let http = crate::tls::builder().timeout(Duration::from_secs(20)).build()?;
     b.join(&http).await?;
-    let addr = resolve_broker(&broker.host, broker.port).await.map_err(|e| anyhow!(e))?;
+    listen(&mut b, &http, &broker, || { let h = broker.host.clone(); Box::pin(async move { resolve_broker(&h, broker.port).await }) }).await
+}
+
+type Finding = std::pin::Pin<Box<dyn std::future::Future<Output = Result<SocketAddr, String>> + Send>>;
+/// The broker's messages in, for as long as the bridge isn't removed. `resolve` finds (and checks) the broker's address
+/// again for every connection: a router that gave the broker another address since is followed, and an address that is
+/// no longer a LAN one is refused then too (audit of 21 Dec 2026: it kept the first address for ever).
+async fn listen(b: &mut Bridge, http: &reqwest::Client, broker: &BrokerAddr, resolve: impl Fn() -> Finding) -> Result<()> {
     let client_id = format!("pavilion-bridge-{}", &b.fingerprint()[..8].to_lowercase().replace(['-', '_'], "x"));
-    if broker.websocket() { return run_ws(&mut b, &http, &broker, addr, &client_id).await; }
-    let mut o = MqttOptions::new(client_id, addr.ip().to_string(), addr.port());
-    o.set_keep_alive(Duration::from_secs(30));
-    o.set_clean_session(true);
-    o.set_max_packet_size(64 * 1024, 16 * 1024);
-    if let Some(l) = &b.cfg.login { let (u, p) = l.split_once(':').ok_or_else(|| anyhow!("the broker login is user:password"))?; o.set_credentials(u, p); }
-    let (client, mut ev) = AsyncClient::new(o, 64);
+    if broker.websocket() { return run_ws(b, http, broker, resolve, &client_id).await; }
     let mut tick = tokio::time::interval(SEND_EVERY);
     eprintln!("bridge: {} through {} ({} map, topics {})", b.cfg.device.clone().unwrap_or_default(), b.cfg.broker, b.cfg.map, b.cfg.topics.join(", "));
     loop {
-        tokio::select! {
-            e = ev.poll() => match e {
+        let addr = match resolve().await {
+            Ok(a) => a,
+            Err(e) => { eprintln!("bridge: the broker: {e}"); b.tick(http).await?; tokio::time::sleep(AGAIN).await; continue; }
+        };
+        let mut o = MqttOptions::new(client_id.clone(), addr.ip().to_string(), addr.port());
+        o.set_keep_alive(Duration::from_secs(30));
+        o.set_clean_session(true);
+        o.set_max_packet_size(64 * 1024, 16 * 1024);
+        if let Some(l) = &b.cfg.login { let (u, p) = l.split_once(':').ok_or_else(|| anyhow!("the broker login is user:password"))?; o.set_credentials(u, p); }
+        let (client, mut ev) = AsyncClient::new(o, 64);
+        loop {
+            // One look at the broker is waited for to its end, whatever is sent meanwhile: given up at each batch, a
+            // connection that takes longer than the time between two would start over for ever, and say nothing.
+            let e = {
+                let look = ev.poll();
+                tokio::pin!(look);
+                loop { tokio::select! { e = &mut look => break e, _ = tick.tick() => b.tick(http).await? } }
+            };
+            match e {
                 Ok(Event::Incoming(Packet::ConnAck(_))) => {
                     // Subscribed again after every connection: only the filters the person named.
                     for f in &b.cfg.topics { let _ = client.try_subscribe(f.clone(), QoS::AtMostOnce); }
                 }
                 Ok(Event::Incoming(Packet::Publish(p))) => { b.take(&p.topic, &p.payload, now_s()); }
                 Ok(_) => {}
-                Err(e) => { eprintln!("bridge: the broker: {e}"); tokio::time::sleep(Duration::from_secs(2)).await; }
-            },
-            _ = tick.tick() => b.tick(&http).await?,
+                Err(e) => { eprintln!("bridge: the broker: {e}"); break; }
+            }
         }
+        tokio::time::sleep(AGAIN).await;
     }
 }
 
@@ -355,10 +377,13 @@ impl Bridge {
     }
 }
 
-/// The same bridge, to a broker reachable only over a WebSocket (IOT.md §20f): connected to the address already
+/// Between two tries to reach the broker.
+const AGAIN: Duration = Duration::from_secs(2);
+
+/// The same bridge, to a broker reachable only over a WebSocket (IOT.md §20f): connected to an address just
 /// checked, subscribed again after every connection to the person's topics only, a PINGREQ every 15 s, and the same
 /// batches. It never publishes.
-async fn run_ws(b: &mut Bridge, http: &reqwest::Client, broker: &BrokerAddr, addr: SocketAddr, client_id: &str) -> Result<()> {
+async fn run_ws(b: &mut Bridge, http: &reqwest::Client, broker: &BrokerAddr, resolve: impl Fn() -> Finding, client_id: &str) -> Result<()> {
     let ca = match &b.cfg.ca { Some(pem) => Some(pem.clone().into_bytes()), None => None };
     let url = broker.shown();
     let topics = b.cfg.topics.clone();
@@ -368,6 +393,7 @@ async fn run_ws(b: &mut Bridge, http: &reqwest::Client, broker: &BrokerAddr, add
     loop {
         let lg = login.as_deref().and_then(|l| l.split_once(':'));
         let session = async {
+            let addr = resolve().await.map_err(|e| anyhow!(e))?;
             let mut s = crate::mqtt_ws::Session::open(&url, addr, ca.as_deref(), client_id, lg, 30).await?;
             s.subscribe(&topics).await?;
             anyhow::Ok(s)
@@ -377,7 +403,7 @@ async fn run_ws(b: &mut Bridge, http: &reqwest::Client, broker: &BrokerAddr, add
             Err(e) => {
                 eprintln!("bridge: the broker: {e}");
                 b.tick(http).await?;
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                tokio::time::sleep(AGAIN).await;
                 continue;
             }
         };
@@ -395,7 +421,7 @@ async fn run_ws(b: &mut Bridge, http: &reqwest::Client, broker: &BrokerAddr, add
                 _ = tick.tick() => b.tick(http).await?,
             }
         }
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::time::sleep(AGAIN).await;
     }
 }
 
@@ -475,6 +501,65 @@ mod tests {
         d
     }
     fn cfg(map: &str) -> Config { Config { gate: "http://127.0.0.1:9".into(), pavilion: Some("acme".into()), broker: "127.0.0.1:1883".into(), map: map.into(), topics: default_topics(map), secret: "WL3VDB34QS".into(), ..Default::default() } }
+
+    #[tokio::test]
+    async fn a_broker_that_moved_is_found_again() {
+        use tokio::io::AsyncReadExt;
+        let (old, new) = (tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(), tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let (a, z) = (old.local_addr().unwrap(), new.local_addr().unwrap());
+        for broker in ["127.0.0.1:1883", "ws://127.0.0.1:1883/mqtt"] {
+            let d = tmp();
+            let mut b = Bridge::create(&d, cfg("tasmota")).unwrap();
+            let broker = parse_broker(broker).unwrap();
+            let asked = std::cell::Cell::new(0);
+            // The first time it is at the old address; then a moment with no answer; then at the new one.
+            let resolve = || -> Finding { asked.set(asked.get() + 1); let r = match asked.get() { 1 => Ok(a), 2 => Err("no address just now".to_string()), _ => Ok(z) }; Box::pin(async move { r }) };
+            let http = crate::tls::client();
+            let moved = async {
+                // One connection there, not one more at each batch (the first batch is due at once).
+                let (one, _) = old.accept().await.unwrap();
+                assert!(tokio::time::timeout(Duration::from_millis(500), old.accept()).await.is_err(), "it started over");
+                drop(one);
+                let (mut s, _) = new.accept().await.unwrap();
+                let mut one = [0u8; 1];
+                s.read_exact(&mut one).await.unwrap();
+                one[0]
+            };
+            tokio::select! {
+                r = listen(&mut b, &http, &broker, resolve) => panic!("{r:?}"),
+                first = moved => assert_eq!(first, if broker.websocket() { b'G' } else { 0x10 }),
+                _ = tokio::time::sleep(Duration::from_secs(20)) => panic!("it never came to the new address"),
+            }
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    #[tokio::test]
+    async fn readings_the_gate_didnt_take_go_with_the_next_batch() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = l.local_addr().unwrap();
+        let d = tmp();
+        let mut b = Bridge::create(&d, cfg("tasmota")).unwrap();
+        b.cfg.gate = format!("http://{at}"); b.cfg.device = Some("dev_x".into()); b.cfg.joined = Some("acme".into());
+        assert!(b.take("stat/plug_desk/POWER", b"ON", 5));
+        b.states.insert("tasmota_plug_desk".into(), "active".into());
+        let gate = tokio::spawn(async move {
+            for code in ["503 Busy", "200 OK"] {
+                let (mut s, _) = l.accept().await.unwrap();
+                let mut buf = vec![0u8; 65536];
+                let _ = s.read(&mut buf).await.unwrap();
+                s.write_all(format!("HTTP/1.1 {code}\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{{}}").as_bytes()).await.unwrap();
+            }
+        });
+        let http = crate::tls::builder().no_proxy().build().unwrap();
+        assert!(b.send(&http).await.is_err());
+        assert_eq!(b.buf["tasmota_plug_desk"].len(), 1, "kept");
+        b.send(&http).await.unwrap();
+        assert!(b.buf.get("tasmota_plug_desk").is_none_or(|v| v.is_empty()), "sent once");
+        gate.await.unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn the_strings_it_signs_are_the_gates() {

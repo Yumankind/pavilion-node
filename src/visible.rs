@@ -135,8 +135,10 @@ fn data_text(s: &str) -> Option<(String, usize)> {
     let rest = &s[5..];
     let comma = rest.find(',')?;
     let head = &rest[..comma];
-    if head.len() < 7 || !head[head.len() - 7..].eq_ignore_ascii_case(";base64") { return None; }
-    let head = &head[..head.len() - 7];
+    // `get`, not `[..]`: the cut may fall inside a letter of more than one byte.
+    let at = head.len().checked_sub(7)?;
+    if !head.get(at..)?.eq_ignore_ascii_case(";base64") { return None; }
+    let head = &head[..at];
     if opaque(head.split(';').next().unwrap_or("")) { return None; }
     let (b, n) = base64_text(&rest[comma + 1..])?;
     Some((format!("data:{head};base64,{b}"), n))
@@ -368,6 +370,15 @@ mod tests {
         }
         let mut v = json!({ "x": format!("data:image/png;base64,{}", STANDARD.encode(&hid)) });
         assert_eq!(clean_request(&mut v).unwrap(), 0, "a picture isn't opened");
+    }
+
+    #[test]
+    fn a_data_address_cut_inside_a_letter_is_read_not_a_crash() {
+        for s in ["data:éabcdef,x", "data:€€€,x", "data:,x", "data:é,", "data:"] {
+            let mut v = json!({ "messages": [{ "role": "user", "content": s }] });
+            assert_eq!(clean_request(&mut v).unwrap(), 0);
+            assert_eq!(v["messages"][0]["content"], s);
+        }
     }
 
     #[test]

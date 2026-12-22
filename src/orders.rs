@@ -410,13 +410,23 @@ pub fn check(policy: &Policy, st: &State, kind: &str, fields: &[(&str, String)],
     Ok(Verdict::Signed { key: k.id.clone(), name: k.name.clone() })
 }
 
+/// What a file of used ids holds: nothing when it isn't there yet. One that can't be read or is damaged is an error, not
+/// "nothing used yet": an order or a device action could run a second time (audit of 21 Dec 2026).
+pub fn used(path: &std::path::Path) -> Result<serde_json::Map<String, Value>, String> {
+    let bad = |e: String| format!("{} can't be read ({e}), so nothing signed is taken: it may have been used already. Delete that file to start over", path.display());
+    match std::fs::read(path) {
+        Ok(b) => serde_json::from_slice(&b).map_err(|e| bad(e.to_string())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+        Err(e) => Err(bad(e.to_string())),
+    }
+}
 /// The nonces of orders used on this machine, kept until they could no longer be used anyway (`orders-seen.json`).
 pub fn seen_store() -> impl FnMut(&str, u64) -> bool {
     move |id: &str, until_ms: u64| {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _g = LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let path = state::dir().join("orders-seen.json");
-        let mut m = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<serde_json::Map<String, Value>>(&b).ok()).unwrap_or_default();
+        let mut m = match used(&path) { Ok(m) => m, Err(e) => { eprintln!("orders: {e}"); return false; } };
         if m.contains_key(id) { return false; }
         let now = now_ms();
         m.retain(|_, v| v.as_u64().unwrap_or(0) > now);

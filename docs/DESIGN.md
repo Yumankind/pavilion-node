@@ -14,8 +14,8 @@ The machine always dials out: no open ports, no SSH from the pavilion.
 
 ## Identity and joining
 
-- The node makes an **Ed25519 key** (`state.rs`; a 0600 file for now, with the Keychain / Secure Enclave and the TPM
-  to come).
+- The node makes an **Ed25519 key** (`state.rs`), kept in the Keychain on a Mac and in a file only its user can
+  read on Linux and Windows. The Secure Enclave and the TPM are not used yet.
 - Every request is signed (`signing.rs`):
   `pavilion-v1\nhost\nMETHOD\npath+query\nunix-time\nnonce\nbase64url(sha256(body))`.
   The headers are `X-Pavilion-Key / -Time / -Nonce / -Signature`; the time window is 5 minutes, and each nonce is
@@ -59,6 +59,7 @@ caches and build output stay between them.
 - **The first such job** starts a sandbox that waits. **Later jobs with the same key** run inside it with
   `container exec` / `podman exec`.
 - **Each job still gets its own broker**, with only that job's grants.
+- **What a job leaves running is ended** before the next one starts in the sandbox. Its files stay: that is the point.
 - **Never across projects:** the node reuses a warm sandbox only when the key, the project and the image all match.
 - **When it goes:** after `keepS` idle seconds (10 minutes by default), when the guard needs memory (idle warm
   sandboxes go first, before any running job is stopped), when a job in it times out, and when the node stops.

@@ -1,7 +1,10 @@
 //! The local network, for adapters: an adopted device's address is resolved once, checked to be on the LAN (never this
 //! computer, never the internet: caps::lan::lan_ip) and pinned, so a name can't be pointed elsewhere between the check
 //! and the call.
+use serde_json::{Map, Value};
 use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// A device address: `[scheme://]host[:port][/path]`.
@@ -44,10 +47,82 @@ pub async fn resolve(host: &str, port: u16) -> Result<SocketAddr, String> {
 }
 
 /// An HTTP client pinned to `addr` for `host`: no proxy, no redirects. `insecure_tls` for LAN devices with their own
-/// self-signed certificates (printers over IPPS, hubs over https); the address is already pinned to the LAN.
+/// self-signed certificates (printers over IPPS; a hub that gets a token goes through `hub_client`); the address is already pinned to the LAN.
 pub fn client(host: &str, addr: SocketAddr, timeout: Duration, insecure_tls: bool) -> Result<reqwest::Client, String> {
     crate::tls::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(timeout).connect_timeout(Duration::from_secs(5))
         .danger_accept_invalid_certs(insecure_tls).resolve(host, addr).build().map_err(|e| e.to_string())
+}
+
+/// The certificates hubs showed first (`hub-certs.json` in the devices folder): `<hub> <host>:<port>` → SHA-256.
+pub const CERTS: &str = "hub-certs.json";
+fn kept(path: &Path) -> Result<Map<String, Value>, String> {
+    match std::fs::read(path) {
+        Ok(b) => serde_json::from_slice(&b).map_err(|e| format!("{} is damaged ({e})", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Map::new()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+/// `pavilion-node devices forget-certificate <hub>`: for a hub whose certificate was renewed. Whether one was kept.
+pub fn forget_certificate(path: &Path, hub: &str) -> anyhow::Result<bool> {
+    let mut m = kept(path).map_err(|e| anyhow::anyhow!(e))?;
+    let n = m.len();
+    m.retain(|k, _| k.split(' ').next() != Some(hub));
+    if m.len() == n { return Ok(false); }
+    crate::state::write_private(&path.to_path_buf(), &serde_json::to_vec_pretty(&m)?)?;
+    Ok(true)
+}
+
+/// A client for a hub that gets a token (Home Assistant over https). A certificate the web's authorities signed, or the
+/// ceiling's `extra_ca`, is checked as anywhere. A hub with one of its own making shows it once and it is kept; from then
+/// on only that one gets the token, so another machine on the network that takes the hub's address doesn't (audit of
+/// 21 Dec 2026: any certificate did).
+pub fn hub_client(hub: &str, host: &str, addr: SocketAddr, timeout: Duration) -> Result<reqwest::Client, String> {
+    pinned_client(crate::devices::dir().join(CERTS), hub, host, addr, timeout)
+}
+fn pinned_client(file: PathBuf, hub: &str, host: &str, addr: SocketAddr, timeout: Duration) -> Result<reqwest::Client, String> {
+    let provider = crate::tls::provider();
+    let mut roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+    for c in &crate::proxy::conf().extra_ca { let _ = roots.add(c.clone()); }
+    let web = rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone()).build().map_err(|e| e.to_string())?;
+    let v = FirstSeen { web, file, key: format!("{hub} {host}:{}", addr.port()), hub: hub.to_string() };
+    let cfg = rustls::ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions().map_err(|e| e.to_string())?
+        .dangerous().with_custom_certificate_verifier(Arc::new(v)).with_no_client_auth();
+    crate::tls::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(timeout).connect_timeout(Duration::from_secs(5))
+        .use_preconfigured_tls(cfg).resolve(host, addr).build().map_err(|e| e.to_string())
+}
+#[derive(Debug)]
+struct FirstSeen { web: Arc<rustls::client::WebPkiServerVerifier>, file: PathBuf, key: String, hub: String }
+impl FirstSeen {
+    fn own(&self, cert: &[u8]) -> Result<(), String> {
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _g = ONE.lock().unwrap_or_else(|p| p.into_inner());
+        let shown = crate::signing::sha256(cert).iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let mut m = kept(&self.file)?;
+        match m.get(&self.key).and_then(Value::as_str) {
+            Some(k) if k == shown => Ok(()),
+            Some(_) => Err(format!("{0} shows another certificate than before, so it didn't get the token. If it was renewed, type on this computer: pavilion-node devices forget-certificate {0}", self.hub)),
+            None => {
+                m.insert(self.key.clone(), Value::from(shown));
+                crate::state::write_private(&self.file, &serde_json::to_vec_pretty(&m).unwrap_or_default()).map_err(|e| format!("the certificate of {} couldn't be kept: {e}", self.hub))
+            }
+        }
+    }
+}
+impl rustls::client::danger::ServerCertVerifier for FirstSeen {
+    fn verify_server_cert(&self, e: &rustls::pki_types::CertificateDer<'_>, i: &[rustls::pki_types::CertificateDer<'_>], n: &rustls::pki_types::ServerName<'_>, o: &[u8], t: rustls::pki_types::UnixTime) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        if let Ok(ok) = self.web.verify_server_cert(e, i, n, o, t) { return Ok(ok); }
+        self.own(e).map(|_| rustls::client::danger::ServerCertVerified::assertion()).map_err(rustls::Error::General)
+    }
+    fn verify_tls12_signature(&self, m: &[u8], c: &rustls::pki_types::CertificateDer<'_>, d: &rustls::DigitallySignedStruct) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> { self.web.verify_tls12_signature(m, c, d) }
+    fn verify_tls13_signature(&self, m: &[u8], c: &rustls::pki_types::CertificateDer<'_>, d: &rustls::DigitallySignedStruct) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> { self.web.verify_tls13_signature(m, c, d) }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> { self.web.supported_verify_schemes() }
+}
+/// An error down to its cause ("another certificate than before"), which reqwest's own words leave out.
+pub fn cause(e: &reqwest::Error) -> String {
+    let mut out = e.to_string();
+    let mut s = std::error::Error::source(e);
+    while let Some(x) = s { if s.is_some() { out = x.to_string(); } s = x.source(); }
+    out
 }
 
 /// `http://host:port` as a URL prefix (IPv6 hosts bracketed).
@@ -102,6 +177,54 @@ pub fn unix_time(s: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_hubs_token_goes_only_to_the_certificate_it_showed_first() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // A hub with a certificate of its own making; says how many tokens it got.
+        async fn hub(got: Arc<std::sync::atomic::AtomicUsize>) -> SocketAddr {
+            let made = rcgen::generate_simple_self_signed(vec!["hub.local".to_string()]).unwrap();
+            let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(made.signing_key.serialize_der()));
+            let cfg = rustls::ServerConfig::builder_with_provider(crate::tls::provider()).with_safe_default_protocol_versions().unwrap()
+                .with_no_client_auth().with_single_cert(vec![CertificateDer::from(made.cert.der().to_vec())], key).unwrap();
+            let (acceptor, l) = (tokio_rustls::TlsAcceptor::from(Arc::new(cfg)), tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
+            let at = l.local_addr().unwrap();
+            tokio::spawn(async move {
+                while let Ok((tcp, _)) = l.accept().await {
+                    let Ok(mut s) = acceptor.accept(tcp).await else { continue };
+                    let mut buf = vec![0u8; 8192];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    if String::from_utf8_lossy(&buf[..n]).contains("Bearer secret") { got.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}").await;
+                    let _ = s.shutdown().await;
+                }
+            });
+            at
+        }
+        let d = std::env::temp_dir().join(format!("pav-hubcert-{}", rand::random::<u32>()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join(CERTS);
+        let (a, b): (Arc<std::sync::atomic::AtomicUsize>, Arc<std::sync::atomic::AtomicUsize>) = Default::default();
+        let (real, other) = (hub(a.clone()).await, hub(b.clone()).await);
+        // The same name and port, as this computer sees them; only what answers there differs.
+        let ask = async |at: SocketAddr| {
+            let v = pinned_client(f.clone(), "hub_1", "hub.local", at, Duration::from_secs(10)).unwrap();
+            v.get(format!("https://hub.local:{}/api/states", at.port())).bearer_auth("secret").send().await.map(|r| r.status().as_u16()).map_err(|e| cause(&e))
+        };
+        assert_eq!(ask(real).await.unwrap(), 200);
+        assert_eq!(ask(real).await.unwrap(), 200);
+        // Another machine at that address: rewrite the key as if the port were the same.
+        let m = std::fs::read_to_string(&f).unwrap().replace(&format!(":{}", real.port()), &format!(":{}", other.port()));
+        std::fs::write(&f, m).unwrap();
+        let why = ask(other).await.unwrap_err();
+        assert!(why.contains("another certificate") && why.contains("forget-certificate hub_1"), "{why}");
+        assert_eq!((a.load(std::sync::atomic::Ordering::SeqCst), b.load(std::sync::atomic::Ordering::SeqCst)), (2, 0));
+        // A person says it was renewed.
+        assert!(!forget_certificate(&f, "hub_2").unwrap() && forget_certificate(&f, "hub_1").unwrap());
+        assert_eq!(ask(other).await.unwrap(), 200);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn addresses() {

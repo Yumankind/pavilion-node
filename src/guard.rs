@@ -247,7 +247,8 @@ pub fn sample() -> Sample {
 pub struct Watch { history: std::collections::VecDeque<Sample> }
 impl Watch {
     pub fn push(&mut self, s: Sample) -> f64 {
-        while self.history.front().map_or(false, |f| s.at_ms - f.at_ms > 60_000) { self.history.pop_front(); }
+        // A clock set back leaves samples from "later": they go too, and the watch starts over.
+        while self.history.front().map_or(false, |f| f.at_ms > s.at_ms || s.at_ms - f.at_ms > 60_000) { self.history.pop_front(); }
         let growth = self.history.front().map_or(0.0, |f| {
             let mins = (s.at_ms - f.at_ms) as f64 / 60_000.0;
             if mins < 0.1 { 0.0 } else { (s.swap_used_mib as f64 - f.swap_used_mib as f64) / mins }
@@ -273,6 +274,14 @@ mod tests {
         assert_eq!(slots_now(&Sample { mem_free_pct: 67, ..s.clone() }, &l, 1024, 0), 3);
         assert_eq!(slots_now(&Sample { mem_free_pct: 95, ..s.clone() }, &l, 1024, 0), 8);
         assert_eq!(slots_now(&Sample { mem_free_pct: 95, ..s.clone() }, &l, 1024, 4), 10);
+    }
+    #[test]
+    fn a_clock_set_back_starts_the_watch_over() {
+        let mut w = Watch::default();
+        let at = |at_ms, swap| Sample { at_ms, swap_used_mib: swap, ..mac16() };
+        w.push(at(1_000_000, 100));
+        assert_eq!(w.push(at(400_000, 900)), 0.0);
+        assert_eq!(w.push(at(430_000, 1000)), 200.0);
     }
     #[test]
     fn levels() {

@@ -467,7 +467,10 @@ fn act(why: &str) {
     }
 }
 
-/// A TCP connection to the Gate's address: the network works, so a version that can't reach the Gate is at fault.
+/// Whether the Gate can be reached from here, so that a version that doesn't is at fault: a TCP connection to its address
+/// and, where this computer has curl, an answer from it. curl, not this node's own code: a version whose own HTTPS is
+/// broken must still be caught. A Gate that is down (nobody answers, or 5xx) is nobody's fault here: before 21 Dec 2026
+/// such an outage made machines throw a good update away.
 fn gate_reach() -> Reach {
     use std::net::ToSocketAddrs;
     let Ok(st) = crate::state::load() else { return Reach::NotJoined };
@@ -475,10 +478,27 @@ fn gate_reach() -> Reach {
     let (Some(host), Some(port)) = (u.host_str(), u.port_or_known_default()) else { return Reach::NotJoined };
     // Behind a company proxy (proxy.rs) the Gate is reached through it: the proxy answering is the network working.
     let c = crate::proxy::conf();
+    let through = c.for_target(u.scheme() == "https", host).is_some();
     let (host, port) = match c.for_target(u.scheme() == "https", host) { Some(p) => (p.host.clone(), p.port), None => (host.to_string(), port) };
     let Ok(addrs) = (host.as_str(), port).to_socket_addrs() else { return Reach::Down };
-    if addrs.into_iter().any(|a| std::net::TcpStream::connect_timeout(&a, std::time::Duration::from_secs(5)).is_ok()) { Reach::Up } else { Reach::Down }
+    if !addrs.into_iter().any(|a| std::net::TcpStream::connect_timeout(&a, std::time::Duration::from_secs(5)).is_ok()) { return Reach::Down; }
+    if through { return Reach::Up; }
+    let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let out = std::process::Command::new("curl").args(["-q", "-sS", "--noproxy", "*", "--max-time", "20", "-o", null, "-w", "%{http_code}", "--", u.as_str()])
+        .stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output();
+    match out { Ok(o) => answered(o.status.code(), String::from_utf8_lossy(&o.stdout).trim()), Err(_) => Reach::Up }
 }
+/// What curl's end says of the Gate, once its address took a connection: Down only for what a Gate in trouble does, and
+/// Up for the rest (a certificate refused, an address it doesn't like), as without curl.
+fn answered(exit: Option<i32>, http: &str) -> Reach {
+    match (exit, http.parse::<u16>().unwrap_or(0)) {
+        (Some(0), 500..) => Reach::Down,
+        // Couldn't connect, no answer in time, an empty answer, or a connection cut short.
+        (Some(7 | 28 | 52 | 56), _) => Reach::Down,
+        _ => Reach::Up,
+    }
+}
+
 
 /// The inventory's `update_rolled_back`: `{from, to, why, at}` (from the bad version to the one put back) after a
 /// rollback, until a later update passes its trial; null otherwise.
@@ -539,6 +559,15 @@ mod tests {
     fn version_check(t: &Trial, name: &str, staged: &Path) -> Result<(), String> {
         if name == t.kept[0].0 && says(staged) != format!("pavilion-node {}", version_text(t.from)) { return Err("says another version".into()); }
         Ok(())
+    }
+
+    #[test]
+    fn a_gate_that_is_down_never_costs_a_good_update() {
+        let step = |exit, http: &str| watch_step(TRIAL_S, false, answered(Some(exit), http));
+        for (exit, http) in [(28, "000"), (52, "000"), (56, "000"), (0, "500"), (0, "503"), (0, "530")] { assert_eq!(step(exit, http), Watch::Wait, "{exit} {http}"); }
+        // The Gate answers, or its answer can't be judged: this version is at fault, as before.
+        for (exit, http) in [(0, "200"), (0, "404"), (60, "000"), (2, "")] { assert!(matches!(step(exit, http), Watch::RollBack(_)), "{exit} {http}"); }
+        assert_eq!(answered(None, ""), Reach::Up);
     }
 
     #[test]

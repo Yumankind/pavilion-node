@@ -1,4 +1,4 @@
-# The worker image for Android builds (docs/APP-BUILDS.md §2): everything pavilion-dev:3 has (Claude Code, git, the
+# The worker image for Android builds (docs/APP-BUILDS.md §2): everything pavilion-dev:4 has (Claude Code, git, the
 # broker's SSH door, pnpm, Chromium), plus a JDK, the Android SDK and Gradle, in the same Linux VM with no internet.
 # A job builds the client's app with the project's own Gradle wrapper; every Maven repository the build declares goes
 # through the job's package door (Google Maven, Maven Central, the Gradle plugin portal), which an Owner turns on per
@@ -12,7 +12,7 @@
 # Build it with node/images/android/build.sh: it checks disk first and puts the SDK's command-line tools and the
 # licences already accepted on this Mac into the build context (sdkmanager then fetches the Linux packages, checked
 # against Google's repository checksums; it never accepts a licence by itself).
-ARG BASE=pavilion-dev:3
+ARG BASE=pavilion-dev:4
 FROM ${BASE}
 USER root
 

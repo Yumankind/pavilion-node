@@ -191,6 +191,7 @@ pub fn exec_fed(job: &str, argv: &[String], input: &[u8], timeout_s: u64, keep: 
     let c = live().lock().unwrap().get(job).map(|x| x.0.clone()).ok_or_else(|| anyhow!("no macOS VM runs that job on this Mac"))?;
     let mut s = UnixStream::connect(&c)?;
     s.set_read_timeout(Some(Duration::from_secs(timeout_s + 60)))?;
+    s.set_write_timeout(Some(Duration::from_secs(60)))?; // a program that reads nothing of what it is given
     proto::write_line(&mut s, &json!({ "op": "exec", "argv": argv, "env": [], "timeout_s": timeout_s }))?;
     for part in input.chunks(64 << 10) { proto::write_frame(&mut s, proto::STDIN, part)?; }
     proto::write_frame(&mut s, proto::STDIN, b"")?;
@@ -357,12 +358,16 @@ impl Vm {
         let t0 = Instant::now();
         loop {
             if let Some(Ok(Some(st))) = vm.child.as_mut().map(|c| c.try_wait()) { return Err(anyhow!("the VM stopped while starting ({st}): {}", vm.last_words())); }
+            // Told to stop while it boots (minutes): nothing holds this VM yet but us, so leaving here ends it.
+            if super::told_to_stop(&vm.job) { return Err(anyhow!("stopped while its macOS VM was starting")); }
             if t0.elapsed() > BOOT_WAIT { return Err(anyhow!("the VM didn't answer within {} s: {}", BOOT_WAIT.as_secs(), vm.last_words())); }
             let c = control.clone();
             if let Ok(Ok(v)) = tokio::task::spawn_blocking(move || ping(&c)).await {
                 vm.proxy = v["proxy"].as_u64().filter(|p| *p > 0 && *p < 65536).unwrap_or(proto::PROXY_PORT as u64) as u16;
                 if let Some(h) = v["home"].as_str().filter(|h| h.starts_with('/') && !h.contains("..")) { vm.home = h.to_string(); }
                 live().lock().unwrap().insert(vm.job.clone(), (vm.control.clone(), vm.child.as_ref().and_then(|c| c.id())));
+                // From here `stop_job` reaches it; a stop that came just before doesn't get lost either.
+                if super::told_to_stop(&vm.job) { return Err(anyhow!("stopped while its macOS VM was starting")); }
                 return Ok(vm);
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -641,6 +646,27 @@ mod tests {
 #[cfg(all(test, target_os = "macos"))]
 mod guest_tests {
     use super::*;
+    #[tokio::test]
+    async fn a_stop_while_the_vm_boots_ends_it_and_leaves_nothing() {
+        let _g = TEST_PLACES.lock().await;
+        let root = std::env::temp_dir().join(format!("pvm-boot-{}", rand::random::<u32>()));
+        let img = root.join("store/images/xcode-test");
+        std::fs::create_dir_all(img.join("vm")).unwrap();
+        std::fs::write(img.join("image.json"), json!({ "ready": true, "xcode": "27.1" }).to_string()).unwrap();
+        for f in ["Disk.img", "AuxiliaryStorage", "HardwareModel"] { std::fs::write(img.join("vm").join(f), b"image").unwrap(); }
+        // A helper whose VM never answers, as one that is still booting.
+        let helper = root.join("helper.sh");
+        std::fs::write(&helper, "#!/bin/sh\nexec sleep 120\n").unwrap();
+        { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+        let st = Settings { store: root.join("store"), max: 1, memory_mib: 8192, cpus: 2, share_xcode: false };
+        let s = Start { job: "job_vmboot", project: "p", image: "xcode-test", grants: HashMap::new(), slot: None, gate: "http://127.0.0.1:9", pavilion: "pv", key: ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]) };
+        let stop = async { tokio::time::sleep(Duration::from_millis(300)).await; crate::sandbox::stop_within("job_vmboot", Duration::from_secs(1)).await };
+        let (r, _) = tokio::join!(tokio::time::timeout(Duration::from_secs(60), Vm::start_with(s, st.clone(), Some(helper))), stop);
+        assert!(r.expect("it waited for the whole boot").err().unwrap().to_string().contains("stopped while its macOS VM"));
+        assert!(running() == 0 && !clones_dir(&st.store).join(clone_name("job_vmboot")).exists());
+        crate::sandbox::not_stopped("job_vmboot");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
     #[tokio::test]
     async fn a_job_runs_reaches_only_its_broker_and_leaves_nothing() {
         let Some(guest) = std::env::var_os("PAVILION_TEST_VMGUEST") else { eprintln!("SKIPPED: set PAVILION_TEST_VMGUEST to the built pavilion-vmguest"); return };

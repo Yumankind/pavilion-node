@@ -632,11 +632,18 @@ nonisolated(unsafe) var paused = false
 @MainActor var pausedUntil = 0.0
 let PAUSE_S = 3.0
 @MainActor var signWordsField: NSTextField?
+/// The remote hands: every line runs on `handsQ`, so what is held can be let go of from the main thread too.
+nonisolated(unsafe) var remoteHands: Hands?
+let handsQ = DispatchQueue(label: "pavilion.hands")
+/// Remote input stops here (paused or taken back): a button or a key it held is let go, or it would stay pressed under
+/// the person's own hands, as the viewer's "up" is not listened to any more.
+func letGo() { handsQ.async { remoteHands?.line("r") } }
 /// The person's own mouse or keys: remote control pauses (not ends), so a bump never throws anyone out (the owner, 30 Nov).
 @MainActor func pauseForLocal() {
     pausedUntil = ProcessInfo.processInfo.systemUptime + PAUSE_S
     if paused || yielded { return }
     paused = true
+    letGo()
     sendMsg("P", Data("1".utf8))
     signWordsField?.stringValue = "Paused: you’re using the Mac"
     signItem?.button?.title = "● Paused"
@@ -692,6 +699,7 @@ let ASK_S = 30.0
 @MainActor func takeBack(_ why: String) {
     guard !yielded else { return }
     yielded = true
+    letGo()
     sendMsg("Y", Data(why.utf8))
     driven(false)
 }
@@ -712,7 +720,9 @@ var liveStream: SCStream?, liveDisplay: SCDisplay?
     guard on else { signBar?.orderOut(nil); signEdge?.orderOut(nil); return }
     if signBar == nil {
         let bar = NSPanel(contentRect: CGRect(x: 0, y: 0, width: 470, height: 36), styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
-        bar.isFloatingPanel = true; bar.level = .statusBar; // after isFloatingPanel, which sets its own level bar.hidesOnDeactivate = false; bar.becomesKeyOnlyIfNeeded = true
+        bar.isFloatingPanel = true
+        bar.level = .statusBar // after isFloatingPanel, which sets its own level
+        bar.hidesOnDeactivate = false; bar.becomesKeyOnlyIfNeeded = true
         bar.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         bar.backgroundColor = .clear; bar.isOpaque = false; bar.hasShadow = true; bar.sharingType = .none
         let box = NSVisualEffectView(frame: bar.contentView!.bounds); box.material = .hudWindow; box.state = .active; box.wantsLayer = true
@@ -842,6 +852,7 @@ func liveScreen() async throws -> Never {
     }
     let watched = ww
     let hands = Hands(area: area, front: { if let w = watched, w.pid > 0 { DispatchQueue.main.sync { w.front() } } })
+    remoteHands = hands
     let ctl = control
     Thread {
         while let l = readLine(strippingNewline: true) {
@@ -856,10 +867,9 @@ func liveScreen() async throws -> Never {
                 sendMsg("C", Data(t.utf8)); continue
             }
             if l.hasPrefix("ask ") { let who = String(l.dropFirst(4).prefix(80)); DispatchQueue.main.async { askControl(who) }; continue }
-            if yielded || paused { continue } // taken back, or the person at the Mac is using it now
-            hands.line(l)
+            handsQ.sync { if !(yielded || paused) { hands.line(l) } } // taken back, or the person at the Mac is using it now
         }
-        hands.line("r") // nothing stays pressed
+        handsQ.sync { hands.line("r") } // nothing stays pressed
         exit(0) // the node ended the stream
     }.start()
     while true { try await Task.sleep(nanoseconds: 3_600_000_000_000) }

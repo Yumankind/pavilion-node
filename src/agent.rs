@@ -85,6 +85,8 @@ pub struct AgentJob {
     /// A job with no repository: the task it belongs to (`task/tsk_…`), whose sandbox it shares, and whether the files it
     /// leaves are kept (keep.rs).
     pub scratch_task: Option<String>,
+    /// The people whose sandbox this is inside the task, as a number the pavilion gives (`warm.by`): none is everyone's.
+    pub by: Option<u32>,
     pub kept: bool,
     /// Where commits go that can't join the branch (another run of the task pushed something that conflicts): a new
     /// branch, `<branch>-rescue-job_…`, for a person to merge.
@@ -214,6 +216,11 @@ pub fn validate(env: &Value, now_ms: u64) -> Result<AgentJob, String> {
     let project = s("project").unwrap_or("default");
     let scratch_task = env["warm"]["key"].as_str().filter(|_| scratch).and_then(|k| k.strip_prefix(project)?.strip_prefix('/'))
         .filter(|t| t.strip_prefix("tsk_").is_some_and(|x| !x.is_empty() && x.len() <= 40 && x.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))).map(|t| format!("task/{t}"));
+    // Refused rather than ignored: a sandbox shared by mistake would show one person's files to another.
+    let sandbox_by = match &env["warm"]["by"] {
+        Value::Null => None,
+        v => Some(v.as_u64().filter(|n| (1..=999_999_999).contains(n)).ok_or("bad sandbox group")? as u32),
+    };
     let rescue = match &env["rescue"] {
         Value::Null => None,
         v => Some(v.as_str().filter(|r| !scratch && crate::job_sources::rescue_ok(r, branch)).ok_or("bad rescue branch")?.to_string()),
@@ -277,7 +284,7 @@ pub fn validate(env: &Value, now_ms: u64) -> Result<AgentJob, String> {
     }
     Ok(AgentJob {
         job: job.into(), project: project.into(), prompt: prompt.into(), repo: repo.into(), branch: branch.into(), base: base.into(), scratch,
-        scratch_task, kept: scratch && env["keep"].is_object() && env["sandbox"] != "macos-vm", rescue, key, sources,
+        scratch_task, by: sandbox_by, kept: scratch && env["keep"].is_object() && env["sandbox"] != "macos-vm", rescue, key, sources,
         timeout_s, account, harness, slot, requested_by, model,
         memory_mib: env["memoryMiB"].as_u64().unwrap_or(4096).clamp(2048, 8192), cpus: env["cpus"].as_u64().unwrap_or(4).clamp(1, 8) as u32, grants, expect, budget,
         packages: packages_of(env), private: vec![],
@@ -750,10 +757,12 @@ pub const BUNDLE_SCRIPT: &str = r#"cd "${PAVILION_WORK:-/work}/${1:-repo}" 2>/de
 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git bundle create --quiet - HEAD --branches --not --remotes=origin"#;
 
 /// The warm sandbox's key: one per project, repository and branch, so a task's next job carries on where it stopped. With
-/// no repository, one per task (or per job, when it names none): two tasks never share a folder.
+/// no repository, one per task (or per job, when it names none): two tasks never share a folder. `|by/<n>`: people whose
+/// access differs from the others' on the task have a sandbox of their own (gate/src/warm-groups.ts).
 pub fn warm_key(a: &AgentJob) -> String {
-    if a.scratch { return format!("agent|{}|scratch|{}", a.project, a.scratch_task.as_deref().unwrap_or(&a.job)); }
-    format!("agent|{}|{}|{}", a.project, a.repo, a.branch)
+    let by = a.by.map(|n| format!("|by/{n}")).unwrap_or_default();
+    if a.scratch { return format!("agent|{}|scratch|{}{by}", a.project, a.scratch_task.as_deref().unwrap_or(&a.job)); }
+    format!("agent|{}|{}|{}{by}", a.project, a.repo, a.branch)
 }
 
 /// The image this node runs agent jobs in (as configured, else the default).
@@ -935,6 +944,12 @@ mod tests {
         let k = validate(&t, now()).unwrap();
         assert_eq!(warm_key(&k), format!("agent|{}|scratch|task/tsk_one", k.project));
         assert!(k.kept && env(&k).iter().any(|(k, _)| k == "PAVILION_KEPT") && !a.kept);
+        // Someone with other access: a sandbox of their own in the same task; a group that isn't a number is refused.
+        t["warm"]["by"] = json!(3);
+        assert_eq!(warm_key(&validate(&t, now()).unwrap()), format!("agent|{}|scratch|task/tsk_one|by/3", k.project));
+        let mut r = good(); r["warm"] = json!({ "key": "x/tsk_one", "by": 3 });
+        assert_eq!(warm_key(&validate(&r, now()).unwrap()), format!("{}|by/3", warm_key(&validate(&good(), now()).unwrap())));
+        for bad in [json!(0), json!(-1), json!("3"), json!(1_000_000_000u64)] { r["warm"]["by"] = bad; assert!(validate(&r, now()).unwrap_err().contains("group")); }
         t["warm"] = json!({ "key": format!("{}/tsk_one|x", a.project) });
         assert_eq!(validate(&t, now()).unwrap().scratch_task, None);
         assert!(!validate(&good(), now()).unwrap().scratch && !env(&validate(&good(), now()).unwrap()).iter().any(|(k, _)| k == "PAVILION_SCRATCH"));

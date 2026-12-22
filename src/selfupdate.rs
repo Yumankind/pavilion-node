@@ -395,9 +395,18 @@ pub fn app_of(exe: &Path) -> Option<PathBuf> {
     (macos.file_name()? == "MacOS" && contents.file_name()? == "Contents" && app.extension()? == "app").then(|| app.to_path_buf())
 }
 
+/// Held while an update installs; the lock ends with its process.
+fn only_one(base: &Path) -> Result<std::fs::File, String> {
+    state::private_dir(base).map_err(|e| e.to_string())?;
+    match state::try_lock(&base.join("update.lock")) { Ok(Some(f)) => Ok(f), Ok(None) => Err("another update is being installed on this computer: wait for it to finish".into()), Err(e) => Err(e.to_string()) }
+}
+
 /// Puts the checked release in place. Returns the binary to start again.
 async fn install(r: &Release) -> Result<PathBuf, String> {
     let exe = std::env::current_exe().and_then(|p| p.canonicalize()).map_err(|e| e.to_string())?;
+    // One install at a time on this computer: the service's daily look and `pavilion-node update` typed beside it would
+    // download into, and swap from, the same folder.
+    let _one = only_one(&state::dir())?;
     let work = state::dir().join("update");
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(work.join("x")).map_err(|e| e.to_string())?;
@@ -613,6 +622,16 @@ pub async fn cli(args: &[String]) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_updates_never_install_at_once() {
+        let d = std::env::temp_dir().join(format!("pav-upd-one-{}", rand::random::<u32>()));
+        let one = only_one(&d).unwrap();
+        assert!(only_one(&d).unwrap_err().contains("another update"));
+        drop(one);
+        assert!(only_one(&d).is_ok(), "nothing is left in the way");
+        let _ = std::fs::remove_dir_all(&d);
+    }
     use crate::minisign::tests::{keypair, sign};
     use crate::release_keys::tests::{ed25519, ed25519_envelope, es256, es256_envelope, minisign_entry};
     use ed25519_dalek::SigningKey;

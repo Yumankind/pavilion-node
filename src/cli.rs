@@ -83,10 +83,12 @@ pub fn tools_from(cfg: &Value) -> Vec<CliTool> {
     }).take(50).collect()
 }
 /// What the inventory says (the router's `tools:` match, gate/src/connector-cli.ts `cliMachines`): a claim, never trusted.
-pub fn inventory() -> Value { Value::Array(configured_tools().into_iter().map(|t| json!({ "command": t.command, "image": t.image, "version": t.version })).collect()) }
+pub fn inventory() -> Value { if cfg!(windows) { return json!([]); } Value::Array(configured_tools().into_iter().map(|t| json!({ "command": t.command, "image": t.image, "version": t.version })).collect()) }
 
 /// Every check on a `kind: "cli"` envelope, after its signature, machine, sequence and expiry were checked (link.rs).
 pub fn validate(env: &Value, tools: &[CliTool]) -> Result<CliJob, String> {
+    // Its folders are Windows' and its sandbox is in WSL, which sees none of them (sandbox/wsl.rs): said, not tried.
+    if cfg!(windows) { return Err("a Windows computer doesn't run CLI connector jobs yet; use a Mac or a Linux one".into()); }
     let c = &env["cli"];
     let mode = c["mode"].as_str().unwrap_or("");
     if mode != "run" && mode != "help" { return Err("a cli job's mode is run or help".into()); }
@@ -230,7 +232,8 @@ impl Gate {
     async fn fetch(&self, job: &str, f: &InFile, dest: &Path) -> Result<(), String> {
         let r = self.send("GET", &format!("/p/{}/node/jobs/{job}/files/{}", self.pav, f.asset), "", vec![]).await?;
         if !r.status().is_success() { return Err(format!("the Gate didn't give {}: {}", f.asset, r.status())); }
-        let bytes = r.bytes().await.map_err(|e| format!("reading {}: {e}", f.asset))?;
+        // No further than the size it said: the envelope is signed, this answer isn't.
+        let bytes = crate::devices::standards::net::body_capped(r, f.size as usize, &f.asset).await?;
         let got: String = sha256(&bytes).iter().map(|b| format!("{b:02x}")).collect();
         if bytes.len() as u64 != f.size || got != f.sha256.to_ascii_lowercase() { return Err(format!("{} isn't the file the job named (size or hash differs)", f.asset)); }
         std::fs::write(dest, &bytes).map_err(|e| e.to_string())

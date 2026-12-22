@@ -69,6 +69,8 @@ const MODIFIERS: [i64; 10] = [0xffe1, 0xffe2, 0xffe3, 0xffe4, 0xffe7, 0xffe8, 0x
 static OPEN: AtomicUsize = AtomicUsize::new(0);
 /// The person at this Mac took control back: whoever asks next (in any stream) waits for their Allow.
 static LOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// How many times they did: every other stream of this screen sees it change, and whoever drives there lets go too.
+static TAKEN: AtomicUsize = AtomicUsize::new(0);
 
 /// What `stream.open` asks, checked.
 fn stream_id(s: &str) -> bool { s.len() == 24 && s.starts_with("str_") && s[4..].bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) }
@@ -254,38 +256,30 @@ pub async fn open(v: Value) {
     if let Some(HostOpen { stream, until, by, window }) = read_host_open(&v) {
         // One more than sandboxes' streams can fill: operators watching agents never lock the owner out of this
         // computer's own screen (security review #11).
-        if OPEN.fetch_add(1, Ordering::SeqCst) >= MAX_STREAMS + 1 { OPEN.fetch_sub(1, Ordering::SeqCst); let _ = refuse(&stream, &format!("this machine already sends {} streams", MAX_STREAMS + 1)).await; return; }
+        let Some(_slot) = Slot::take(MAX_STREAMS + 1) else { let _ = refuse(&stream, &format!("this machine already sends {} streams", MAX_STREAMS + 1)).await; return };
         eprintln!("stream {stream}: this computer's own {}, for {by}", if window.is_some() { "window" } else { "screen" });
         let r = run_host(&stream, until, input_allowed(&v), &by, window).await;
-        OPEN.fetch_sub(1, Ordering::SeqCst);
         match r { Ok(why) => eprintln!("stream {stream}: ended ({why})"), Err(e) => eprintln!("stream {stream}: {e}") }
         return;
     }
     if let Some((stream, job, until)) = read_vm_open(&v) {
-        if OPEN.fetch_add(1, Ordering::SeqCst) >= MAX_STREAMS { OPEN.fetch_sub(1, Ordering::SeqCst); let _ = refuse(&stream, &format!("this machine already sends {MAX_STREAMS} streams")).await; return; }
+        let Some(_slot) = Slot::take(MAX_STREAMS) else { let _ = refuse(&stream, &format!("this machine already sends {MAX_STREAMS} streams")).await; return };
         eprintln!("stream {stream}: the simulator of {job}");
         let r = serve(&stream, until, false, Start::MacVm(job)).await;
-        OPEN.fetch_sub(1, Ordering::SeqCst);
         match r { Ok(why) => eprintln!("stream {stream}: ended ({why})"), Err(e) => eprintln!("stream {stream}: {e}") }
         return;
     }
     if let Some((stream, until)) = read_emulator_open(&v) {
-        if OPEN.fetch_add(1, Ordering::SeqCst) >= MAX_STREAMS { OPEN.fetch_sub(1, Ordering::SeqCst); let _ = refuse(&stream, &format!("this machine already sends {MAX_STREAMS} streams")).await; return; }
+        let Some(_slot) = Slot::take(MAX_STREAMS) else { let _ = refuse(&stream, &format!("this machine already sends {MAX_STREAMS} streams")).await; return };
         let r = match crate::sims::stream_device(&v) { Ok(d) => serve(&stream, until, false, Start::Emulator(d)).await, Err(why) => { let _ = refuse(&stream, &why).await; Err(anyhow!(why)) } };
-        OPEN.fetch_sub(1, Ordering::SeqCst);
         match r { Ok(why) => eprintln!("stream {stream}: ended ({why})"), Err(e) => eprintln!("stream {stream}: {e}") }
         return;
     }
     let Some((stream, agent, turn, until)) = read_open(&v) else { eprintln!("stream: a stream.open that isn't one"); return };
-    if OPEN.fetch_add(1, Ordering::SeqCst) >= MAX_STREAMS {
-        OPEN.fetch_sub(1, Ordering::SeqCst);
-        let _ = refuse(&stream, &format!("this machine already sends {MAX_STREAMS} streams")).await;
-        return;
-    }
+    let Some(_slot) = Slot::take(MAX_STREAMS) else { let _ = refuse(&stream, &format!("this machine already sends {MAX_STREAMS} streams")).await; return };
     let input = input_allowed(&v);
     eprintln!("stream {stream}: {agent} opened{}", if input { " (its viewer may take control)" } else { "" });
     let r = run(&stream, turn.as_deref(), until, input).await;
-    OPEN.fetch_sub(1, Ordering::SeqCst);
     match r { Ok(why) => eprintln!("stream {stream}: ended ({why})"), Err(e) => eprintln!("stream {stream}: {e}") }
 }
 
@@ -345,6 +339,11 @@ fn agree(stream: &str, viewer_pub: &str) -> Result<(Seat, String, String)> {
 /// Whether a viewer asking for the hand of this computer's own screen waits for the person at the Mac first: after they
 /// took control back (`locked`, every stream), or on `control: on` for anyone they haven't allowed in this stream.
 pub fn must_ask(locked: bool, ask_first: bool, allowed: &std::collections::BTreeSet<u8>, seat: u8) -> bool { locked || (ask_first && !allowed.contains(&seat)) }
+/// Whether a viewer's input is done now. Never while the person at this Mac has control back (`locked`), whatever the
+/// relay says about seats or the hand, and in every stream of this screen, one opened since too (audit of 21 Dec 2026).
+fn takes(locked: bool, seats_on: bool, hand: Option<u8>, seat: u8, ask_first: bool, allowed: &std::collections::BTreeSet<u8>) -> bool {
+    !locked && (!seats_on || hand == Some(seat)) && may_drive(ask_first, allowed, seat)
+}
 /// Whether a viewer's input may be done: on `control: on`, only once the person at the Mac allowed that viewer.
 pub fn may_drive(ask_first: bool, allowed: &std::collections::BTreeSet<u8>, seat: u8) -> bool { !ask_first || allowed.contains(&seat) }
 
@@ -492,8 +491,20 @@ async fn serve(stream: &str, until: u64, input: bool, start: Start) -> Result<St
     let (mut rtc, mut behind) = (crate::rtc::Peers::new(crate::rtc::Opts::machine()), false);
     let to_seat = |n: u8, mut m: Value| { if on { m["v"] = json!(n); } Message::text(m.to_string()) };
     let mut screen_check = tokio::time::interval(Duration::from_secs(5));
+    let mut taken = TAKEN.load(Ordering::SeqCst);
     let why: Result<String> = async {
         loop {
+            // The person at the Mac took control back in another stream of this screen: whoever drives in this one lets go.
+            if is_host && taken != TAKEN.load(Ordering::SeqCst) {
+                taken = TAKEN.load(Ordering::SeqCst);
+                if touched { touched = false; src.input(&["r".to_string()]).await; }
+                allowed.clear(); takes_input.store(false, Ordering::Relaxed);
+                if let Some(h) = hand.take() {
+                    tx.send(to_seat(h, json!({ "t": "hand", "on": false, "why": "the person at the Mac took back control" }))).await.context("sending")?;
+                    tx.send(Message::text(json!({ "t": "yield" }).to_string())).await.context("sending")?;
+                    src.say_hand(false).await;
+                }
+            }
             let plain = tokio::select! {
                 _ = tokio::time::sleep_until(deadline) => return Ok("its time is up".into()),
                 m = rx.next() => match m {
@@ -536,7 +547,7 @@ async fn serve(stream: &str, until: u64, input: bool, start: Start) -> Result<St
                             if let Some(r) = reply { tx.send(to_seat(n, r)).await.context("sending")?; }
                         }
                         if v["t"] == "rtc.ice" && seats.contains_key(&n) { rtc.remote(n, &v["c"]); }
-                        if v["t"] == "in" && takes_input.load(Ordering::Relaxed) && (!on || hand == Some(n)) && may_drive(ask_first, &allowed, n) {
+                        if v["t"] == "in" && takes_input.load(Ordering::Relaxed) && takes(is_host && LOCKED.load(Ordering::SeqCst), on, hand, n, ask_first, &allowed) {
                             let Some(s) = seats.get_mut(&n) else { continue };
                             let Some((k, plain)) = v["d"].as_str().and_then(|d| open_input(&s.in_key, stream, d, s.last_in)) else { continue };
                             s.last_in = k;
@@ -586,8 +597,8 @@ async fn serve(stream: &str, until: u64, input: bool, start: Start) -> Result<St
                     let (sc, _) = crate::ceiling::load_screen();
                     if !sc.watch { return Ok("its screen was switched off at the computer".into()); }
                     if !sc.control && takes_input.load(Ordering::Relaxed) {
-                        takes_input.store(false, Ordering::Relaxed); src.drop_control();
-                        if touched { touched = false; src.input(&["r".to_string()]).await; }
+                        takes_input.store(false, Ordering::Relaxed); touched = false;
+                        src.drop_control().await;
                         eprintln!("stream {stream}: control was switched off at the computer");
                     }
                     // `without-asking` taken out at the computer: whoever drives without having been allowed lets go now.
@@ -617,6 +628,7 @@ async fn serve(stream: &str, until: u64, input: bool, start: Start) -> Result<St
                     b'A' | b'D' if asking == Some(NOBODY) => { asking = None; src.say_hand(hand.is_some()).await; }
                     b'Y' => {
                         LOCKED.store(true, Ordering::SeqCst);
+                        taken = TAKEN.fetch_add(1, Ordering::SeqCst) + 1;
                         allowed.clear();
                         takes_input.store(false, Ordering::Relaxed); touched = false;
                         if let Some(h) = hand { tx.send(to_seat(h, json!({ "t": "hand", "on": false, "why": why }))).await.context("sending")?; }
@@ -654,6 +666,7 @@ async fn serve(stream: &str, until: u64, input: bool, start: Start) -> Result<St
         }
     }.await;
     if touched { src.input(&["r".to_string()]).await; }
+    src.close().await;
     why
 }
 
@@ -753,16 +766,35 @@ impl Compare {
 }
 
 /// Where the frames come from.
+/// What is said to a screen's program, a few short lines at a time. One that doesn't read them (the agent may have put
+/// its own in the guest's place) never holds the stream: it is given up after a few seconds, and the stream ends.
+struct Words { w: tokio::process::ChildStdin, stuck: bool }
+impl Words {
+    fn new(w: tokio::process::ChildStdin) -> Words { Words { w, stuck: false } }
+    async fn put(&mut self, b: &[u8]) { self.put_within(b, Duration::from_secs(5)).await }
+    async fn put_within(&mut self, b: &[u8], most: Duration) {
+        if self.stuck { return; }
+        let w = &mut self.w;
+        if tokio::time::timeout(most, async { let _ = w.write_all(b).await; let _ = w.flush().await; }).await.is_err() { self.stuck = true; }
+    }
+}
+/// One of the streams this machine sends at once; given back however its stream ends, a crash included.
+struct Slot;
+impl Slot {
+    fn take(most: usize) -> Option<Slot> { let s = Slot; if OPEN.fetch_add(1, Ordering::SeqCst) < most { Some(s) } else { None } }
+}
+impl Drop for Slot { fn drop(&mut self) { OPEN.fetch_sub(1, Ordering::SeqCst); } }
+
 enum Source {
     /// `pavilion-screen` in the sandbox: one length-prefixed message per change. Untrusted (the agent could replace it):
     /// each message's size and kind are checked before it is sealed.
     /// H.264 as for the Mac (step 7): `h264` on now, `can_h264` Cisco's library went in with it and no frame was too big.
-    Guest { _child: tokio::process::Child, out: Whole<tokio::process::ChildStdout>, input: tokio::process::ChildStdin, arch: String, last: tokio::time::Instant, h264: bool, can_h264: bool },
+    Guest { _child: tokio::process::Child, out: Whole<tokio::process::ChildStdout>, input: Words, arch: String, last: tokio::time::Instant, h264: bool, can_h264: bool },
     /// The whole screen file copied out about 8 times a second and compared here (step 1).
     Host { _child: tokio::process::Child, out: Whole<tokio::process::ChildStdout>, pic: Compare, pending: std::collections::VecDeque<Vec<u8>> },
     /// This Mac's own screen: the app's helper (macos/helper `screen_stream`) gives changed frames, compared here, or
     /// H.264 (`h264`: on now; `can_h264`: the helper has an encoder, and none of its frames was too big).
-    Mac { _child: tokio::process::Child, out: Whole<tokio::process::ChildStdout>, input: tokio::process::ChildStdin, pic: Compare, control: bool, h264: bool, can_h264: bool, pending: std::collections::VecDeque<Vec<u8>>, window: bool, said: std::collections::VecDeque<(u8, String)>, ctl0: bool },
+    Mac { _child: tokio::process::Child, out: Whole<tokio::process::ChildStdout>, input: Words, pic: Compare, control: bool, h264: bool, can_h264: bool, pending: std::collections::VecDeque<Vec<u8>>, window: bool, said: std::collections::VecDeque<(u8, String)>, ctl0: bool },
     /// An iOS build's simulator in its macOS VM (sandbox/macos_screen.rs): pictures read on a thread of their own from
     /// the guest program's frames, compared here. Watch only.
     MacVm { rx: tokio::sync::mpsc::Receiver<Result<Option<Picture>>>, pic: Compare, pending: std::collections::VecDeque<Vec<u8>> },
@@ -885,7 +917,7 @@ impl Source {
                     let mut child = crate::sandbox::exec_stream(name, &format!("exec {GUEST} --fps 8 --quality {QUALITY}{display} --watch {n}{h264}"), true)?;
                     let out = child.stdout.take().ok_or_else(|| anyhow!("no output from the sandbox"))?;
                     let input = child.stdin.take().ok_or_else(|| anyhow!("no input to the sandbox"))?;
-                    return Ok(Source::Guest { _child: child, out: Whole::new(out), input, arch, last: tokio::time::Instant::now(), h264: false, can_h264: video });
+                    return Ok(Source::Guest { _child: child, out: Whole::new(out), input: Words::new(input), arch, last: tokio::time::Instant::now(), h264: false, can_h264: video });
                 }
                 Err(e) => eprintln!("stream: couldn't put pavilion-screen in the sandbox ({e}); comparing on this machine instead"),
             }
@@ -910,7 +942,7 @@ impl Source {
             b'R' => {
                 let r: Value = serde_json::from_slice(&body).unwrap_or_default();
                 let can_h264 = says_h264(&r);
-                Ok(Source::Mac { _child: child, out: Whole::new(out), input, pic: Compare::default(), control: control && r["control"] == true, h264: h264 && can_h264, can_h264, pending: Default::default(), window: window.is_some(), said: Default::default(), ctl0: control && r["control"] == true })
+                Ok(Source::Mac { _child: child, out: Whole::new(out), input: Words::new(input), pic: Compare::default(), control: control && r["control"] == true, h264: h264 && can_h264, can_h264, pending: Default::default(), window: window.is_some(), said: Default::default(), ctl0: control && r["control"] == true })
             }
             b'E' => bail!("{}", String::from_utf8_lossy(&body).chars().take(300).collect::<String>()),
             _ => bail!("the screen helper said something else first"),
@@ -927,7 +959,7 @@ impl Source {
     }
     /// Someone took or gave back control: the Mac's sign says "Being controlled" while they hold it.
     async fn say_hand(&mut self, on: bool) {
-        if let Source::Mac { input, .. } = self { let _ = input.write_all(if on { b"hand 1\n" } else { b"hand 0\n" }).await; let _ = input.flush().await; }
+        if let Source::Mac { input, .. } = self { input.put(if on { b"hand 1\n" } else { b"hand 0\n" }).await; }
     }
     /// The person at the Mac took control back since the last look: why, once.
     /// What the person at the Mac did since the last look: `Y` took control back, `P` paused ("1") or resumed ("0"),
@@ -937,23 +969,28 @@ impl Source {
     fn restore_control(&mut self) { if let Source::Mac { control, ctl0, .. } = self { *control = *ctl0; } }
     /// Asks the person at the Mac whether `who` may take control (Allow / Deny on the screen).
     async fn ask_control(&mut self, who: &str) {
-        if let Source::Mac { input, .. } = self { let w: String = who.chars().filter(|c| !c.is_control()).take(80).collect(); let _ = input.write_all(format!("ask {w}\n").as_bytes()).await; let _ = input.flush().await; }
+        if let Source::Mac { input, .. } = self { let w: String = who.chars().filter(|c| !c.is_control()).take(80).collect(); input.put(format!("ask {w}\n").as_bytes()).await; }
     }
     /// The Mac's own switch turned control off: no more input to the helper (it lets go of what it held first).
-    fn drop_control(&mut self) { if let Source::Mac { control, .. } = self { *control = false; } }
+    async fn drop_control(&mut self) { if let Source::Mac { control, input, .. } = self { if *control { input.put(b"r\n").await; } *control = false; } }
+    /// The stream is over. The Mac's helper lets go of the mouse and keys when its input ends, so it gets a moment to:
+    /// ended at once, a key it held would stay pressed on this Mac.
+    async fn close(self) {
+        if let Source::Mac { _child: mut child, input, .. } = self { drop(input); let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await; }
+    }
     fn takes_input(&self) -> bool { match self { Source::Guest { .. } => true, Source::Mac { control, .. } => *control, Source::Host { .. } | Source::MacVm { .. } | Source::Camera { .. } => false } }
     /// Checked lines (`input_lines`) to the guest or the Mac's helper; the host's fallback takes no input.
     async fn input(&mut self, lines: &[String]) {
         let input = match self { Source::Guest { input, .. } => input, Source::Mac { input, control: true, .. } => input, _ => return };
         let mut b = lines.join("\n"); b.push('\n');
-        let _ = input.write_all(b.as_bytes()).await; let _ = input.flush().await;
+        input.put(b.as_bytes()).await;
     }
     async fn keyframe(&mut self) {
         match self {
-            Source::Guest { input, .. } => { let _ = input.write_all(b"k\n").await; let _ = input.flush().await; }
+            Source::Guest { input, .. } => { input.put(b"k\n").await; }
             Source::Host { pic, .. } | Source::MacVm { pic, .. } => pic.whole(),
             // The whole screen on the next frame, and the helper sends its last frame again (a still screen sends none).
-            Source::Mac { pic, input, .. } => { pic.whole(); let _ = input.write_all(b"k\n").await; let _ = input.flush().await; }
+            Source::Mac { pic, input, .. } => { pic.whole(); input.put(b"k\n").await; }
             Source::Camera { again, .. } => *again = true,
         }
     }
@@ -965,7 +1002,7 @@ impl Source {
             let on = on && *can_h264;
             if on == *h264 { return; }
             *h264 = on;
-            let _ = input.write_all(if on { b"h264\n" as &[u8] } else { b"tiles\n" }).await; let _ = input.flush().await;
+            input.put(if on { b"h264\n" as &[u8] } else { b"tiles\n" }).await;
             return;
         }
         if let Source::Mac { input, h264, can_h264, pic, .. } = self {
@@ -973,11 +1010,12 @@ impl Source {
             if on == *h264 { return; }
             *h264 = on;
             if !on { pic.whole(); }
-            let _ = input.write_all(if on { b"h264\n" as &[u8] } else { b"tiles\n" }).await; let _ = input.flush().await;
+            input.put(if on { b"h264\n" as &[u8] } else { b"tiles\n" }).await;
         }
     }
     /// The next frame's message before sealing, or None when nothing changed.
     async fn next(&mut self) -> Result<Option<Vec<u8>>> {
+        if let Source::Guest { input: Words { stuck: true, .. }, .. } | Source::Mac { input: Words { stuck: true, .. }, .. } = self { bail!("the screen's program stopped listening"); }
         match self {
             Source::Guest { out, last, input, h264, can_h264, .. } => {
                 // At most 30 messages a second, whatever runs in the sandbox: a faster one waits (its pipe fills, so it does too).
@@ -996,7 +1034,7 @@ impl Source {
                         None => {
                             eprintln!("stream: an H.264 frame of {len} bytes is too big to send; tiles from now on");
                             (*h264, *can_h264) = (false, false);
-                            let _ = input.write_all(b"tiles\n").await; let _ = input.flush().await;
+                            input.put(b"tiles\n").await;
                             Ok(None)
                         }
                     };
@@ -1021,7 +1059,7 @@ impl Source {
                             None => {
                                 eprintln!("stream: an H.264 frame of {} bytes is too big to send; tiles from now on", body.len());
                                 (*h264, *can_h264) = (false, false);
-                                let _ = input.write_all(b"tiles\n").await; let _ = input.flush().await;
+                                input.put(b"tiles\n").await;
                                 Ok(None)
                             }
                         }
@@ -1094,6 +1132,66 @@ mod tests {
         assert!(must_ask(true, true, &allowed, 1), "taken back: asked again");
         assert!(!must_ask(false, false, &Default::default(), 1) && may_drive(false, &Default::default(), 1), "without-asking");
         assert!(must_ask(true, false, &Default::default(), 1), "without-asking, but taken back: asked");
+    }
+
+    #[test]
+    fn nobody_drives_while_the_person_at_the_mac_has_control_back() {
+        let ok = std::collections::BTreeSet::from([1u8]);
+        // Without seats (an old relay) nobody "holds the hand", so only the lock stands in the way.
+        assert!(takes(false, false, None, 1, false, &ok) && !takes(true, false, None, 1, false, &ok));
+        assert!(takes(false, true, Some(1), 1, true, &ok) && !takes(true, true, Some(1), 1, true, &ok));
+        assert!(!takes(false, true, Some(2), 1, true, &ok) && !takes(false, true, Some(2), 2, true, &ok));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn control_that_ends_lets_go_first_and_the_helper_gets_time_to() {
+        // In the helper's place: writes down what it is told, and when its input ended.
+        let log = std::env::temp_dir().join(format!("pav-letgo-{}", rand::random::<u32>()));
+        let mac = |log: &std::path::Path| {
+            let mut c = tokio::process::Command::new("/bin/sh").args(["-c", &format!("cat >> '{0}'; sleep 0.2; echo end >> '{0}'", log.display())])
+                .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+            let (out, input) = (c.stdout.take().unwrap(), c.stdin.take().unwrap());
+            Source::Mac { _child: c, out: Whole::new(out), input: Words::new(input), pic: Compare::default(), control: true, h264: false, can_h264: false, pending: Default::default(), window: false, said: Default::default(), ctl0: true }
+        };
+        let mut s = mac(&log);
+        s.input(&["d 1".to_string()]).await;
+        s.drop_control().await;
+        s.input(&["d 3".to_string()]).await; // no control any more: not passed on
+        s.close().await;
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "d 1\nr\nend\n");
+        let _ = std::fs::remove_file(&log);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_program_that_never_reads_ends_its_stream_and_places_come_back() {
+        let mut c = tokio::process::Command::new("/bin/sh").args(["-c", "exec sleep 60"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+        let (out, mut input) = (c.stdout.take().unwrap(), Words::new(c.stdin.take().unwrap()));
+        let t = std::time::Instant::now();
+        input.put_within(&vec![b'k'; 4 << 20], Duration::from_millis(200)).await;
+        assert!(input.stuck && t.elapsed() < Duration::from_secs(5));
+        let mut src = Source::Guest { _child: c, out: Whole::new(out), input, arch: "aarch64".into(), last: tokio::time::Instant::now(), h264: false, can_h264: false };
+        src.keyframe().await; // at once
+        assert!(src.next().await.unwrap_err().to_string().contains("stopped listening") && t.elapsed() < Duration::from_secs(5));
+        // A place goes back even when the stream crashes.
+        let _ = std::panic::catch_unwind(|| { let _s = Slot::take(usize::MAX).unwrap(); panic!("a crash") });
+        let held: Vec<Slot> = std::iter::from_fn(|| Slot::take(3)).collect();
+        assert!(held.len() == 3 && Slot::take(3).is_none());
+        drop(held);
+        assert!(Slot::take(3).is_some());
+    }
+
+    #[test]
+    fn the_macs_helper_lets_go_when_its_person_takes_over() {
+        // macos/helper/main.swift: no test runs it (it needs the screen), so its text is checked.
+        let s = include_str!("../macos/helper/main.swift");
+        for f in ["@MainActor func pauseForLocal() {", "@MainActor func takeBack(_ why: String) {"] {
+            let i = s.find(f).unwrap();
+            assert!(s[i..i + s[i..].find("\n}\n").unwrap()].contains("letGo()"), "{f}");
+        }
+        // Every line that does something is on a line of its own, not behind a comment (the bar's settings were).
+        assert!(!s.lines().any(|l| l.split_once("//").is_some_and(|(_, c)| c.contains("hidesOnDeactivate ="))));
     }
 
     #[test]
@@ -1492,7 +1590,7 @@ for i in range(6):
 "#;
         let mut child = tokio::process::Command::new("/usr/bin/python3").args(["-I", "-c", script]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).kill_on_drop(true).spawn().unwrap();
         let (out, input) = (child.stdout.take().unwrap(), child.stdin.take().unwrap());
-        let mut src = Source::Guest { _child: child, out: Whole::new(out), input, arch: "aarch64".into(), last: tokio::time::Instant::now(), h264: false, can_h264: false };
+        let mut src = Source::Guest { _child: child, out: Whole::new(out), input: Words::new(input), arch: "aarch64".into(), last: tokio::time::Instant::now(), h264: false, can_h264: false };
         let (mut got, mut dropped) = (vec![], 0);
         while got.len() < 6 {
             match tokio::time::timeout(Duration::from_millis(15), src.next()).await { Err(_) => { dropped += 1; assert!(dropped < 2000, "nothing comes"); } Ok(m) => got.push(m.unwrap().unwrap()) }
@@ -1543,7 +1641,7 @@ say(bytes([3, 0, 0, 0, 0, 0, 0, 0, 0, 0]))  # a frame of 0x0
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut child = tokio::process::Command::new(&script).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).kill_on_drop(true).spawn().unwrap();
         let (out, input) = (child.stdout.take().unwrap(), child.stdin.take().unwrap());
-        let mut src = Source::Guest { _child: child, out: Whole::new(out), input, arch: "aarch64".into(), last: tokio::time::Instant::now(), h264: false, can_h264: true };
+        let mut src = Source::Guest { _child: child, out: Whole::new(out), input: Words::new(input), arch: "aarch64".into(), last: tokio::time::Instant::now(), h264: false, can_h264: true };
         assert!(src.describe().contains("OpenH264 Video Codec provided by Cisco Systems, Inc."));
         assert_eq!(src.next().await.unwrap(), None, "video nobody asked for");
         assert_eq!(src.next().await.unwrap().unwrap()[0], 1);
@@ -1558,7 +1656,7 @@ say(bytes([3, 0, 0, 0, 0, 0, 0, 0, 0, 0]))  # a frame of 0x0
         // Without Cisco's library in the sandbox it is never told `h264`.
         let mut child = tokio::process::Command::new("/bin/cat").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).kill_on_drop(true).spawn().unwrap();
         let (out, input) = (child.stdout.take().unwrap(), child.stdin.take().unwrap());
-        let mut plain = Source::Guest { _child: child, out: Whole::new(out), input, arch: "aarch64".into(), last: tokio::time::Instant::now(), h264: false, can_h264: false };
+        let mut plain = Source::Guest { _child: child, out: Whole::new(out), input: Words::new(input), arch: "aarch64".into(), last: tokio::time::Instant::now(), h264: false, can_h264: false };
         plain.set_h264(true).await;
         assert!(matches!(plain, Source::Guest { h264: false, .. }));
         assert!(!plain.describe().contains("H.264"));

@@ -452,8 +452,6 @@ async fn join() -> Result<()> {
         say(json!({ "step": "gate", "gate": gate }));
         if line()?.trim() != "yes" { bail!("Nothing was joined."); }
     }
-    // A join left half way (closed, or nobody confirmed it) leaves a key that no pavilion knows; it would stop this one.
-    crate::state::forget_unfinished_join()?;
     crate::onboard::join_target_now(target, &gate, &say).await
 }
 

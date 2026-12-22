@@ -89,10 +89,11 @@ async fn start(spec: &Spec, ctl: &Ctl) -> Result<Worker, Stop> {
     // -I: only the tool environment's own packages; nothing from the current folder or the user's site.
     sc.arg("-I").arg(&script).arg(spec.kind).arg(&spec.model).current_dir(&dir).env_clear().envs(env)
         .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(log);
-    let mut cmd = tokio::process::Command::from(crate::platform::runner_cmd(sc));
+    let (sc, run) = crate::platform::runner_cmd(sc);
+    let mut cmd = tokio::process::Command::from(sc);
     cmd.kill_on_drop(true);
     let mut child = cmd.spawn().map_err(|e| Stop::Failed(format!("couldn't start the {} voice worker: {e}", spec.kind)))?;
-    let pgid = child.id().unwrap_or(0) as i32;
+    let pgid = crate::platform::runner_id(child.id(), run);
     pgid_slot(spec.kind).store(pgid, Ordering::Relaxed);
     eprintln!("media: loading {} (voice), kept for {} min between jobs", spec.kind, IDLE.as_secs() / 60);
     let stdin = child.stdin.take().unwrap();

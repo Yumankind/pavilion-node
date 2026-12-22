@@ -38,17 +38,24 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 /// The pavilion said something changed (a role, a queued turn, an orchestrator wake-up): renew and look for work now.
 pub fn nudge() { NUDGE.notify_one(); }
 
-/// The turns this node runs now, by id, and the sandbox each runs in: Stop (`turn.stop`) only reaches one of these.
-static RUNNING: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
-fn running(turn: &str, sandbox: Option<&str>) {
+/// The turns this node runs now: the id, the role's sandbox, and, when a subscription carries it, the name its login VM's
+/// turn goes by (plan_box.rs): such a turn has no process in the role's sandbox. Stop (`turn.stop`) only reaches one of these.
+static RUNNING: std::sync::Mutex<Vec<(String, String, Option<String>)>> = std::sync::Mutex::new(Vec::new());
+fn running(turn: &str, at: Option<(&str, Option<&str>)>) {
     let mut r = RUNNING.lock().unwrap();
-    r.retain(|(t, _)| t != turn);
-    if let Some(s) = sandbox { r.push((turn.to_string(), s.to_string())); }
+    r.retain(|(t, ..)| t != turn);
+    if let Some((s, plan)) = at { r.push((turn.to_string(), s.to_string(), plan.map(String::from))); }
 }
-/// The sandbox to stop for a `turn.stop`: only a well-formed id of a turn this node runs now.
-pub fn stop_target(v: &Value) -> Option<String> {
+/// The role's sandbox goes (the pavilion took the role back, or this computer is short of memory): a turn of it that runs
+/// in a login VM ends too, or it would go on for up to 20 minutes with nobody to answer to (audit of 21 Dec 2026).
+fn end_plan_turns(sandbox: &str) {
+    let jobs: Vec<String> = RUNNING.lock().unwrap().iter().filter(|(_, s, _)| s == sandbox).filter_map(|(.., p)| p.clone()).collect();
+    for j in jobs { crate::plan_box::end(&j); }
+}
+/// Where to stop a turn for a `turn.stop` (its sandbox, its login VM's turn): only a well-formed id of a turn this node runs now.
+pub fn stop_target(v: &Value) -> Option<(String, Option<String>)> {
     let turn = v["turn"].as_str().filter(|t| t.len() <= 45 && t.starts_with("turn_") && t.len() > 5 && t[5..].bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))?;
-    RUNNING.lock().unwrap().iter().find(|(t, _)| t == turn).map(|(_, s)| s.clone())
+    RUNNING.lock().unwrap().iter().find(|(t, ..)| t == turn).map(|(_, s, p)| (s.clone(), p.clone()))
 }
 /// Ends a turn's process in its sandbox (the same script as the Gate's, gate/src/turn-stop.ts): `timeout … claude`
 /// and the program itself. The turn's script then exits, and `work` reports it to the Gate as any turn.
@@ -62,7 +69,8 @@ echo "$n""#;
 /// `turn.stop` from the Gate (on this machine's own signed-in socket).
 pub async fn stop_turn(v: Value) {
     let by: String = v["by"].as_str().unwrap_or("someone").chars().take(80).collect();
-    let Some(sandbox) = stop_target(&v) else { eprintln!("host: a stop for a turn this node doesn't run: refused"); return };
+    let Some((sandbox, plan)) = stop_target(&v) else { eprintln!("host: a stop for a turn this node doesn't run: refused"); return };
+    if let Some(job) = plan { crate::plan_box::end(&job); eprintln!("host: {} stopped by {by} (in its login VM)", v["turn"].as_str().unwrap_or_default()); return; }
     let (_, out, _) = crate::sandbox::exec_in(&sandbox, &[], STOP_SCRIPT, 15).await;
     eprintln!("host: {} stopped by {by} ({} process(es))", v["turn"].as_str().unwrap_or_default(), out.trim());
 }
@@ -399,7 +407,7 @@ impl<R: Runtime> Manager<R> {
         let mut readied = false;
         for a in plan(&names, &alive, level) {
             match a {
-                Action::Stop(r) => { if let Some(b) = self.boxes.lock().await.remove(&r) { eprintln!("host: stopping the {r} sandbox"); crate::screen::forget_box(&r); self.rt.remove(&b.name).await; } }
+                Action::Stop(r) => { if let Some(b) = self.boxes.lock().await.remove(&r) { eprintln!("host: stopping the {r} sandbox"); end_plan_turns(&b.name); crate::screen::forget_box(&r); self.rt.remove(&b.name).await; } }
                 Action::Restart(r) => {
                     if let Some(b) = self.boxes.lock().await.remove(&r) { eprintln!("host: the {r} sandbox died; starting it again"); crate::screen::forget_box(&r); self.rt.remove(&b.name).await; }
                     readied |= self.start(&r, &wants, level).await;
@@ -603,7 +611,7 @@ impl<R: Runtime> Manager<R> {
             crate::screen::note_turn(&w.role, &id);
             let mut env = turn_env(&url, &model, &prompt, &w.system);
             if display { env.push(("DISPLAY".into(), crate::screen::DISPLAY.into())); }
-            running(&id, Some(&name));
+            running(&id, Some((&name, plan.as_ref().filter(|_| boxed.is_some()).map(|(_, job, _)| job.as_str()))));
             crate::monitor::begin("turn", &id, &label);
             if person { crate::monitor::name_box(&name, &label); }
             let (code, out, note) = match (&boxed, &plan) {
@@ -672,13 +680,26 @@ mod tests {
     /// The old spelling (`lead:a`) here and in `wants_are_checked` is the compatibility path; the new one has twins.
     #[test]
     fn a_stop_reaches_only_a_turn_this_node_runs() {
-        running("turn_abc123", Some("pav-role-steward"));
-        assert_eq!(stop_target(&json!({ "t": "turn.stop", "turn": "turn_abc123" })), Some("pav-role-steward".into()));
+        running("turn_abc123", Some(("pav-role-steward", None)));
+        assert_eq!(stop_target(&json!({ "t": "turn.stop", "turn": "turn_abc123" })), Some(("pav-role-steward".into(), None)));
         for bad in [json!({ "turn": "turn_other1" }), json!({ "turn": "turn_ABC" }), json!({ "turn": "turn_" }), json!({ "turn": "x; rm -rf /" }), json!({ "turn": 5 }), json!({})] {
             assert_eq!(stop_target(&bad), None, "{bad}");
         }
         running("turn_abc123", None);
         assert_eq!(stop_target(&json!({ "turn": "turn_abc123" })), None, "once it ended");
+        // One carried by a subscription is ended in its login VM: there is nothing of it in the role's sandbox.
+        let short = std::time::Duration::from_millis(50);
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let ended = crate::plan_box::watch("steward:x:turn_plan1");
+            running("turn_plan1", Some(("pav-role-plan1", Some("steward:x:turn_plan1"))));
+            end_plan_turns("pav-role-other");
+            assert!(tokio::time::timeout(short, ended.notified()).await.is_err());
+            stop_turn(json!({ "turn": "turn_plan1", "by": "Ana" })).await;
+            assert!(tokio::time::timeout(short, ended.notified()).await.is_ok(), "Stop reaches it");
+            end_plan_turns("pav-role-plan1");
+            assert!(tokio::time::timeout(short, ended.notified()).await.is_ok(), "so does the role's end");
+            running("turn_plan1", None);
+        });
         assert!(STOP_SCRIPT.contains("timeout:*:claude") && STOP_SCRIPT.contains("kill -TERM"));
         // A zero byte in the script itself (as it had until 7 Dec 2026) can't be handed to any program: no stop ever ran.
         assert!(!STOP_SCRIPT.contains('\0') && STOP_SCRIPT.contains(r"tr '\000' '\n'"));

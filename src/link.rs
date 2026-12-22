@@ -30,7 +30,7 @@ static PROBE_SAID: std::sync::Mutex<String> = std::sync::Mutex::new(String::new(
 
 async fn check_exposure() -> Exposure {
     let at = Some(std::time::SystemTime::now());
-    let (ports, rule) = (sandbox::exposed_ports(), crate::platform::firewall_stamp());
+    let (ports, rule) = (sandbox::exposed_ports_now().await, crate::platform::firewall_stamp());
     match sandbox::probe_exposure().await {
         Ok(open) => {
             if !open.is_empty() { eprintln!("exposure: sandboxes can reach {}", open.join(", ")); }
@@ -141,10 +141,13 @@ pub async fn run_forever() -> Result<()> {
     // macOS's "about to sleep" notice becomes `machine.sleep` on the link (platform/sleep.rs, docs/MODEL-ACCOUNTS.md §7.3).
     crate::platform::sleep::watch();
     let running: Arc<Mutex<HashMap<String, Running>>> = Arc::default();
-    let mut backoff = 1u64;
+    let mut backoff = 0u64;
     loop {
-        match session(running.clone()).await {
-            Ok(End::Again) => { backoff = 1; crate::monitor::link_down("the Gate closed the link"); }
+        let began = std::time::Instant::now();
+        let ended = session(running.clone()).await;
+        backoff = wait_after(backoff, began.elapsed());
+        match ended {
+            Ok(End::Again) => { crate::monitor::link_down("the Gate closed the link"); }
             Ok(End::Removed(why)) => {
                 // Nothing keeps running for a pavilion that removed this machine, and it stops asking (L3).
                 crate::cut::forget_all();
@@ -168,9 +171,12 @@ pub async fn run_forever() -> Result<()> {
         crate::platform::sleep::link_down();
         let jitter = rand::random::<u64>() % 1000;
         tokio::time::sleep(Duration::from_millis(backoff * 1000 + jitter)).await;
-        backoff = (backoff * 2).min(60);
     }
 }
+/// Seconds to wait before connecting again: twice as long each time, a minute at most, and one second after a connection
+/// that lasted a minute. However it ended: a Gate that accepts and closes at once isn't asked every second by every
+/// machine, and one that breaks after hours is asked again at once (audit of 21 Dec 2026).
+fn wait_after(last: u64, lasted: Duration) -> u64 { if lasted >= Duration::from_secs(60) { 1 } else { (last * 2).clamp(1, 60) } }
 
 async fn session(running: Arc<Mutex<HashMap<String, Running>>>) -> Result<End> {
     let st = state::load_seen()?;
@@ -424,7 +430,7 @@ async fn session(running: Arc<Mutex<HashMap<String, Running>>>) -> Result<End> {
                 // while the last probe couldn't run at all (Apple container not up yet after a restart): jobs stay
                 // refused until one succeeds, so without this a slow start would keep the machine idle until the next run.
                 // And every few hours while no job runs (`exposure_old`): one that fails refuses jobs, as at the start.
-                if probing.is_none() && (sandbox::exposed_ports() != exposure.ports || !exposure.checked || crate::platform::firewall_stamp() != exposure.rule || exposure_old(&exposure, std::time::SystemTime::now())) && running.lock().await.is_empty() {
+                if probing.is_none() && (sandbox::exposed_ports_now().await != exposure.ports || !exposure.checked || crate::platform::firewall_stamp() != exposure.rule || exposure_old(&exposure, std::time::SystemTime::now())) && running.lock().await.is_empty() {
                     probing = Some(tokio::spawn(check_exposure()));
                 }
             }
@@ -535,6 +541,7 @@ pub fn while_paused(t: &str) -> bool {
 async fn begin(running: &Arc<Mutex<HashMap<String, Running>>>, job: impl Into<String>, r: Running) {
     let job = job.into();
     crate::outbox::started(&job);
+    sandbox::not_stopped(&job); // sent again after a stop: that stop is over
     running.lock().await.insert(job, r);
 }
 /// The jobs running here now, for `hello`, the inventory and the live line: the Gate closes any it thinks run here that
@@ -969,6 +976,15 @@ async fn handle_remote(st: &State, r: crate::remote::RemoteJob, askers: Vec<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_gate_that_closes_at_once_is_asked_less_and_less_often() {
+        let s = Duration::from_secs;
+        let mut w = 0; let mut all = vec![];
+        for _ in 0..8 { w = wait_after(w, s(2)); all.push(w); }
+        assert_eq!(all, [1, 2, 4, 8, 16, 32, 60, 60]);
+        assert_eq!(wait_after(60, s(3600)), 1, "a connection that lasted, however it ended");
+    }
+
 
     #[test]
     fn a_job_whose_number_cant_be_saved_isnt_run() {

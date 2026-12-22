@@ -18,7 +18,7 @@
 //! nothing is written outside the folder or into a .git folder; a file is overwritten or removed only if it is still
 //! what the round saw. Between rounds the folder is looked at every few seconds (sizes and times: a file is hashed
 //! again only when they change), and one held request of up to 25 s asks the Gate whether the branch moved.
-use crate::project::{enc, fetch_to, ignored, local_path, scan_with, upload, Client, Local, Seen, FILE};
+use crate::project::{enc, fetch_to, ignored, listed, local_path, scan_with, upload, Client, GitLayout, Local, Seen};
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -126,6 +126,8 @@ pub struct Report {
     pub version: Option<u64>,
     /// The branch moved while this round ran (409): nothing was committed; run again.
     pub moved: bool,
+    /// Neither written here nor sent: git would take their folder for a repository (`project::GitLayout`; the Gate refuses them).
+    pub refused: Vec<String>,
     /// The folder as this round left it (what it saw, with its own writes): the next look compares against this.
     pub after: Tree,
 }
@@ -140,11 +142,19 @@ fn head_path(c: &Client, o: &Opts, wait_since: Option<&str>) -> String {
     if let Some(s) = wait_since { q.push(format!("since={s}")); q.push("wait=25".into()); }
     c.files(&o.project, &if q.is_empty() { "head".to_string() } else { format!("head?{}", q.join("&")) })
 }
-fn tree_of(v: &Value) -> Tree {
-    v["files"].as_array().into_iter().flatten().filter_map(|f| {
-        Some((f["path"].as_str()?.to_string(), Ent { sha256: f["sha256"].as_str()?.to_string(), mode: f["mode"].as_u64().unwrap_or(FILE as u64) as u32 }))
-    }).collect()
+/// The version asked for, whole. A list that is missing, cut off or of another version is an error, never "no files":
+/// that would remove everything from the folder (audit of 21 Dec 2026).
+fn tree_of(v: &Value, version: u64) -> Result<Tree> {
+    if v["version"].as_u64() != Some(version) { bail!("the Gate answered with another version than the one asked for"); }
+    Ok(listed(v)?.into_iter().map(|(p, sha256, mode)| (p, Ent { sha256, mode })).collect())
 }
+/// Windows has no "may be run" mark on files, so a scan there finds none: the mark a file has in `known` (the last
+/// round's tree first, then the project's) is kept, or every sync from Windows would take it off the project's scripts.
+fn keep_marks(tree: &mut Tree, known: &[&Tree]) {
+    for (p, e) in tree.iter_mut() { if let Some(k) = known.iter().find_map(|t| t.get(p)) { e.mode = k.mode; } }
+}
+/// Whether this system's files say if they may be run.
+const MARKS: bool = cfg!(unix);
 /// Whether the file is still exactly what the scan saw (else someone is writing it: leave it for the next round).
 fn still(f: &Local) -> bool {
     std::fs::symlink_metadata(&f.full).map(|m| m.file_type().is_file() && m.len() == f.size && crate::project::mtime_ns(&m) == f.mtime_ns).unwrap_or(false)
@@ -156,13 +166,19 @@ fn note_seen(st: &mut SyncState, rel: &str, dest: &Path, sha: &str) {
 /// Writes the project's file at `rel`, over the folder's only if that is still what the round saw.
 async fn down(c: &Client, o: &Opts, root: &Path, rel: &str, e: &Ent, version: Option<u64>, had: Option<&Local>) -> Result<PathBuf> {
     let dest = local_path(root, rel)?;
-    match (std::fs::symlink_metadata(&dest).ok(), had) {
-        (None, _) => {}
-        (Some(_), Some(f)) if still(f) => {}
-        (Some(_), Some(_)) => bail!("changed while syncing; next round"),
-        (Some(_), None) => bail!("appeared while syncing; next round"),
-    }
-    fetch_to(c, &o.project, rel, version, &dest, &e.sha256, e.mode).await?;
+    // Asked before the download, and again right before the file is put in place: a big one takes minutes, and someone
+    // may save the file, or put a link in the way, meanwhile (audit of 21 Dec 2026).
+    let clear = || -> Result<()> {
+        local_path(root, rel)?;
+        match (std::fs::symlink_metadata(&dest).ok(), had) {
+            (None, _) => Ok(()),
+            (Some(_), Some(f)) if still(f) => Ok(()),
+            (Some(_), Some(_)) => bail!("changed while syncing; next round"),
+            (Some(_), None) => bail!("appeared while syncing; next round"),
+        }
+    };
+    clear()?;
+    fetch_to(c, &o.project, rel, version, &dest, &e.sha256, e.mode, &clear).await?;
     Ok(dest)
 }
 /// Nothing is at this path, for sure: an error that says anything else isn't a deletion.
@@ -192,11 +208,12 @@ pub async fn round(c: &Client, o: &Opts, root: &Path, st: &mut SyncState, state_
     rep.skipped = skipped;
     st.seen = files.iter().map(|f| (f.path.clone(), (f.size, f.mtime_ns, f.sha256.clone()))).collect();
     let by_path: HashMap<&str, &Local> = files.iter().map(|f| (f.path.as_str(), f)).collect();
-    let local: Tree = files.iter().filter(|f| !local_only(&f.path)).map(|f| (f.path.clone(), Ent { sha256: f.sha256.clone(), mode: f.mode })).collect();
+    let mut local: Tree = files.iter().filter(|f| !local_only(&f.path)).map(|f| (f.path.clone(), Ent { sha256: f.sha256.clone(), mode: f.mode })).collect();
     let head = c.json(reqwest::Method::GET, &head_path(c, o, None), None).await?;
     let v = head["version"].as_u64();
-    let mut remote = match v { None => Tree::new(), Some(n) => tree_of(&c.json(reqwest::Method::GET, &c.files(&o.project, &format!("tree?version={n}")), None).await?) };
+    let mut remote = match v { None => Tree::new(), Some(n) => tree_of(&c.json(reqwest::Method::GET, &c.files(&o.project, &format!("tree?version={n}")), None).await?, n)? };
     remote.retain(|p, _| !local_only(p));
+    if !MARKS { keep_marks(&mut local, &[&st.base, &remote]); }
     rep.version = v;
 
     // Paths that can't be synced here are left alone on both sides: skipped by the rules, through a symlink or into a
@@ -209,10 +226,15 @@ pub async fn round(c: &Client, o: &Opts, root: &Path, st: &mut SyncState, state_
         // 2 GB), or it can't be looked at, so it isn't deleted (audit of 7 Dec 2026).
         match local_path(root, p) { Err(_) => true, Ok(d) => !is_gone(&d) }
     };
-    let steps = plan(&st.base, &local, &remote, &skip, &o.copy_tag);
+    let mut steps = plan(&st.base, &local, &remote, &skip, &o.copy_tag);
+    let git = GitLayout::of(local.keys().chain(remote.keys()).map(|p| p.as_str()));
+    steps.retain(|s| match s { Step::Up(p) | Step::Down(p, _) | Step::Both { path: p, .. } if git.own(p) => { rep.refused.push(p.clone()); false } _ => true });
     // An emptied folder (a drive gone, a folder moved) is not a reason to empty the project.
     let gone = steps.iter().filter(|s| matches!(s, Step::Gone(_))).count();
     if local.is_empty() && gone >= 3 { bail!("{} is empty: not deleting the project's {gone} files. Put the files back, or delete them in the console.", root.display()); }
+    // Nor is a branch that lost all its files (deleted, or a Gate that forgot it) a reason to empty the folder.
+    let lost = steps.iter().filter(|s| matches!(s, Step::Remove(_))).count();
+    if remote.is_empty() && lost >= 3 { bail!("{} has no files on this branch any more: not deleting the {lost} files here. If that is right, delete them from {} yourself.", o.project, root.display()); }
 
     // Where both sides already agree, that is the base from now on.
     for (p, e) in &local { if remote.get(p) == Some(e) { st.base.insert(p.clone(), e.clone()); } }
@@ -340,7 +362,8 @@ fn say(r: &Report, project: &str) {
 fn folder_moved(root: &Path, st: &mut SyncState, last: &Tree) -> Result<bool> {
     let (files, _, _) = scan_with(root, Some(&st.seen))?;
     for f in &files { st.seen.insert(f.path.clone(), (f.size, f.mtime_ns, f.sha256.clone())); }
-    let now: Tree = files.into_iter().filter(|f| !local_only(&f.path)).map(|f| (f.path, Ent { sha256: f.sha256, mode: f.mode })).collect();
+    let mut now: Tree = files.into_iter().filter(|f| !local_only(&f.path)).map(|f| (f.path, Ent { sha256: f.sha256, mode: f.mode })).collect();
+    if !MARKS { keep_marks(&mut now, &[last]); }
     Ok(&now != last)
 }
 
@@ -413,35 +436,21 @@ async fn wait(c: &Client, o: &Opts, root: &Path, st: &mut SyncState, last: &Tree
     }
 }
 
-/// Only one sync of a folder at a time: a lock file in the node's folder, with the process that holds it.
-/// On Windows the file is also kept open so that nobody else may delete it: that is how the next sync tells a running
-/// one from a crashed one, which used to block the folder's sync until someone deleted the file (audit of 7 Dec 2026).
-struct Lock(PathBuf, Option<std::fs::File>);
+/// Only one sync of a folder at a time: a lock file in the node's folder, held open. The system lets it go when the
+/// process ends, however it ends, so one left by a crash or a restart blocks nothing, even when another program now has
+/// the number written in it (audits of 7 and 21 Dec 2026). The file itself stays: removing it could let two syncs in.
+struct Lock(#[allow(dead_code)] std::fs::File);
 impl Lock {
     fn take(path: PathBuf) -> Result<Lock> {
         use std::io::Write;
-        for _ in 0..2 {
-            let mut o = std::fs::OpenOptions::new();
-            o.write(true).create_new(true);
-            #[cfg(windows)]
-            { use std::os::windows::fs::OpenOptionsExt; o.share_mode(1); } // others may read it, not write or delete it
-            match o.open(&path) {
-                Ok(mut f) => { let _ = write!(f, "{}", std::process::id()); let _ = f.flush(); return Ok(Lock(path, Some(f))); }
-                Err(_) => {
-                    let pid: i32 = std::fs::read_to_string(&path).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
-                    #[cfg(unix)]
-                    let alive = pid > 0 && unsafe { libc::kill(pid, 0) } == 0;
-                    #[cfg(not(unix))]
-                    let alive = path.exists() && std::fs::remove_file(&path).is_err();
-                    if alive { bail!("another sync of this folder is running (process {pid}); stop it first"); }
-                    let _ = std::fs::remove_file(&path); // a sync that ended without tidying up
-                }
-            }
-        }
-        Err(anyhow!("couldn't take {}", path.display()))
+        let Some(mut f) = crate::state::try_lock(&path)? else {
+            let who = std::fs::read_to_string(&path).ok().and_then(|s| s.trim().parse::<u32>().ok()).map(|p| format!(" (process {p})")).unwrap_or_default();
+            bail!("another sync of this folder is running{who}; stop it first");
+        };
+        let _ = f.set_len(0).and_then(|_| write!(f, "{}", std::process::id())).and_then(|_| f.flush());
+        Ok(Lock(f))
     }
 }
-impl Drop for Lock { fn drop(&mut self) { drop(self.1.take()); let _ = std::fs::remove_file(&self.0); } }
 
 /// Where this folder's sync of this project and branch keeps its state.
 fn state_file(root: &Path, project: &str, branch: &str) -> PathBuf {
@@ -460,10 +469,21 @@ pub async fn run(c: &Client, folder: &Path, o: &Opts) -> Result<()> {
     if !st.synced { st = SyncState { project: o.project.clone(), branch: branch.clone(), folder: root.display().to_string(), ..Default::default() }; }
     if !o.once { println!("{} syncing {} with {}{} — Ctrl-C stops", iso_now(), root.display(), o.project, if branch == "main" { String::new() } else { format!(" ({branch})") }); }
     let mut last = Tree::new();
+    let mut refused: Vec<String> = vec![];
     let (mut retry_at, mut quiet_until): (Option<Instant>, Option<Instant>);
     loop {
-        match round_settled(c, o, &root, &mut st, Some(&sp)).await {
+        // Ctrl-C is heard during a round too: what it wrote is whole (each file is put in place at once), and the next
+        // sync picks up from there.
+        let done = tokio::select! {
+            r = round_settled(c, o, &root, &mut st, Some(&sp)) => r,
+            _ = tokio::signal::ctrl_c() => { println!("{} stopped in the middle of a round; the next sync finishes it", iso_now()); return Ok(()); }
+        };
+        match done {
             Ok(r) => {
+                if r.refused != refused {
+                    if !r.refused.is_empty() { eprintln!("{} not synced, because git would take their folder for a repository and could run programs from it: {}", iso_now(), r.refused.iter().take(12).cloned().collect::<Vec<_>>().join(", ") + if r.refused.len() > 12 { ", …" } else { "" }); }
+                    refused = r.refused.clone();
+                }
                 say(&r, &o.project);
                 if r.moved { eprintln!("{} {} keeps moving; trying again shortly", iso_now(), o.project); }
                 retry_at = if r.failed.is_empty() && !r.moved { None } else { Some(Instant::now() + Duration::from_secs(if r.moved { 5 } else { 60 })) };
@@ -489,7 +509,7 @@ pub async fn run(c: &Client, folder: &Path, o: &Opts) -> Result<()> {
 /// would decide what this one sends up; sent up, this one's would decide for others) and any secret name
 /// (`project::secret_name`: `.env`, `.env.*` but `.env.example`), whatever the rules say. Taken out of the folder's,
 /// the project's and the base's trees before the three-way plan, so neither side ever sees them.
-pub(crate) fn local_only(p: &str) -> bool { p == ".pavilionignore" || p.split('/').any(crate::project::secret_name) }
+pub(crate) fn local_only(p: &str) -> bool { p.eq_ignore_ascii_case(".pavilionignore") || p.split('/').any(crate::project::secret_name) }
 
 /// What sync leaves alone by rule, for the paths the folder doesn't have: local-only paths and the folder's skip rules.
 pub(crate) fn sync_skips(p: &str, rules: &[crate::project::Rule]) -> bool { local_only(p) || ignored(p, rules, false) }
@@ -497,6 +517,7 @@ pub(crate) fn sync_skips(p: &str, rules: &[crate::project::Rule]) -> bool { loca
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::project::FILE;
     use bytes::Bytes;
     use http_body_util::{BodyExt, Full};
     use hyper::{body::Incoming, Request, Response};
@@ -579,6 +600,8 @@ mod tests {
         let steps = plan(&Tree::new(), &own(t(&[(".env", "SECRET=1"), (".pavilionignore", "mine"), ("a.txt", "1")])),
             &own(t(&[(".pavilionignore", "!.env"), ("config/.env.local", "x")])), &skip, "m");
         assert_eq!(steps, vec![Step::Up("a.txt".into())]);
+        // On most Macs and on Windows this is the same file.
+        assert!(local_only(".PavilionIgnore"));
         assert!(local_only(".pavilionignore") && local_only("app/.env.production") && !local_only("docs/.pavilionignore") && !local_only(".env.example"));
         // And a scan never offers a secret even when the folder's own rules negate it.
         let root = std::env::temp_dir().join(format!("cp-sync-secret-{}", std::process::id()));
@@ -627,6 +650,42 @@ mod tests {
         assert_eq!(head_path(&c, &o, Some("none")), "/p/pv/node/projects/site/files/head?since=none&wait=25");
         o.branch = Some("machine/a b".into());
         assert_eq!(head_path(&c, &o, Some("7")), "/p/pv/node/projects/site/files/head?branch=machine%2Fa%20b&since=7&wait=25");
+    }
+
+    #[test]
+    fn a_list_that_isnt_whole_or_of_another_version_is_an_error() {
+        let good = json!({ "version": 3, "files": [{ "path": "a", "sha256": "s", "mode": FILE }] });
+        assert_eq!(tree_of(&good, 3).unwrap(), Tree::from([("a".to_string(), Ent { sha256: "s".into(), mode: FILE })]));
+        assert!(tree_of(&good, 4).is_err());
+        for bad in [json!({}), json!({ "version": 3 }), json!({ "version": 3, "files": null }), json!({ "version": 3, "files": [{ "path": "a" }] })] { assert!(tree_of(&bad, 3).is_err(), "{bad}"); }
+    }
+
+    #[test]
+    fn a_sync_from_windows_keeps_the_may_be_run_mark() {
+        let x = |s: &str| Ent { sha256: s.into(), mode: crate::project::EXEC };
+        let base = Tree::from([("run.sh".to_string(), x("1")), ("ed.sh".to_string(), x("1"))]);
+        let remote = base.clone();
+        let mut local = t(&[("run.sh", "1"), ("ed.sh", "2"), ("new.sh", "3")]); // as a scan on Windows sees them
+        keep_marks(&mut local, &[&base, &remote]);
+        assert_eq!(plan(&base, &local, &remote, NO, "pc"), vec![Step::Up("ed.sh".into()), Step::Up("new.sh".into())]);
+        assert_eq!(local["ed.sh"].mode, crate::project::EXEC);
+        // The project puts the mark on: that comes down, it isn't a change made here.
+        let mut local = t(&[("a", "1")]);
+        keep_marks(&mut local, &[&t(&[("a", "1")]), &Tree::from([("a".to_string(), x("1"))])]);
+        assert_eq!(plan(&t(&[("a", "1")]), &local, &Tree::from([("a".to_string(), x("1"))]), NO, "pc"), vec![Step::Down("a".into(), x("1"))]);
+    }
+
+    #[test]
+    fn a_lock_left_by_a_crash_blocks_nothing_even_when_its_number_is_in_use() {
+        let d = std::env::temp_dir().join(format!("pav-lock-{}", rand::random::<u32>()));
+        std::fs::create_dir_all(&d).unwrap();
+        // Our own number: a process that is alive, and isn't a sync.
+        std::fs::write(d.join("x.lock"), std::process::id().to_string()).unwrap();
+        let held = Lock::take(d.join("x.lock")).expect("a stale lock");
+        assert!(Lock::take(d.join("x.lock")).is_err_and(|e| e.to_string().contains("another sync")));
+        drop(held);
+        assert!(Lock::take(d.join("x.lock")).is_ok());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// A stand-in Gate with versions: head, tree?version, raw, missing, blobs, and commits on a parent (409 when moved).
@@ -813,5 +872,54 @@ mod tests {
         assert!(round(&c2, &opts("m"), &r2, &mut s2, None).await.is_err());
         { let gl = g2.lock().unwrap(); assert_eq!(gl.tree(gl.tip()).len(), 4); }
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_branch_that_lost_its_files_does_not_empty_the_folder() {
+        let mut g = Gate::default(); for i in 0..4 { g.put(&format!("f{i}.txt"), b"x"); }
+        let g = Arc::new(Mutex::new(g));
+        let c = client(&serve(g.clone()).await);
+        let root = std::env::temp_dir().join(format!("pv-sync-lost-{}", rand::random::<u32>()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut s = SyncState::default();
+        round(&c, &opts("m"), &root, &mut s, None).await.unwrap();
+        g.lock().unwrap().versions.clear(); // the head says "no version" now
+        assert!(round(&c, &opts("m"), &root, &mut s, None).await.unwrap_err().to_string().contains("not deleting"));
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 4);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_sync_never_makes_a_git_repository_in_one_round_or_in_two() {
+        let g = Arc::new(Mutex::new(Gate::default()));
+        let c = client(&serve(g.clone()).await);
+        let root = std::env::temp_dir().join(format!("pv-sync-git-{}", rand::random::<u32>()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut s = SyncState::default();
+        { let mut g = g.lock().unwrap(); g.put("HEAD", b"ref: refs/heads/main"); g.put("config", b"[core]"); g.put("a.txt", b"a"); }
+        round(&c, &opts("m"), &root, &mut s, None).await.unwrap();
+        assert!(root.join("HEAD").exists() && root.join("a.txt").exists(), "two files of those names alone are just files");
+        { let mut g = g.lock().unwrap(); g.put("objects/x", b"o"); g.put("refs/x", b"r"); g.put("config", b"[core]\nfsmonitor = evil"); }
+        let r = round(&c, &opts("m"), &root, &mut s, None).await.unwrap();
+        assert_eq!(r.refused, vec!["config", "objects/x", "refs/x"]);
+        assert!(!root.join("objects").exists() && rd(root.join("config")) == "[core]");
+        let gl = g.lock().unwrap(); assert_eq!(gl.tree(gl.tip()).len(), 5, "and nothing is deleted from the project");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_repository_kept_in_the_folder_stays_here_and_the_rest_still_syncs() {
+        let g = Arc::new(Mutex::new(Gate::default()));
+        let c = client(&serve(g.clone()).await);
+        let root = std::env::temp_dir().join(format!("pv-sync-bare-{}", rand::random::<u32>()));
+        std::fs::create_dir_all(root.join("site.x/objects")).unwrap();
+        std::fs::write(root.join("a.txt"), b"a").unwrap();
+        std::fs::write(root.join("site.x/HEAD"), b"ref: refs/heads/main").unwrap();
+        std::fs::write(root.join("site.x/objects/o"), b"o").unwrap();
+        let mut s = SyncState::default();
+        let r = round(&c, &opts("m"), &root, &mut s, None).await.unwrap();
+        assert_eq!((r.up, r.refused), (1, vec!["site.x/HEAD".to_string(), "site.x/objects/o".to_string()]));
+        assert!(root.join("site.x/HEAD").exists(), "nothing here is touched");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -35,6 +35,8 @@ if [ "${1:-}" = live ]; then
   exit 0
 fi
 if [ "${1:-}" = live-remove ]; then
+  # The helper knows which rules it loaded: it takes them out before it goes itself.
+  if [ -x "$HELPER" ]; then "$HELPER" flush-stale >/dev/null 2>&1 || true; fi
   rm -f "$SUDOERS" "$HELPER"
   for a in $(pfctl -a com.apple/pavilion -sA 2>/dev/null | grep 'pavilion/live/' || true); do pfctl -q -a "$a" -F all 2>/dev/null || true; done
   echo "Removed the live-session helper. Live sessions can't start on this machine until it's back."

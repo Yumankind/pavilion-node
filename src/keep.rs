@@ -175,7 +175,8 @@ async fn call(gate: &str, pavilion: &str, key: &ed25519_dalek::SigningKey, job: 
     let r = rb.body(body).send().await.map_err(|_| (false, "the pavilion can't be reached".to_string()))?;
     let s = r.status().as_u16();
     if r.content_length().unwrap_or(0) > WIRE as u64 * 2 { return Err((true, "the answer is too big".into())); }
-    let b = r.bytes().await.map_err(|_| (false, "the connection broke".to_string()))?.to_vec();
+    // An answer that doesn't say its size first is stopped at the same size.
+    let b = crate::devices::standards::net::body_capped(r, WIRE * 2, "the answer").await.map_err(|e| (e.contains(" is over "), e))?;
     if s == 200 { return Ok(b); }
     let e = serde_json::from_slice::<serde_json::Value>(&b).ok().and_then(|v| v["error"].as_str().map(|e| e.chars().take(200).collect())).unwrap_or_else(|| format!("the pavilion answered {s}"));
     Err(((400..500).contains(&s) && ![401, 408, 425, 429].contains(&s), e))
@@ -218,16 +219,13 @@ fn tar_of(files: &[(String, Vec<u8>)]) -> Vec<u8> {
 fn left_dir() -> PathBuf { crate::state::dir().join("kept") }
 /// Whether a file would make git take its folder for a repository. The job wrote these files, and a repository's config
 /// can name programs: opening the folder with a git prompt, or `git status` there, would run them on this computer,
-/// outside every sandbox (audit of 7 Dec 2026). That is anything in a `.git`, and the HEAD of a bare repository's layout.
-fn git_trap(p: &str, files: &[(String, Vec<u8>)]) -> bool {
-    if p.split('/').any(crate::project::git_folder) { return true; }
-    let (p, objects) = (p.to_lowercase(), |dir: &str| format!("{dir}objects/"));
-    let dir = match p.strip_suffix("head") { Some(d) if d.is_empty() || d.ends_with('/') => objects(d), _ => return false };
-    files.iter().any(|(o, _)| o.to_lowercase().starts_with(&dir))
-}
+/// outside every sandbox (audit of 7 Dec 2026). That is anything in a `.git`, and the HEAD of a bare repository's layout
+/// (`project::GitLayout`, the same check a project's files get).
+fn git_trap(p: &str, layout: &crate::project::GitLayout) -> bool { p.split('/').any(crate::project::git_folder) || layout.head(p) }
 /// Leaves the files in a new folder only this user can open. Nothing in it can be run by accident.
 fn leave(dir: &Path, files: &[(String, Vec<u8>)]) -> Result<(), String> {
     let _ = std::fs::remove_dir_all(dir);
+    let layout = crate::project::GitLayout::of(files.iter().map(|(p, _)| p.as_str()));
     let one = |p: &str, b: &[u8]| -> std::io::Result<()> {
         let at = dir.join(p);
         let mut mk = std::fs::DirBuilder::new(); mk.recursive(true);
@@ -237,7 +235,7 @@ fn leave(dir: &Path, files: &[(String, Vec<u8>)]) -> Result<(), String> {
         #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; o.mode(0o600); }
         std::io::Write::write_all(&mut o.open(at)?, b)
     };
-    let bad: Vec<String> = files.iter().filter(|(p, _)| !git_trap(p, files)).filter_map(|(p, b)| one(p, b).err().map(|e| format!("{p}: {e}"))).collect();
+    let bad: Vec<String> = files.iter().filter(|(p, _)| !git_trap(p, &layout)).filter_map(|(p, b)| one(p, b).err().map(|e| format!("{p}: {e}"))).collect();
     if bad.is_empty() { Ok(()) } else { Err(bad[0].chars().take(200).collect()) }
 }
 /// The folder as the pavilion's members read it: without the user's name.
@@ -276,10 +274,12 @@ mod tests {
     fn files_left_here_never_make_a_git_repository() {
         let d = tmp("trap").join("job_x");
         let names = [".git/config", ".GIT/HEAD", "sub/.git/hooks/pre-commit", "a/.g\u{200c}it/config", "git~1/config", ".git./config", ".git",
-            "HEAD", "config", "objects/x", "refs/x", "deep/Head", "deep/OBJECTS/x", "deep/refs/x"];
+            "HEAD", "config", "objects/x", "refs/x", "deep/Head", "deep/OBJECTS/x", "deep/refs/x",
+            // Without `objects/` beside it: `commondir` names the folder that has it. And a name Windows shortens to HEAD.
+            "linked/HEAD", "linked/commondir", "linked/config", "dots/HEAD.", "dots/objects/x"];
         let files: Vec<(String, Vec<u8>)> = names.iter().chain(&["notes/head", "src/.github/ci.yml", ".gitignore"]).map(|n| (n.to_string(), b"x".to_vec())).collect();
         leave(&d, &files).unwrap();
-        for gone in [".git", "sub/.git", "a/.g\u{200c}it", "git~1", ".git.", "HEAD", "deep/Head"] { assert!(!d.join(gone).exists(), "{gone}"); }
+        for gone in [".git", "sub/.git", "a/.g\u{200c}it", "git~1", ".git.", "HEAD", "deep/Head", "linked/HEAD", "dots/HEAD."] { assert!(!d.join(gone).exists(), "{gone}"); }
         for here in ["config", "objects/x", "deep/refs/x", "notes/head", "src/.github/ci.yml", ".gitignore"] { assert!(d.join(here).is_file(), "{here}"); }
     }
 
@@ -340,6 +340,25 @@ mod tests {
         assert_eq!(f, ["code/b", "code/n", "code/z"]);
         let _ = std::fs::remove_dir_all(t);
     }
+    #[tokio::test]
+    async fn an_answer_without_an_end_is_not_kept_in_memory() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        crate::tls::install();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("http://{}", l.local_addr().unwrap());
+        let sent = tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let _ = s.read(&mut [0u8; 8192]).await;
+            s.write_all(b"HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n").await.unwrap();
+            let (piece, mut n) = (vec![b'x'; 1 << 20], 0usize);
+            while n < 2_000 << 20 && s.write_all(&piece).await.is_ok() { n += piece.len(); }
+            n
+        });
+        let e = call(&at, "acme", &ed25519_dalek::SigningKey::from_bytes(&[7; 32]), "job_a", None).await.unwrap_err();
+        assert!(e.0 && e.1.contains("is over"), "{e:?}");
+        assert!(sent.await.unwrap() < 200 << 20);
+    }
+
     #[test]
     fn paths_stay_inside_the_folder() {
         for p in ["", "/etc/x", "../x", "a/../b", "a//b", "a\0b", "./a", "C:\\x", "a/."] { assert!(!path_ok(p), "{p:?}"); }

@@ -432,7 +432,7 @@ fn show_sign_in(harness: &str, b: &crate::plan_box::LoginBox) -> Result<()> {
             Ok(mut chunk) => {
                 carry.extend_from_slice(&chunk);
                 chunk.iter_mut().for_each(|b| *b = 0);
-                let valid = match std::str::from_utf8(&carry) { Ok(s) => s.len(), Err(e) => e.valid_up_to() };
+                let valid = readable(&mut carry);
                 let raw = String::from_utf8_lossy(&carry[..valid]).into_owned();
                 let whole = raw.len() - open_escape(&raw);
                 let text = crate::onboard::strip_ansi(&raw[..whole]);
@@ -710,9 +710,30 @@ async fn order_set(raw: &str) -> Result<Value> {
     Ok(json!({ "t": "order", "order": v }))
 }
 
+/// How much of a program's output can be read as text now; a letter cut in two waits for its other half. A byte that is
+/// no text becomes `?`: it used to hold back everything after it, the sign-in link included (audit of 21 Dec 2026).
+fn readable(b: &mut [u8]) -> usize {
+    let mut at = 0;
+    loop {
+        let (ok, bad) = match std::str::from_utf8(&b[at..]) { Ok(_) => return b.len(), Err(e) => (e.valid_up_to(), e.error_len()) };
+        let Some(n) = bad else { return at + ok };
+        b[at + ok..at + ok + n].fill(b'?');
+        at += ok + n;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_byte_that_isnt_text_doesnt_stop_what_comes_after_it() {
+        let mut c = b"a\xffb\xc3".to_vec(); // a stray byte, and the first half of a letter
+        assert_eq!((readable(&mut c), &c[..3]), (3, &b"a?b"[..]));
+        c.drain(..3);
+        c.push(0xa9);
+        assert_eq!((readable(&mut c), std::str::from_utf8(&c).unwrap()), (2, "\u{e9}"));
+    }
 
     /// A member request signed here checks as the Gate checks it: the canonical text, the key id, r‖s.
     #[test]

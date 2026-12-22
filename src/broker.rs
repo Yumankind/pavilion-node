@@ -991,7 +991,7 @@ impl Broker {
                 for (k, v) in crate::signing::signed_headers(&self.key, &gate_host, method.as_str(), &gate_path, &body) { rb = rb.header(k, v); }
                 let res = match rb.body(body).send().await { Ok(r) => r, Err(e) => return text(StatusCode::BAD_GATEWAY, format!("Blocked by the node: the Gate didn't answer: {e}\n")) };
                 let status = res.status().as_u16();
-                let bytes = match res.bytes().await { Ok(b) if b.len() <= 1024 * 1024 => b, _ => return text(StatusCode::BAD_GATEWAY, "Blocked by the node: the Gate's answer didn't read.\n".into()) };
+                let bytes = match crate::devices::standards::net::body_capped(res, 1024 * 1024, "the Gate's answer").await { Ok(b) => Bytes::from(b), _ => return text(StatusCode::BAD_GATEWAY, "Blocked by the node: the Gate's answer didn't read.\n".into()) };
                 Response::builder().status(status).header("content-type", "application/json").body(Full::new(bytes).map_err(|never| match never {}).boxed()).unwrap()
             }
             LiveDoor::RtcValidate(sub) => {

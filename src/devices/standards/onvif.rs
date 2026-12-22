@@ -63,32 +63,32 @@ pub const GET_CAPABILITIES: &str = r#"<GetCapabilities xmlns="http://www.onvif.o
 pub const GET_PROFILES: &str = r#"<GetProfiles xmlns="http://www.onvif.org/ver10/media/wsdl"/>"#;
 pub fn get_snapshot_uri(token: &str) -> String { format!(r#"<GetSnapshotUri xmlns="http://www.onvif.org/ver10/media/wsdl"><ProfileToken>{}</ProfileToken></GetSnapshotUri>"#, xml_escape(token)) }
 
+/// The start of `s`, `n` bytes at most (whole characters).
+fn head(s: &str, n: usize) -> &str { let mut n = n.min(s.len()); while !s.is_char_boundary(n) { n -= 1; } &s[..n] }
+/// Each opening tag named `local` (any namespace prefix): what is inside it, and what follows it. A camera says short
+/// things: 64 of them, each looked for within 8 KB. Without a limit an answer of nothing but `<` signs took minutes.
+fn tags<'a>(xml: &'a str, local: &'a str) -> impl Iterator<Item = (&'a str, &'a str)> + 'a {
+    let mut rest = xml;
+    std::iter::from_fn(move || loop {
+        rest = &rest[rest.find('<')? + 1..];
+        let end = rest.bytes().take(80).position(|c| c == b'>' || c.is_ascii_whitespace() || c == b'/');
+        let Some(end) = end else { continue };
+        if rest[..end].rsplit(':').next() != Some(local) { continue; }
+        let Some(gt) = head(rest, 8192).find('>') else { return None };
+        return Some((&rest[..gt], &rest[gt + 1..]));
+    }).take(64)
+}
 /// The text of each element named `local` (any namespace prefix), in order.
 pub fn texts(xml: &str, local: &str) -> Vec<String> {
-    let mut out = vec![];
-    let mut rest = xml;
-    while let Some(i) = rest.find('<') {
-        rest = &rest[i + 1..];
-        let end = rest.find(|c: char| c == '>' || c.is_whitespace() || c == '/').unwrap_or(rest.len());
-        let name = &rest[..end];
-        if name.rsplit(':').next() == Some(local) && !name.starts_with('/') {
-            let Some(gt) = rest.find('>') else { break };
-            if rest[..gt].ends_with('/') { continue; }
-            let body = &rest[gt + 1..];
-            if let Some(close) = body.find("</") { out.push(body[..close].trim().replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'")); }
-        }
-    }
-    out
+    tags(xml, local).filter(|(tag, _)| !tag.ends_with('/')).filter_map(|(_, body)| {
+        let body = head(body, 8192);
+        Some(body[..body.find("</")?].trim().replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'"))
+    }).collect()
 }
 /// The value of `attr` on each element named `local`.
 pub fn attrs(xml: &str, local: &str, attr: &str) -> Vec<String> {
     let mut out = vec![];
-    let mut rest = xml;
-    while let Some(i) = rest.find('<') {
-        rest = &rest[i + 1..];
-        let end = rest.find(|c: char| c == '>' || c.is_whitespace() || c == '/').unwrap_or(rest.len());
-        if rest[..end].rsplit(':').next() != Some(local) { continue; }
-        let tag = &rest[..rest.find('>').unwrap_or(rest.len())];
+    for (tag, _) in tags(xml, local) {
         for quote in ['"', '\''] {
             if let Some(j) = tag.find(&format!(" {attr}={quote}")) {
                 let v = &tag[j + attr.len() + 3..];
@@ -252,6 +252,17 @@ pub async fn snapshot(e: &External, secret: Option<&Secret>, profile: Option<&st
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    #[test]
+    fn a_camera_that_answers_nonsense_costs_no_time() {
+        let t = std::time::Instant::now();
+        for junk in ["<Uri>", "<", "<Uri ", "<Uri é=\"", "<a:Uri>é"] {
+            let x = junk.repeat((1 << 20) / junk.len());
+            assert!(texts(&x, "Uri").len() <= 64 && attrs(&x, "Uri", "token").len() <= 128);
+        }
+        assert!(t.elapsed() < std::time::Duration::from_secs(5), "{:?}", t.elapsed());
+        assert_eq!(texts("<t:Uri>http://a/?x=1&amp;y</t:Uri><Uri/><Uri> b </Uri>", "Uri"), ["http://a/?x=1&y", "b"]);
+    }
 
     #[test]
     fn username_token_digest() {

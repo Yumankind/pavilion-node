@@ -818,6 +818,10 @@ mod tests {
         let log = dir.join("log");
         std::fs::write(dir.join("pfctl"), "#!/bin/sh\necho \"$*\" >> \"$PF_LOG\"\ncase \"$*\" in *'-s Anchors'*) printf '  com.apple/pavilion/live/lv_aaaaaaaaaaaaaaaaaaaa\\n  com.apple/pavilion/live/lv_bbbbbbbbbbbbbbbbbbbb\\n  com.apple/pavilion/live/lv_x;touch_me\\n  com.apple/pavilion/live/lv_cccccccccccccccccccc/x\\n  com.apple/other\\n' ;; esac\n").unwrap();
         #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(dir.join("pfctl"), std::fs::Permissions::from_mode(0o755)).unwrap(); }
+        // Taken away, it first takes its rules out itself: `live-remove` runs it before it deletes it.
+        let install = include_str!("../pf/install.sh");
+        let gone = &install[install.find("if [ \"${1:-}\" = live-remove ]").unwrap()..];
+        assert!(gone.find("\"$HELPER\" flush-stale").unwrap() < gone.find("rm -f \"$SUDOERS\" \"$HELPER\"").unwrap());
         let script = include_str!("../pf/live-pf.sh").replace("PATH=/usr/bin:/bin:/usr/sbin:/sbin", &format!("PATH={}:/usr/bin:/bin", dir.display()));
         std::fs::write(dir.join("helper.sh"), script).unwrap();
         let run = |args: &[&str]| std::process::Command::new("sh").arg(dir.join("helper.sh")).args(args).env("PF_LOG", &log).output().unwrap();

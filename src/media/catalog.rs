@@ -119,11 +119,11 @@ fn detect_platform() -> Platform {
     #[cfg(windows)]
     { let (accel, vram_gb) = crate::sandbox::wsl::media_accel(); return Platform { os: "linux".into(), arch, accel, vram_gb }; }
     let (accel, vram) = if os == "macos" && arch == "arm64" { ("mlx".to_string(), None) } else {
-        let nv = std::process::Command::new("nvidia-smi").args(["--query-gpu=memory.total", "--format=csv,noheader,nounits"]).output().ok()
-            .filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).lines().filter_map(|l| l.trim().parse::<f64>().ok()).fold(0.0, f64::max));
+        let nv = crate::probe::run("nvidia-smi", &["--query-gpu=memory.total", "--format=csv,noheader,nounits"], 20, 64_000)
+            .map(|o| o.lines().filter_map(|l| l.trim().parse::<f64>().ok()).fold(0.0, f64::max));
         match nv {
             Some(mib) if mib > 0.0 => ("cuda".to_string(), Some((mib / 1024.0 * 10.0).round() / 10.0)),
-            _ if std::process::Command::new("rocm-smi").output().map(|o| o.status.success()).unwrap_or(false) => ("rocm".to_string(), None),
+            _ if crate::probe::run("rocm-smi", &[], 20, 64_000).is_some() => ("rocm".to_string(), None),
             _ => ("cpu".to_string(), None),
         }
     };

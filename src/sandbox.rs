@@ -270,7 +270,7 @@ pub fn sweepable(labels: &Value, me: &str, legacy: bool) -> bool {
     match labels.get("pavilion.node") { Some(n) => n.as_str() == Some(me), None => legacy }
 }
 /// Only the installed node (no PAVILION_NODE_HOME) removes sandboxes that carry no node label.
-fn sweeps_unlabelled() -> bool { std::env::var_os("PAVILION_NODE_HOME").is_none() }
+fn sweeps_unlabelled() -> bool { crate::state::own_home().is_none() }
 
 /// Sandboxes this node started earlier and no longer knows about (it crashed or restarted): stop them.
 pub async fn sweep() -> Vec<String> {
@@ -374,9 +374,27 @@ pub(crate) async fn others_memory_mib(name: &str) -> u64 {
         .map(|c| c["configuration"]["resources"]["memoryInBytes"].as_u64().unwrap_or(0) >> 20).sum()
 }
 
+/// Jobs this node was told to stop, until they begin again (the pavilion may send one again later). The runtime can only
+/// stop a sandbox that is there: one still being made (its image downloads, its macOS VM boots) would come up and run to
+/// its end all the same (audit of 21 Dec 2026).
+static ASKED: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+fn asked<R>(f: impl FnOnce(&mut std::collections::BTreeSet<String>) -> R) -> R { f(&mut ASKED.lock().unwrap_or_else(|p| p.into_inner())) }
+/// A job starts (link.rs), or is over: nobody has asked to stop it.
+pub fn not_stopped(job: &str) { asked(|a| a.remove(job)); }
+pub(crate) fn told_to_stop(job: &str) -> bool { asked(|a| a.contains(job)) }
+/// Returns `grace` after the job is told to stop. A sandbox that is up ends by itself before that.
+async fn stopped_for(job: &str, grace: Duration) {
+    while !told_to_stop(job) { tokio::time::sleep(Duration::from_millis(300)).await; }
+    tokio::time::sleep(grace).await;
+}
+/// How long the runtime's tool may go on after its job was told to stop.
+const STOP_GRACE: Duration = Duration::from_secs(20);
+const NEVER_UP: &str = "stopped while its sandbox was starting";
+
 pub async fn stop(job: &str) { stop_within(job, Duration::from_secs(20)).await }
 /// `most`: how long reading out the files of a job without a repository may take first (keep.rs).
 pub async fn stop_within(job: &str, most: Duration) {
+    asked(|a| { if a.len() > 1000 { a.clear(); } a.insert(job.into()) });
     crate::plan_box::end(job); // a turn on a subscription runs in a VM of its own
     #[cfg(unix)]
     if macos_vm::stop_job(job) { return; }
@@ -419,6 +437,10 @@ pub async fn stop_saved(job: &str, wait: Duration) {
 
 /// Ends everything in a sandbox but its first process, which keeps it up.
 const END_ALL: &str = "kill -9 -1 2>/dev/null; :";
+/// The same for a sandbox: as its own user, and as root where the image's user isn't.
+async fn end_all(rt: &Runtime, name: &str) {
+    for user in [&[][..], &["--user", "0"][..]] { let mut a = vec!["exec"]; a.extend(user); a.extend([name, "sh", "-c", END_ALL]); let _ = cli(rt, &a).await; }
+}
 /// The node is stopping (cut.rs): a job's agent is ended, so its script saves now; of any other job, everything is.
 pub(crate) async fn end_work(job: &str, hard: bool) {
     crate::plan_box::end(job);
@@ -442,8 +464,8 @@ pub(crate) async fn wake(name: &str) -> Result<bool> {
     match up {
         None => return Ok(false),
         Some(false) => { cli(&rt, &["start", name]).await?; }
-        // What ran when the node stopped may still run: as its own user, and as root where the image's user isn't.
-        Some(true) => for user in [&[][..], &["--user", "0"][..]] { let mut a = vec!["exec"]; a.extend(user); a.extend([name, "sh", "-c", END_ALL]); let _ = cli(&rt, &a).await; },
+        // What ran when the node stopped may still run.
+        Some(true) => end_all(&rt, name).await,
     }
     Ok(true)
 }
@@ -526,13 +548,18 @@ pub(crate) async fn finish(child: impl std::future::Future<Output = std::io::Res
         Err(_) => (-1, String::new(), format!("stopped after the {timeout_s} s time limit")),
     }
 }
-/// The runtime's tool with a job's own command in it: the end of what it prints (`JOB_OUTPUT`).
-fn job_output(rt: &Runtime, args: &[String], env: &SandboxEnv, end_with_us: bool) -> impl std::future::Future<Output = std::io::Result<std::process::Output>> {
-    let (mut c, input) = env.command(rt.cli(), args);
-    c.kill_on_drop(end_with_us);
+/// The runtime's tool with a job's own command in it: the end of what it prints (`JOB_OUTPUT`). It never outlives the
+/// wait for it: past its time while it still downloaded an image, it went on to start a sandbox nobody knew of (audit of
+/// 21 Dec 2026). A node that stops ends with `exit`, which leaves it, so its job can be saved (cut.rs).
+fn job_output(rt: &Runtime, args: &[String], env: &SandboxEnv, end_with_us: bool) -> impl std::future::Future<Output = std::io::Result<std::process::Output>> { tool_output(rt.cli(), args, env, end_with_us) }
+fn tool_output(tool: &str, args: &[String], env: &SandboxEnv, end_with_us: bool) -> impl std::future::Future<Output = std::io::Result<std::process::Output>> {
+    let (mut c, input) = env.command(tool, args);
+    c.kill_on_drop(true);
     // Ctrl-C in the node's terminal ends the node, not the job's tool: the job saves first (cut.rs).
     #[cfg(unix)]
     if !end_with_us { c.process_group(0); }
+    #[cfg(not(unix))]
+    let _ = end_with_us;
     output_fed(c, input, JOB_OUTPUT, None)
 }
 pub(crate) fn tail(s: String) -> String { s.chars().rev().take(16_000).collect::<String>().chars().rev().collect() }
@@ -555,6 +582,7 @@ pub(crate) struct AbortOnDrop(pub tokio::task::JoinHandle<()>);
 impl Drop for AbortOnDrop { fn drop(&mut self) { self.0.abort(); } }
 
 pub async fn run_hooked(spec: JobSpec, gate: &str, pavilion: &str, key: ed25519_dalek::SigningKey, hook: Option<NetHook>) -> Result<Outcome> {
+    if told_to_stop(&spec.job) { return Err(anyhow!(NEVER_UP)); }
     if spec.warm.is_some() { if hook.is_some() { return Err(anyhow!("a hooked sandbox is never warm")); } return run_warm(spec, gate, pavilion, key).await; }
     let rt = detect()?;
     #[cfg(windows)]
@@ -585,7 +613,8 @@ pub async fn run_hooked(spec: JobSpec, gate: &str, pavilion: &str, key: ed25519_
     args.extend(sandbox_flags(&rt, &name, &spec));
     args.extend(env.args());
     for a in ["--label", &label, "--label", &proj_l, &spec.image, "sh", "-c", RUN_CMD] { args.push(a.to_string()); }
-    let (exit_code, output, note) = finish(job_output(&rt, &args, &env, false), spec.timeout_s, format!("sandbox: {}", rt.describe())).await;
+    let run = async { if told_to_stop(&spec.job) { return (-1, String::new(), NEVER_UP.to_string()); } finish(job_output(&rt, &args, &env, false), spec.timeout_s, format!("sandbox: {}", rt.describe())).await };
+    let (exit_code, output, note) = tokio::select! { r = run => r, _ = stopped_for(&spec.job, STOP_GRACE) => (-1, String::new(), NEVER_UP.to_string()) };
     // 4. Nothing is kept: sandbox, disk and network go; the next job (or project) starts from scratch. The hook's rule
     // closes after the network goes (`_down`, when this returns).
     drop(broker_task);
@@ -649,6 +678,9 @@ async fn run_warm(spec: JobSpec, gate: &str, pavilion: &str, key: ed25519_dalek:
     let mut held = Held { key: w.key.clone(), name: name.clone(), job: spec.job.clone(), done: false };
     crate::cut::placed(&spec.job, &name); // from here on a restart saves what it did
     let reused = at.is_some();
+    // The next step may be another person's, with other secrets: nothing the last one left running sees its broker, its
+    // variables or its files as they are written (audit of 21 Dec 2026). What it left on disk stays: that is the point.
+    if reused { end_all(&rt, &name).await; }
     let (gw, sub) = match at {
         Some(x) => x,
         None => {
@@ -798,13 +830,10 @@ pub async fn exec_in(name: &str, env: &[(String, String)], script: &str, timeout
 /// A file's bytes from inside a long-lived sandbox, through the runtime's `exec` (`head -c`, so never more than `max`
 /// bytes cross; a file that fills `max` is refused as too big). The path is the node's own, never the Gate's or the agent's.
 pub async fn read_bytes(name: &str, path: &str, max: usize) -> Result<Vec<u8>> {
-    let rt = detect()?;
-    let cap = (max + 1).to_string();
-    let child = runtime_command(rt.cli()).args(["exec", name, "head", "-c", &cap, path]).kill_on_drop(true).output();
-    let out = tokio::time::timeout(Duration::from_secs(10), child).await.map_err(|_| anyhow!("reading {path} took over 10 s"))?.context("running the sandbox's exec")?;
-    if !out.status.success() { return Err(anyhow!("{}", String::from_utf8_lossy(&out.stderr).trim().chars().take(160).collect::<String>())); }
-    if out.stdout.len() > max { return Err(anyhow!("{path} is over {} MB", max / 1_000_000)); }
-    Ok(out.stdout)
+    // Whatever answers for `head` in there (the agent may be root): no more than `max` is ever held here.
+    let mut c = runtime_command(detect()?.cli());
+    c.args(["exec", name, "head", "-c", &(max + 1).to_string(), path]);
+    bytes_of(c, None, max, Duration::from_secs(10)).await.map_err(|e| anyhow!("reading {path}: {e}"))
 }
 
 /// A long-running command in a sandbox, with its output to read as it comes (a live stream's screen, screen.rs). The
@@ -845,17 +874,11 @@ pub(crate) async fn bytes_of(mut c: tokio::process::Command, input: Option<Vec<u
 /// Writes an executable file into a long-lived sandbox through the runtime's `exec -i` (the guest program, stream.rs).
 /// The path is the node's own; the file is written beside it and moved into place, so a half-written one never runs.
 pub async fn write_file(name: &str, path: &str, bytes: &[u8]) -> Result<()> {
-    use tokio::io::AsyncWriteExt;
-    let rt = detect()?;
     let script = format!("mkdir -p \"$(dirname '{path}')\" && cat > '{path}.new' && chmod 755 '{path}.new' && mv '{path}.new' '{path}'");
-    let mut child = runtime_command(rt.cli()).args(["exec", "-i", name, "sh", "-c", &script]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped())
-        .kill_on_drop(true).spawn().context("running the sandbox's exec")?;
-    let mut input = child.stdin.take().ok_or_else(|| anyhow!("no input to the sandbox"))?;
-    input.write_all(bytes).await?;
-    drop(input);
-    let out = tokio::time::timeout(Duration::from_secs(20), child.wait_with_output()).await.map_err(|_| anyhow!("writing {path} took over 20 s"))??;
-    if !out.status.success() { return Err(anyhow!("{}", String::from_utf8_lossy(&out.stderr).trim().chars().take(160).collect::<String>())); }
-    Ok(())
+    let mut c = runtime_command(detect()?.cli());
+    c.args(["exec", "-i", name, "sh", "-c", &script]);
+    // One limit for all of it: a sandbox that never reads its input would hold the caller for ever.
+    bytes_of(c, Some(bytes.to_vec()), 4096, Duration::from_secs(60)).await.map(|_| ()).map_err(|e| anyhow!("writing {path}: {e}"))
 }
 
 /// A program in a sandbox whose output is read line by line; its errors go nowhere. It ends when the child is dropped.
@@ -868,7 +891,7 @@ pub(crate) async fn exec_lines(name: &str, env: &[(String, String)], script: &st
     let (mut c, input) = env.command(rt.cli(), &args);
     c.stdin(if input.is_some() { std::process::Stdio::piped() } else { std::process::Stdio::null() }).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).kill_on_drop(true);
     let mut child = c.spawn().context("running the sandbox's exec")?;
-    if let (Some(b), Some(mut i)) = (input, child.stdin.take()) { i.write_all(&b).await?; }
+    if let (Some(b), Some(mut i)) = (input, child.stdin.take()) { tokio::time::timeout(Duration::from_secs(60), i.write_all(&b)).await.map_err(|_| anyhow!("the sandbox didn't read what it was given"))??; }
     Ok(child)
 }
 
@@ -894,6 +917,8 @@ pub async fn remove_named(name: &str) { if let Ok(rt) = detect() { remove(&rt, n
 /// Ollama, rapportd), tried by the probe as well as whatever netstat shows.
 const COMMON_PORTS: &[u16] = &[22, 80, 88, 443, 445, 548, 3000, 3306, 5000, 5173, 5432, 5900, 6379, 7000, 8000, 8080, 8443, 8812, 8820, 11434, 49152];
 
+/// `exposed_ports` for the link and the probe: it starts a program, so not on the threads they run on.
+pub async fn exposed_ports_now() -> Vec<u16> { tokio::task::spawn_blocking(exposed_ports).await.unwrap_or_default() }
 /// TCP ports this machine listens on beyond loopback (any user's; netstat/ss need no root).
 #[cfg_attr(windows, allow(unreachable_code))]
 pub fn exposed_ports() -> Vec<u16> {
@@ -901,10 +926,9 @@ pub fn exposed_ports() -> Vec<u16> {
     return crate::platform::windows::exposed_ports();
     let mut ports = std::collections::BTreeSet::new();
     let out = if cfg!(target_os = "macos") { // netstat prints nothing when this process's open-file limit is very high (seen here: 1048576), so lower it for netstat.
-        std::process::Command::new("/bin/sh").args(["-c", "ulimit -n 10240; /usr/sbin/netstat -an"]).stdin(std::process::Stdio::null()).output() }
-              else { std::process::Command::new("ss").args(["-ltnH"]).output() };
-    let Ok(out) = out else { return vec![] };
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        crate::probe::run("/bin/sh", &["-c", "ulimit -n 10240; /usr/sbin/netstat -an"], 10, 16 << 20) }
+              else { crate::probe::run("ss", &["-ltnH"], 10, 16 << 20) };
+    for line in out.unwrap_or_default().lines() {
         let f: Vec<&str> = line.split_whitespace().collect();
         let local = if cfg!(target_os = "macos") { if !line.contains("LISTEN") || !line.starts_with("tcp") { continue } f.get(3).copied() } else { f.get(3).copied() };
         let Some(local) = local else { continue };
@@ -916,12 +940,12 @@ pub fn exposed_ports() -> Vec<u16> {
     ports.into_iter().collect()
 }
 
-/// Every address this computer holds now, IPv4 and IPv6 (getifaddrs; on Windows its IPv4 ones). A LAN device's address
+/// Every address this computer holds now, IPv4 and IPv6 (getifaddrs; on Windows PowerShell says them). A LAN device's address
 /// is checked against these (devices/caps.rs `device_ip_ok`), so an adopted "device" is never this computer itself.
 #[cfg_attr(windows, allow(unreachable_code))]
 pub fn own_ips() -> Vec<std::net::IpAddr> {
     #[cfg(windows)]
-    return crate::platform::windows::host_ipv4s().iter().filter_map(|s| s.parse().ok()).collect();
+    return crate::platform::windows::own_ips();
     #[cfg(unix)]
     {
         let mut out = vec![];
@@ -1048,7 +1072,7 @@ pub async fn probe_exposure() -> Result<Vec<String>> {
     // And one on IPv6, for the job bridge's link-local and unique-local addresses.
     let canary6 = std::net::TcpListener::bind(("::", 0)).ok();
     let canary6_port = canary6.as_ref().and_then(|c| c.local_addr().ok()).map(|a| a.port());
-    let mut ports: Vec<u16> = exposed_ports();
+    let mut ports: Vec<u16> = exposed_ports_now().await;
     for p in COMMON_PORTS { if !ports.contains(p) { ports.push(*p); } }
     ports.push(canary_port);
     if let Some(p) = canary6_port { ports.push(p); }
@@ -1317,6 +1341,55 @@ mod audit_tests {
         let e = output_tail(sh("exec sleep 30"), 1000, Some(Duration::from_millis(200))).await.unwrap_err();
         assert!(e.kind() == std::io::ErrorKind::TimedOut && t.elapsed() < Duration::from_secs(5));
         assert!(cli_limit(&["run", "-d"]) > cli_limit(&["stop"]));
+    }
+
+    #[tokio::test]
+    async fn a_stop_reaches_a_job_whose_sandbox_isnt_up_yet() {
+        let ms = Duration::from_millis;
+        let t = std::time::Instant::now();
+        // Nobody asked: the job runs on.
+        assert!(tokio::time::timeout(ms(400), stopped_for("job_boot1", ms(0))).await.is_err());
+        let (_, r) = tokio::join!(async { tokio::time::sleep(ms(100)).await; stop_within("job_boot1", ms(1)).await }, tokio::time::timeout(Duration::from_secs(120), stopped_for("job_boot1", ms(10))));
+        assert!(r.is_ok() && told_to_stop("job_boot1") && t.elapsed() < Duration::from_secs(150));
+        // It never starts after that, and one sent again does.
+        let spec = |job: &str| JobSpec { job: job.into(), project: "p".into(), image: "alpine:3.22".into(), cmd: "true".into(), cpus: 1, memory_mib: 1, timeout_s: 1, grants: HashMap::new(), env: vec![], warm: None, slot: None, packages: vec![], rosetta: false, private: vec![] };
+        let e = run(spec("job_boot1"), "http://127.0.0.1:9", "pv", ed25519_dalek::SigningKey::from_bytes(&[7; 32])).await.err().unwrap();
+        assert_eq!(e.to_string(), NEVER_UP);
+        not_stopped("job_boot1");
+        assert!(!told_to_stop("job_boot1"));
+        let src = include_str!("sandbox.rs");
+        assert!(src.contains("_ = stopped_for(&spec.job, STOP_GRACE) =>"), "the run waits for a stop too");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_tool_of_a_job_out_of_time_is_ended_too() {
+        let pid_file = std::env::temp_dir().join(format!("pav-late-{}", rand::random::<u32>()));
+        let bin = std::env::temp_dir().join(format!("pav-tool-{}", rand::random::<u32>()));
+        std::fs::write(&bin, format!("#!/bin/sh\necho $$ > '{}'\nexec sleep 60\n", pid_file.display())).unwrap();
+        { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+        let (_, _, note) = finish(tool_output(bin.to_str().unwrap(), &[], &SandboxEnv::default(), false), 2, String::new()).await;
+        assert!(note.starts_with("stopped after"));
+        let pid: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        let mut gone = false;
+        for _ in 0..50 { tokio::time::sleep(Duration::from_millis(100)).await; if unsafe { libc::kill(pid, 0) } != 0 { gone = true; break; } }
+        if !gone { unsafe { libc::kill(pid, libc::SIGKILL); } }
+        for f in [pid_file, bin] { let _ = std::fs::remove_file(f); }
+        assert!(gone, "it would go on and start the sandbox");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_sandbox_that_floods_or_never_reads_doesnt_hold_the_node() {
+        let sh = |s: &str| { let mut c = Command::new("/bin/sh"); c.args(["-c", s]); c };
+        // In place of `head -c`: something that never stops.
+        assert!(bytes_of(sh("exec cat /dev/zero"), None, 1 << 20, Duration::from_secs(20)).await.unwrap_err().to_string().contains("too much"));
+        let t = std::time::Instant::now();
+        assert!(bytes_of(sh("exec sleep 30"), Some(vec![0; 4 << 20]), 10, Duration::from_millis(300)).await.is_err() && t.elapsed() < Duration::from_secs(10));
+        // The three that talk to a running sandbox go through it.
+        let src = include_str!("sandbox.rs");
+        let of = |f: &str| { let i = src.find(f).unwrap(); &src[i..i + src[i..].find("\n}\n").unwrap()] };
+        for f in ["pub async fn read_bytes(", "pub async fn write_file(", "pub async fn exec_bytes("] { assert!(of(f).contains("bytes_of(c, "), "{f}"); }
     }
 
     #[tokio::test]

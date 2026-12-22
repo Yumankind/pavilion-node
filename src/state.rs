@@ -34,11 +34,15 @@ pub fn paused() -> bool { pause_file().exists() }
 pub fn removed_file() -> PathBuf { dir().join("removed") }
 pub fn removed() -> Option<String> { std::fs::read_to_string(removed_file()).ok().map(|t| t.trim().to_string()) }
 
+/// The folder a test node was given (`PAVILION_NODE_HOME`); None in a release, which has the one `dir` says. Everything
+/// that treats such a node differently asks here: half of it used to read the variable in a release too, where the node
+/// then ran on the computer's own folder but took itself for a test one (audit of 21 Dec 2026).
+pub fn own_home() -> Option<String> { if cfg!(debug_assertions) || cfg!(test) { std::env::var("PAVILION_NODE_HOME").ok().filter(|h| !h.is_empty()) } else { None } }
 #[cfg_attr(windows, allow(unreachable_code))]
 pub fn dir() -> PathBuf {
     // Development and test builds only (security audit 23 Nov 2026): in a release, whatever can set this process's
     // environment (a LaunchAgent the user can edit) could point the node at another folder, past its pause file.
-    if cfg!(debug_assertions) || cfg!(test) { if let Ok(d) = std::env::var("PAVILION_NODE_HOME") { return PathBuf::from(d); } }
+    if let Some(d) = own_home() { return PathBuf::from(d); }
     #[cfg(windows)]
     return crate::platform::windows::state_dir();
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
@@ -172,17 +176,15 @@ pub fn new_key() -> Result<SigningKey> {
     *CACHE.lock().unwrap_or_else(|p| p.into_inner()) = Some(k.to_bytes());
     Ok(k)
 }
-/// Before a join from the Mac's window (setup.rs): a key with no pavilion (`state.json` is missing: a join that was
+/// Before a join (a terminal's, or the Mac's window, setup.rs): a key with no pavilion (`state.json` is missing: a join that was
 /// closed or never confirmed) is deleted, so the next join can make one. After a removal the old state goes aside first,
 /// so a second join left half way isn't taken for a joined machine. A joined machine's key is never touched.
-#[cfg(target_os = "macos")]
 pub fn forget_unfinished_join() -> Result<bool> {
     let st = dir().join("state.json");
     if removed().is_some() { if st.exists() { std::fs::rename(&st, dir().join("state.removed.json"))?; } return Ok(false); }
     if st.exists() { return Ok(false); }
     forget_key_in(store().as_deref(), &key_file())
 }
-#[cfg(target_os = "macos")]
 fn forget_key_in(store: Option<&dyn KeyStore>, file: &std::path::Path) -> Result<bool> {
     let held = store.map_or(Ok(false), |s| s.delete()).map_err(|e| anyhow!(e))?;
     let filed = file.exists();
@@ -432,13 +434,13 @@ pub fn run_lock() -> Result<bool> {
     Ok(false)
 }
 #[cfg(unix)]
-fn try_lock(path: &std::path::Path) -> Result<Option<std::fs::File>> {
+pub(crate) fn try_lock(path: &std::path::Path) -> Result<Option<std::fs::File>> {
     use std::os::unix::{fs::OpenOptionsExt, io::AsRawFd};
     let f = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).mode(0o600).open(path)?;
     Ok((unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then_some(f))
 }
 #[cfg(windows)]
-fn try_lock(path: &std::path::Path) -> Result<Option<std::fs::File>> {
+pub(crate) fn try_lock(path: &std::path::Path) -> Result<Option<std::fs::File>> {
     use std::os::windows::fs::OpenOptionsExt;
     const FILE_SHARE_READ: u32 = 1;
     const ERROR_SHARING_VIOLATION: i32 = 32;
@@ -467,6 +469,14 @@ pub fn run_holder() -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_one_place_reads_which_folder_a_test_node_has() {
+        // A release ignores the variable (`own_home`); a second reader would half-honour it there.
+        for (name, text) in [("main.rs", include_str!("main.rs")), ("sandbox.rs", include_str!("sandbox.rs")), ("platform/service.rs", include_str!("platform/service.rs")), ("sandbox/macos_vm.rs", include_str!("sandbox/macos_vm.rs"))] {
+            assert!(!text.lines().any(|l| l.contains("env::var") && l.contains("PAVILION_NODE_HOME")), "{name}");
+        }
+    }
     use std::cell::RefCell;
 
     #[cfg(unix)]
@@ -617,7 +627,6 @@ mod tests {
         assert_eq!(seq_kept(&f, &seq_tag(&State { machine: "mch_b".into(), ..Default::default() })), 0, "another join starts over");
         let _ = std::fs::remove_dir_all(&d);
     }
-    #[cfg(target_os = "macos")]
     #[test]
     fn a_join_left_half_way_leaves_no_key_in_the_way_of_the_next() {
         let d = folder("half");
@@ -630,6 +639,10 @@ mod tests {
         new_key_in(None, &f, false).unwrap();
         assert!(forget_key_in(None, &f).unwrap() && !f.exists());
         assert!(!forget_key_in(None, &f).unwrap());
+        // Every way to join goes through the one function that clears it, on every system.
+        let main = include_str!("main.rs");
+        let i = main.find("async fn join_with(").unwrap();
+        assert!(main[i..].find("state::forget_unfinished_join()?").unwrap() < main[i..].find("state::new_key()?").unwrap());
         // A keychain that can't be asked: said, not passed over.
         assert!(forget_key_in(Some(&Fake { locked: true, ..Fake::default() }), &f).is_err());
         let _ = std::fs::remove_dir_all(&d);

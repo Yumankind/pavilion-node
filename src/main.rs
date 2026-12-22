@@ -295,7 +295,7 @@ async fn storage(path: Option<String>) -> Result<()> {
     let busy = String::from_utf8_lossy(&std::process::Command::new("container").args(["list", "--format", "json"]).output()?.stdout).contains("pavilion.job");
     if busy { bail!("jobs are running; stop the node (or wait) before moving VM storage"); }
     #[cfg(target_os = "macos")]
-    if let Some(why) = move_refusal(std::env::var_os("PAVILION_NODE_HOME").is_some(), container_root().is_some() || container_alive(), sandboxes_running) { bail!(why); }
+    if let Some(why) = move_refusal(state::own_home().is_some(), container_root().is_some() || container_alive(), sandboxes_running) { bail!(why); }
     let root = p.join("pavilion-vms");
     std::fs::create_dir_all(&root)?;
     eprintln!("Restarting Apple container with its data in {} (images are downloaded again there)…", root.display());
@@ -337,6 +337,9 @@ async fn join_with(gate: &str, pavilion: &str, token: &str, name: &str, on: onbo
     if gate != onboard::DEFAULT_GATE { eprintln!("\n  Joining the pavilion {pavilion} at {gate} — not cloudpavilion.net. Go on only if that is the address your console shows.\n"); }
     let http = crate::tls::client();
 
+    // A join left half way (closed, or nobody confirmed it) leaves a key that no pavilion knows: it would stop this one.
+    // Never while a joined node runs here, and never a joined machine's key (state.rs).
+    state::forget_unfinished_join()?;
     let key = state::new_key()?;
     let pubkey = b64(key.verifying_key().as_bytes());
     let my_id = key_id(&key.verifying_key());
@@ -514,6 +517,7 @@ async fn run() -> Result<()> {
     // A new version on trial after a self-update: counts this start, rolls it back if it keeps stopping, and watches it
     // until it reaches the Gate (rollback.rs). First, before anything else that could fail.
     rollback::boot();
+    for (_, line) in platform::gaps::all(platform::gaps::HERE, platform::awake::mode() != platform::awake::Mode::Off) { eprintln!("On this computer: {line}."); }
     #[cfg(target_os = "macos")]
     std::thread::spawn(vm_storage_watch);
     link::run_forever().await
@@ -567,7 +571,7 @@ fn vm_storage_step(base: &std::path::Path, first: bool, silent: &mut Option<std:
     *silent = None;
     match at {
         Some(r) if same(&r) => (true, String::new()),
-        Some(r) if !may_move(first, std::env::var_os("PAVILION_NODE_HOME").is_some(), sandboxes_running) => (false, format!("Apple container runs with its data in {}, not on VM storage {}; leaving it (`pavilion-node storage {}` moves it back)", r.display(), root.display(), base.display())),
+        Some(r) if !may_move(first, state::own_home().is_some(), sandboxes_running) => (false, format!("Apple container runs with its data in {}, not on VM storage {}; leaving it (`pavilion-node storage {}` moves it back)", r.display(), root.display(), base.display())),
         running => {
             if running.is_some() { let _ = std::process::Command::new("container").args(["system", "stop"]).status(); }
             match start_container_at(&root) {

@@ -391,7 +391,9 @@ pub mod lan {
     /// own services) and never the internet (the node isn't a way out: docs/MACHINES.md §3, direct egress off).
     pub fn lan_ip(ip: &IpAddr) -> bool {
         match ip {
-            IpAddr::V4(v) => v.is_private() || v.is_link_local(),
+            // A rented server's own settings and keys answer on 169.254.169.254 and beside it: never a device's address.
+            IpAddr::V4(v) => v.is_private() || (v.is_link_local() && v.octets()[2] != 169 && v.octets()[2] != 170),
+            IpAddr::V6(v) if v.segments()[..2] == [0xfd00, 0x0ec2] => false, // the same, over IPv6
             IpAddr::V6(v) => (v.segments()[0] & 0xfe00) == 0xfc00 || (v.segments()[0] & 0xffc0) == 0xfe80,
         }
     }
@@ -401,7 +403,8 @@ pub mod lan {
     /// the sandboxes and their brokers) (security audit 23 Nov 2026, low).
     pub fn device_ip_ok(ip: &IpAddr, own: &[IpAddr]) -> bool {
         let job_net = matches!(ip, IpAddr::V4(v) if v.octets()[..2] == [10, 89]);
-        lan_ip(ip) && !job_net && !own.contains(ip)
+        // Every computer has at least a loopback address: none at all means they couldn't be read, so nothing is let through.
+        lan_ip(ip) && !job_net && !own.is_empty() && !own.contains(ip)
     }
 
     /// `host`, `host:port`, `http://host:port` → (scheme, host, port).
@@ -504,13 +507,14 @@ mod tests {
         use lan::{device_ip_ok, lan_ip, split_address};
         use std::net::IpAddr;
         for ok in ["192.168.1.20", "10.0.0.3", "172.16.4.1", "169.254.3.3", "fe80::1", "fd00::5"] { assert!(lan_ip(&ok.parse().unwrap()), "{ok}"); }
-        for no in ["127.0.0.1", "8.8.8.8", "::1", "2606:4700::1111", "0.0.0.0", "100.64.0.1"] { assert!(!lan_ip(&no.parse().unwrap()), "{no}"); }
+        for no in ["127.0.0.1", "8.8.8.8", "::1", "2606:4700::1111", "0.0.0.0", "100.64.0.1", "169.254.169.254", "169.254.170.2", "fd00:ec2::254"] { assert!(!lan_ip(&no.parse().unwrap()), "{no}"); }
         // This computer's own LAN address and the job networks are LAN addresses, but never a device's.
         let own: Vec<IpAddr> = vec!["192.168.1.20".parse().unwrap(), "fe80::1".parse().unwrap()];
         for no in ["192.168.1.20", "fe80::1", "10.89.3.1", "10.89.200.7"] { assert!(!device_ip_ok(&no.parse().unwrap(), &own), "{no}"); }
         for ok in ["192.168.1.21", "10.0.0.3", "fe80::2", "10.90.0.1"] { assert!(device_ip_ok(&ok.parse().unwrap(), &own), "{ok}"); }
         // The real list has this computer's loopback in it, at least.
         #[cfg(unix)]
+        assert!(!device_ip_ok(&"192.168.1.21".parse().unwrap(), &[]), "this computer's own addresses couldn't be read");
         assert!(crate::sandbox::own_ips().iter().any(|a| a.is_loopback()));
         assert_eq!(split_address("printer.local:631").unwrap(), ("http".into(), "printer.local".into(), 631));
         assert_eq!(split_address("https://192.168.1.4").unwrap(), ("https".into(), "192.168.1.4".into(), 443));

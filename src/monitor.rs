@@ -691,6 +691,8 @@ pub fn settings() -> Value {
         "h264": crate::openh264::state(),
         "cli_tools": crate::cli::inventory(),
         "lan_discovery": crate::state::config()["lan_discovery"] == "on",
+        // What the node doesn't do on this system, in words (platform/gaps.rs); keep-awake says it in its own answer above.
+        "not_on_this_system": crate::platform::gaps::as_json(crate::platform::gaps::all(crate::platform::gaps::HERE, false)),
     })
 }
 /// Updates as the Settings page shows them: the level from the ceiling (read here), what the running node last found

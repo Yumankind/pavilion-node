@@ -170,10 +170,12 @@ fn exec(s: UnixStream, req: &Value) -> io::Result<()> {
         k2.store(true, std::sync::atomic::Ordering::SeqCst);
         unsafe { libc_kill(-pgid, 9); }
     });
-    let pump = |mut r: Box<dyn Read + Send>, kind: u8, w: Arc<Mutex<UnixStream>>| std::thread::spawn(move || {
+    let read = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let r2 = read.clone();
+    let pump = move |mut r: Box<dyn Read + Send>, kind: u8, w: Arc<Mutex<UnixStream>>| { let read = r2.clone(); std::thread::spawn(move || {
         let mut b = vec![0u8; 64 << 10];
-        loop { match r.read(&mut b) { Ok(0) | Err(_) => break, Ok(n) => { if write_frame(&mut *w.lock().unwrap(), kind, &b[..n]).is_err() { break; } } } }
-    });
+        loop { match r.read(&mut b) { Ok(0) | Err(_) => break, Ok(n) => { read.fetch_add(n as u64, std::sync::atomic::Ordering::SeqCst); if write_frame(&mut *w.lock().unwrap(), kind, &b[..n]).is_err() { break; } } } }
+    }) };
     let t1 = pump(Box::new(child.stdout.take().unwrap()), OUT, w.clone());
     let t2 = pump(Box::new(child.stderr.take().unwrap()), ERR, w.clone());
     let limit = Duration::from_secs(req["timeout_s"].as_u64().unwrap_or(3600).clamp(1, 6 * 3600));
@@ -186,8 +188,13 @@ fn exec(s: UnixStream, req: &Value) -> io::Result<()> {
     };
     // Whatever the program left running in its group goes with it, so the output ends.
     unsafe { libc_kill(-pgid, 9); }
-    let _ = t1.join();
-    let _ = t2.join();
+    // One that left the group (a daemon) may hold the output open for ever: what is there is read, then it ends.
+    let (end, mut last, mut quiet) = (Instant::now() + Duration::from_secs(60), read.load(std::sync::atomic::Ordering::SeqCst), Instant::now());
+    while !(t1.is_finished() && t2.is_finished()) && Instant::now() < end && quiet.elapsed() < Duration::from_secs(3) {
+        std::thread::sleep(Duration::from_millis(20));
+        let now = read.load(std::sync::atomic::Ordering::SeqCst);
+        if now != last { (last, quiet) = (now, Instant::now()); }
+    }
     let code = if timed_out { 124 } else if killed.load(std::sync::atomic::Ordering::SeqCst) && status.code().is_none() { -1 } else { status.code().unwrap_or(-1) };
     let mut g = w.lock().unwrap();
     write_frame(&mut *g, EXIT, &code.to_be_bytes())
@@ -234,4 +241,24 @@ fn main() {
     }
     #[cfg(not(target_os = "macos"))]
     { let _ = TcpStream::connect; eprintln!("pavilion-vmguest: vsock is for a macOS guest; use --unix"); std::process::exit(2); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_daemon_left_behind_doesnt_keep_the_program_from_ending() {
+        let (mut node, guest) = UnixStream::pair().unwrap();
+        std::thread::spawn(move || { let _ = handle(guest, 0); });
+        // It leaves the program's group and keeps its output open for 20 s.
+        let sh = "/usr/bin/perl -MPOSIX -e 'POSIX::setsid(); sleep 20' & sleep 0.5; echo hi";
+        node.write_all(format!("{}\n", json!({ "op": "exec", "argv": ["/bin/sh", "-c", sh], "env": [["PATH", "/bin:/usr/bin"]], "timeout_s": 60 })).as_bytes()).unwrap();
+        let (t, mut out) = (Instant::now(), vec![]);
+        let code = loop {
+            match read_frame(&mut node).unwrap().unwrap() { (EXIT, b) => break b, (_, b) => out.extend(b) }
+        };
+        assert_eq!((code, out), (vec![0, 0, 0, 0], b"hi\n".to_vec()));
+        assert!(t.elapsed() < Duration::from_secs(12), "{:?}", t.elapsed());
+    }
 }

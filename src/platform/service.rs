@@ -18,7 +18,7 @@ pub const UNIT: &str = "pavilion-node.service";
 
 /// A node with its own folder (`PAVILION_NODE_HOME`: a test, an end-to-end suite) gets a service of its own, named from
 /// that folder, which runs with that folder: installing, starting or stopping it never touches the installed node's.
-fn own_home() -> Option<String> { std::env::var("PAVILION_NODE_HOME").ok().filter(|h| !h.is_empty()) }
+fn own_home() -> Option<String> { crate::state::own_home() }
 fn home_tag(home: &str) -> String { crate::signing::sha256(home.as_bytes())[..4].iter().map(|b| format!("{b:02x}")).collect() }
 /// `com.cloudpavilion.node`, or `com.cloudpavilion.node.home-<8 hex>` for a node with its own folder.
 pub fn label_for(home: Option<&str>) -> String { home.map_or_else(|| LABEL.to_string(), |h| format!("{LABEL}.home-{}", home_tag(h))) }

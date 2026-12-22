@@ -69,6 +69,9 @@ pub fn forget(job: &str) { with(&ASKS, |m| m.remove(job)); }
 /// One that hasn't started never does.
 pub fn end(job: &str) { forget(job); if let Some(n) = with(&ENDS, |m| m.get(job).cloned()) { n.notify_one(); } }
 
+#[cfg(test)]
+pub fn watch(job: &str) -> Arc<tokio::sync::Notify> { let n = Arc::new(tokio::sync::Notify::new()); with(&ENDS, |m| m.insert(job.into(), n.clone())); n }
+
 /// The job's turn, asked for by its work VM: what it printed and its exit code. Once per job.
 pub async fn job_turn(job: &str, door: &SlotDoor, system: String) -> Result<(i32, String)> {
     let a = with(&ASKS, |m| match m.get(job) { Some(a) if a.place.is_some() => m.remove(job), _ => None }).ok_or_else(|| anyhow!("this job has no turn to start, or it had it already"))?;
@@ -554,13 +557,19 @@ async fn call(p: &Place, name: &str, a: &Value) -> Value {
                 let there = if old.is_empty() { 0 } else { now.matches(old).count() };
                 if there == 0 { bail!("old_text isn't in {path}"); }
                 if there > 1 && a["all"] != true { bail!("old_text is in {path} {there} times: give more of it, or set all"); }
-                write(now.replace(old, new).into_bytes()).await?;
+                write(replaced(&now, old, new, there).ok_or_else(|| anyhow!("{path} would be over 4 MB"))?.into_bytes()).await?;
                 text(format!("{path} changed"), false)
             }
             _ => bail!("no such tool"),
         })
     }.await;
     r.unwrap_or_else(|e| text(e.to_string(), true))
+}
+/// `now` with its `there` places of `old` changed, unless that is over the largest file: counted first, as one letter
+/// replaced by a megabyte all through a 4 MB file would be terabytes in this program's memory (audit of 21 Dec 2026).
+fn replaced(now: &str, old: &str, new: &str, there: usize) -> Option<String> {
+    let size = there.checked_mul(new.len())?.checked_add(now.len() - there * old.len())?;
+    (size <= FILE_MAX).then(|| now.replace(old, new))
 }
 fn picture(b: &[u8]) -> Option<&'static str> {
     if b.starts_with(b"\x89PNG") { Some("image/png") } else if b.starts_with(b"\xff\xd8\xff") { Some("image/jpeg") } else if b.starts_with(b"GIF8") { Some("image/gif") } else if b.starts_with(b"RIFF") && b.get(8..12) == Some(b"WEBP") { Some("image/webp") } else { None }
@@ -592,6 +601,15 @@ mod tests {
         // Every work tool's words and both of the turn's go through them.
         let src = include_str!("plan_box.rs");
         assert!(src.contains("let text = work_answer;") && src.contains("let (prompt, system) = turn_words(&t);") && src.contains("STANDARD.encode(&prompt)") && src.contains("STANDARD.encode(&system)"));
+    }
+
+    #[test]
+    fn an_edit_never_makes_a_file_over_the_limit() {
+        assert_eq!(replaced("a-b-a", "a", "cc", 2).as_deref(), Some("cc-b-cc"));
+        assert_eq!(replaced("aaa", "a", "", 3).as_deref(), Some(""));
+        let (big, new) = ("a".repeat(FILE_MAX), "b".repeat(1 << 20));
+        assert!(replaced(&big, "a", &new, FILE_MAX).is_none(), "4 TB, refused before it is made");
+        assert!(replaced(&big, "a", "b", FILE_MAX).is_some());
     }
 
     #[test]

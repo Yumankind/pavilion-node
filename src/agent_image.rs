@@ -83,6 +83,9 @@ mod tests {
     #[test]
     fn pi_is_an_image_of_its_own_on_top_of_this_one() {
         assert_eq!((TAG, crate::agent::PI_IMAGE), ("pavilion-dev:4", "pavilion-dev:5"));
+        // The Android image is built from the one a computer has now, not from the one before it.
+        for f in [include_str!("../images/android/build.sh"), include_str!("../images/android/Dockerfile")] { assert!(f.contains(TAG) && !f.contains("pavilion-dev:3")); }
+        assert!(!include_str!("../images/android/build.sh").contains("df -g"), "Linux's df has no -g");
         assert!(!FILE.contains("pi-coding-agent") && FILE.contains("pavilion.image.version=\"4\""));
         let pi = include_str!("../images/pi/Dockerfile");
         assert!(pi.lines().any(|l| l == format!("FROM {TAG}")) && pi.contains("npm ci --omit=dev --ignore-scripts") && !pi.contains("npm install"));

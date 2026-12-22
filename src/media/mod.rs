@@ -119,13 +119,21 @@ pub fn inventory_changed() -> bool {
 }
 
 fn busy_file() -> PathBuf { crate::state::dir().join("media").join("busy") }
-/// Whether a media job is running (in this or another node process on this machine).
-pub fn busy() -> bool {
-    std::fs::read_to_string(busy_file()).ok().and_then(|s| s.trim().parse::<i32>().ok()).map_or(false, |pid| pid > 0 && crate::platform::pid_alive(pid))
+/// Whether a media job is running (in this or another node process on this machine): someone holds the file's lock. A
+/// lock ends with its process, so a crash leaves nothing: the old way, a pid in the file, was taken for another program's
+/// after a restart, and that machine never updated again (audit of 21 Dec 2026).
+pub fn busy() -> bool { busy_at(&busy_file()) }
+fn busy_at(f: &Path) -> bool { f.exists() && matches!(crate::state::try_lock(f), Ok(None)) }
+struct BusyGuard(#[allow(dead_code)] Option<std::fs::File>);
+impl BusyGuard {
+    fn take() -> BusyGuard { BusyGuard::at(&busy_file()) }
+    fn at(f: &Path) -> BusyGuard {
+        let _ = std::fs::create_dir_all(f.parent().unwrap());
+        // A look by `busy` may hold it for a moment.
+        for _ in 0..50 { match crate::state::try_lock(f) { Ok(None) => std::thread::sleep(Duration::from_millis(10)), l => return BusyGuard(l.ok().flatten()) } }
+        BusyGuard(None)
+    }
 }
-struct BusyGuard;
-impl BusyGuard { fn take() -> BusyGuard { let _ = std::fs::create_dir_all(busy_file().parent().unwrap()); let _ = std::fs::write(busy_file(), std::process::id().to_string()); BusyGuard } }
-impl Drop for BusyGuard { fn drop(&mut self) { let _ = std::fs::remove_file(busy_file()); } }
 
 /// Error text for the pavilion: no home folder (and so no user name) in it.
 fn clean(s: &str) -> String { let h = catalog::home().to_string_lossy().to_string(); let s = if h.len() > 1 { s.replace(&h, "~") } else { s.to_string() }; s.chars().take(480).collect() }
@@ -443,10 +451,11 @@ pub async fn run_plan(a: &dyn Adapter, p: &Plan, hub: Option<&Path>, timeout: Du
         let mut c = std::process::Command::new(&argv[0]);
         c.args(&argv[1..]).current_dir(&p.work).env_clear().envs(env.iter().cloned());
         // Its own process group; on Windows, the same in the WSL distro (platform/mod.rs).
-        let mut cmd = tokio::process::Command::from(crate::platform::runner_cmd(c));
+        let (c, run) = crate::platform::runner_cmd(c);
+        let mut cmd = tokio::process::Command::from(c);
         cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
         let mut child = cmd.spawn().map_err(|e| Stop::Failed(format!("couldn't start {}: {e}", Path::new(&argv[0]).file_name().unwrap_or_default().to_string_lossy())))?;
-        let pid = child.id().unwrap_or(0) as i32;
+        let pid = crate::platform::runner_id(child.id(), run);
         PGID.store(pid, Ordering::Relaxed);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         lines_of(child.stdout.take().unwrap(), tx.clone());
@@ -680,7 +689,7 @@ async fn handle(gate: Arc<Gate>, job: Value) -> bool {
     let body = match &r {
         Ok((result, assets)) => {
             let secs = (started.elapsed().as_secs_f64() * 10.0).round() / 10.0;
-            eprintln!("media: {id} succeeded in {secs} s, {} file(s), peak {peak} MiB", assets.len());
+            eprintln!("media: {id} succeeded in {secs} s, {} file(s), {}", assets.len(), crate::platform::gaps::peak(crate::platform::gaps::HERE, peak));
             let mut res = result.clone().filter(|r| r.is_object()).unwrap_or(json!({}));
             res["seconds"] = json!(secs);
             if peak > 0 { res["peak_memory_mib"] = json!(peak); }
@@ -844,7 +853,7 @@ pub async fn verify(id: &str) -> anyhow::Result<()> {
         let rev = e.weights.as_ref().and_then(|s| s.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "none".into());
         std::fs::write(&marker, serde_json::to_vec_pretty(&json!({ "revision": rev, "at": provenance::now_iso(), "seconds": (secs * 10.0).round() / 10.0, "task": task }))?)?;
     }
-    println!("{id} works on this machine: {} file(s) in {secs:.1} s, peak {} MiB{}", files.len(), ctl.peak_mib.load(Ordering::Relaxed), result.and_then(|r| r["text"].as_str().map(|t| format!(" · heard: {t}"))).unwrap_or_default());
+    println!("{id} works on this machine: {} file(s) in {secs:.1} s, {}{}", files.len(), crate::platform::gaps::peak(crate::platform::gaps::HERE, ctl.peak_mib.load(Ordering::Relaxed)), result.and_then(|r| r["text"].as_str().map(|t| format!(" · heard: {t}"))).unwrap_or_default());
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
@@ -852,6 +861,19 @@ pub async fn verify(id: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_crash_never_leaves_this_computer_busy_for_ever() {
+        let f = std::env::temp_dir().join(format!("pav-busy-{}/busy", rand::random::<u32>()));
+        assert!(!busy_at(&f));
+        let b = BusyGuard::at(&f);
+        assert!(busy_at(&f));
+        drop(b);
+        // What a crash left, with a number that is in use again (this process's own): nobody holds the lock, so not busy.
+        std::fs::write(&f, std::process::id().to_string()).unwrap();
+        assert!(!busy_at(&f));
+        let _ = std::fs::remove_dir_all(f.parent().unwrap());
+    }
 
     #[test]
     fn a_members_agents_media_needs_this_computers_own_consent() {

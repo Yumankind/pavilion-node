@@ -122,7 +122,7 @@ pub fn service(entity: &str, command: &str, value: &Value) -> Result<(String, &'
 
 /// `"#ff8800"` or `[255, 136, 0]`.
 fn rgb(v: &Value) -> Result<[u8; 3], String> {
-    if let Some(s) = v.as_str().and_then(|s| s.strip_prefix('#')).filter(|s| s.len() == 6) {
+    if let Some(s) = v.as_str().and_then(|s| s.strip_prefix('#')).filter(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_hexdigit())) {
         let p = |i: usize| u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| "set_color takes #rrggbb or [r, g, b]".to_string());
         return Ok([p(0)?, p(2)?, p(4)?]);
     }
@@ -153,11 +153,11 @@ impl Hub {
         let s = secret.ok_or_else(|| format!("the adoption of {} lends no Home Assistant token to this computer", e.id))?;
         let a = net::parse_addr(&e.address, &["http", "https"], "http", |s| if s == "https" { 443 } else { 8123 })?;
         let addr = net::resolve(&a.host, a.port).await?;
-        let http = net::client(&a.host, addr, Duration::from_secs(15), a.scheme == "https")?;
+        let http = if a.scheme == "https" { net::hub_client(&e.id, &a.host, addr, Duration::from_secs(15))? } else { net::client(&a.host, addr, Duration::from_secs(15), false)? };
         Ok(Hub { base: format!("{}{}", net::origin(&a.scheme, &a.host, a.port), a.path.trim_end_matches('/')), http, token: s.token().to_string() })
     }
     async fn get(&self, path: &str) -> Result<Value, String> {
-        let r = self.http.get(format!("{}{path}", self.base)).bearer_auth(&self.token).send().await.map_err(|e| format!("Home Assistant didn't answer: {e}"))?;
+        let r = self.http.get(format!("{}{path}", self.base)).bearer_auth(&self.token).send().await.map_err(|e| format!("Home Assistant didn't answer: {}", net::cause(&e)))?;
         let st = r.status().as_u16();
         let b = net::body_capped(r, 8 << 20, "Home Assistant's answer").await?;
         match st {
@@ -267,6 +267,8 @@ pub mod tests {
         assert!(critical("climate.living", &json!({ "hvac_modes": ["off", "heat"] }), false).is_some());
         assert!(critical("climate.bedroom_ac", &json!({ "hvac_modes": ["off", "cool", "dry"] }), false).is_none());
         assert!(critical("climate.unknown", &json!({}), false).is_some());
+        assert_eq!(rgb(&json!("#ff8800")).unwrap(), [255, 136, 0]);
+        for no in ["#€€", "#ééé", "#+1+2+3", "#ff880"] { assert!(rgb(&json!(no)).is_err(), "{no}"); }
         assert!(critical("water_heater.tank", &json!({}), false).is_some());
         assert!(critical("valve.main_water", &json!({}), false).is_some());
         assert!(critical("switch.kitchen_oven", &json!({}), false).is_some());

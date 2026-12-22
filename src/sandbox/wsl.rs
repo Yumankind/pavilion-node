@@ -34,7 +34,20 @@ const UNC: &[&str] = &[r"\\wsl.localhost\pavilion", r"\\wsl$\pavilion"];
 /// Windows folders WSL mounts that stay: the GPU driver's libraries (CUDA), read-only.
 const KEEP_MOUNTS: &[&str] = &["/usr/lib/wsl/lib", "/usr/lib/wsl/drivers"];
 /// Where a media runner's process group is written, so it can be stopped from Windows.
-const RUNNER_PID: &str = "/home/pavilion/.runner.pid";
+/// Where a media runner's group is written down, one file per run: several run at once (a model server, a voice, a
+/// job), and stopping one, or the second look 3 seconds later, must never reach the next (audit of 21 Dec 2026).
+fn runner_file(run: i32) -> String { format!("{HOME}/.runner.{run}.pid") }
+/// `argv`, in its own session, written down in this run's file so `stop_argv` finds it.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn tracked_argv(run: i32, argv: Vec<String>) -> Vec<String> {
+    ["/usr/bin/setsid", "-w", "/bin/sh", "-c", "echo $$ > \"$0\"; exec \"$@\""].iter().map(|s| s.to_string()).chain([runner_file(run)]).chain(argv).collect()
+}
+/// Stops that run's whole group; the last time (`hard`) its file goes too.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn stop_argv(run: i32, hard: bool) -> Vec<String> {
+    let script = "p=$(cat \"$0\" 2>/dev/null) && [ \"$p\" -gt 1 ] && kill \"-$1\" -- \"-$p\"; [ \"$1\" != KILL ] || rm -f \"$0\"";
+    vec!["/bin/sh".into(), "-c".into(), script.into(), runner_file(run), if hard { "KILL" } else { "TERM" }.into()]
+}
 
 /// /etc/wsl.conf for the distro (also shipped in the rootfs: node/windows/rootfs/wsl.conf).
 pub fn wsl_conf() -> String {
@@ -280,30 +293,43 @@ mod win {
     pub fn podman_quiet() -> tokio::process::Command { tokio_cmd(USER, &quiet_argv("/usr/bin/podman")) }
 
     /// A host command (a media runner, `models add`) run in the distro instead: its program, arguments, environment
-    /// and folder with the distro's paths in Linux form. `track`: in its own session, written down so it can be stopped.
-    pub fn wrap(cmd: &std::process::Command, track: bool) -> std::process::Command {
-        let mut argv: Vec<String> = vec![];
-        if track { argv.extend(["/usr/bin/setsid".into(), "-w".into(), "/bin/sh".into(), "-c".into(), format!("echo $$ > {RUNNER_PID}; exec \"$@\""), "sh".into()]); }
-        argv.push(to_linux(&cmd.get_program().to_string_lossy()));
+    /// and folder with the distro's paths in Linux form. `track`: in its own session, written down under this number so it can be stopped.
+    pub fn wrap(cmd: &std::process::Command, track: Option<i32>) -> std::process::Command {
+        let mut argv = vec![to_linux(&cmd.get_program().to_string_lossy())];
         argv.extend(cmd.get_args().map(|a| to_linux(&a.to_string_lossy())));
+        if let Some(run) = track { argv = tracked_argv(run, argv); }
         let env: Vec<(String, String)> = cmd.get_envs().filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), to_linux(&v?.to_string_lossy())))).collect();
         let cwd = cmd.get_current_dir().map(|d| to_linux(&d.to_string_lossy())).filter(|d| d.starts_with('/')).unwrap_or_else(|| HOME.into());
         std_cmd(USER, &cwd, &env, &argv)
     }
 
-    /// Stops the media runner started with `wrap(_, true)`, and its whole group.
-    pub fn kill_runner(hard: bool) {
-        let script = format!("p=$(cat {RUNNER_PID} 2>/dev/null) && [ \"$p\" -gt 1 ] && kill -$1 -- -$p");
-        let _ = std_cmd(USER, HOME, &[], &["/bin/sh".into(), "-c".into(), script, "sh".into(), if hard { "KILL" } else { "TERM" }.into()]).spawn();
-    }
+    /// Stops the media runner started with `wrap(_, Some(run))`, and its whole group.
+    pub fn kill_runner(run: i32, hard: bool) { let _ = std_cmd(USER, HOME, &[], &stop_argv(run, hard)).spawn(); }
 
+    /// wsl.exe, waited for `secs` at most: a WSL that hangs must not hold the link, or every job behind `detect`'s lock.
+    fn within(mut c: std::process::Command, secs: u64) -> Result<std::process::Output> {
+        use std::io::Read;
+        use std::process::Stdio;
+        let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("running wsl.exe")?;
+        let read = |mut r: Box<dyn Read + Send>| std::thread::spawn(move || { let mut v = vec![]; let _ = r.by_ref().take(8 << 20).read_to_end(&mut v); let _ = std::io::copy(&mut r, &mut std::io::sink()); v });
+        let (o, e) = (read(Box::new(child.stdout.take().unwrap())), read(Box::new(child.stderr.take().unwrap())));
+        let until = Instant::now() + Duration::from_secs(secs);
+        let status = loop {
+            if let Some(s) = child.try_wait()? { break s; }
+            if Instant::now() > until { let _ = child.kill(); let _ = child.wait(); bail!("wsl.exe didn't answer within {secs} s"); }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        Ok(std::process::Output { status, stdout: o.join().unwrap_or_default(), stderr: e.join().unwrap_or_default() })
+    }
     fn run_sync(user: &str, argv: &[String]) -> Result<String> {
-        let out = std_cmd(user, if user == "root" { "/root" } else { HOME }, &[], argv).output().context("running wsl.exe")?;
+        let out = within(std_cmd(user, if user == "root" { "/root" } else { HOME }, &[], argv), 90)?; // the first may boot WSL
         if !out.status.success() { bail!("wsl: {}", decode(&out.stderr).trim().chars().take(300).collect::<String>()); }
         Ok(decode(&out.stdout))
     }
     fn wsl_sync(args: &[&str]) -> Result<String> {
-        let out = std::process::Command::new(wsl_exe()).args(args).env("WSL_UTF8", "1").creation_flags(CREATE_NO_WINDOW).output().context("running wsl.exe")?;
+        let mut c = std::process::Command::new(wsl_exe());
+        c.args(args).env("WSL_UTF8", "1").creation_flags(CREATE_NO_WINDOW);
+        let out = within(c, if args.first() == Some(&"--unregister") { 900 } else { 60 })?; // that one deletes a disk
         if !out.status.success() { bail!("wsl {}: {}", args.join(" "), decode(&out.stdout).trim().chars().take(300).collect::<String>()); }
         Ok(decode(&out.stdout))
     }
@@ -315,7 +341,7 @@ mod win {
     /// The runtime, checked at most once a minute (each check starts wsl.exe, and the first may boot WSL).
     pub fn detect() -> Result<Runtime> {
         static C: Mutex<Option<(Instant, Result<&'static str, String>)>> = Mutex::new(None);
-        let mut c = C.lock().unwrap();
+        let mut c = C.lock().unwrap_or_else(|p| p.into_inner());
         if let Some((t, r)) = &*c { if t.elapsed() < Duration::from_secs(60) { return r.clone().map(|oci| Runtime::Podman { oci }).map_err(|e| anyhow!(e)); } }
         let r = if !wsl_exe().exists() { Err("WSL isn't installed (wsl --install, then restart)".to_string()) }
             else if !registered() { Err("the pavilion WSL distro isn't installed: pavilion-node wsl install <rootfs.tar>".to_string()) }
@@ -334,13 +360,13 @@ mod win {
         choose(&f).map_err(|e| anyhow!(e))?;
         let (winhost, subnet) = (f.gateway.ok_or_else(|| anyhow!("WSL has no default route"))?, f.relay_addr().ok_or_else(|| anyhow!("WSL's eth0 has no IPv4 address"))?);
         let mut child = tokio_cmd("root", &["/bin/sh".into(), "-c".into(), HARDEN.into()]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped()).spawn().context("running wsl.exe")?;
+            .stderr(std::process::Stdio::piped()).kill_on_drop(true).spawn().context("running wsl.exe")?;
         {
             use tokio::io::AsyncWriteExt;
             let mut sin = child.stdin.take().unwrap();
             sin.write_all(nft_rules(winhost, &f.nameservers).as_bytes()).await?;
         }
-        let out = child.wait_with_output().await?;
+        let out = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output()).await.map_err(|_| anyhow!("loading the distro's egress rules took over a minute"))??;
         if !out.status.success() { bail!("loading the distro's egress rules: {}", decode(&out.stderr).trim()); }
         let f2 = facts().await?;
         let left: Vec<String> = f2.foreign_mounts().into_iter().chain(f2.shared.clone()).collect();
@@ -363,7 +389,7 @@ mod win {
         Ok(Relay { port, _child: child })
     }
     /// Relays left by an earlier run.
-    pub async fn sweep_relays() { let _ = tokio_cmd(USER, &["/usr/bin/pkill".into(), "-u".into(), USER.into(), "-f".into(), "pav-relay-".into()]).output().await; }
+    pub async fn sweep_relays() { let _ = tokio::time::timeout(Duration::from_secs(60), tokio_cmd(USER, &["/usr/bin/pkill".into(), "-u".into(), USER.into(), "-f".into(), "pav-relay-".into()]).kill_on_drop(true).output()).await; }
 
     /// What `user` in the distro (outside any container) reaches on Windows' addresses. DNS (53) stays open to WSL
     /// (install.ps1; WSL resolves names through Windows), so it isn't tried.
@@ -466,6 +492,35 @@ mod win {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn stopping_one_media_run_never_reaches_another() {
+        // The same scripts as in the distro, with this computer's sh and a folder of its own.
+        let d = std::env::temp_dir().join(format!("pav-runs-{}", rand::random::<u32>()));
+        std::fs::create_dir_all(&d).unwrap();
+        let here = |v: Vec<String>| -> Vec<String> { v.iter().map(|a| a.replace(HOME, &d.to_string_lossy())).collect() };
+        let start = |run: i32| {
+            // Without setsid (macOS has none): its own process group instead.
+            use std::os::unix::process::CommandExt;
+            let a = here(tracked_argv(run, vec!["/bin/sleep".into(), "60".into()]));
+            assert_eq!(&a[..2], ["/usr/bin/setsid", "-w"]);
+            std::process::Command::new(&a[2]).args(&a[3..]).process_group(0).spawn().unwrap()
+        };
+        let stop = |run: i32| { let a = here(stop_argv(run, true)); std::process::Command::new(&a[0]).args(&a[1..]).stderr(std::process::Stdio::null()).status().unwrap(); };
+        let (mut one, mut two) = (start(7), start(8));
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !(1..=2).all(|i| std::fs::read_to_string(d.join(format!(".runner.{}.pid", i + 6))).is_ok_and(|s| s.ends_with('\n'))) { assert!(std::time::Instant::now() < until); std::thread::sleep(std::time::Duration::from_millis(20)); }
+        stop(7);
+        assert!(!one.wait().unwrap().success());
+        stop(7); // the second look, 3 seconds later
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(two.try_wait().unwrap().is_none(), "the other run goes on");
+        stop(8);
+        assert!(!two.wait().unwrap().success());
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn the_wsl_command_line_never_goes_through_a_shell() {

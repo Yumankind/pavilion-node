@@ -8,7 +8,12 @@ use std::time::{Duration, Instant};
 /// killed) or prints nothing. At most `max` bytes are kept.
 pub fn run(cmd: &str, args: &[&str], secs: u64, max: usize) -> Option<String> {
     let mut c = Command::new(cmd);
-    c.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).env("LC_ALL", "C");
+    c.args(args);
+    run_cmd(c, secs, max)
+}
+/// The same, for a program already described (Windows' own ones are named by their full path and open no window).
+pub fn run_cmd(mut c: Command, secs: u64, max: usize) -> Option<String> {
+    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).env("LC_ALL", "C");
     // Its own process group: a tool that starts another (gemini starts node again) is stopped whole at the limit.
     #[cfg(unix)] { use std::os::unix::process::CommandExt; c.process_group(0); }
     let mut child = c.spawn().ok()?;

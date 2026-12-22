@@ -26,17 +26,10 @@ pub mod service_words {
 }
 pub mod sleep;
 pub mod awake;
+pub mod gaps;
 pub mod windows;
 
 use std::path::{Path, PathBuf};
-
-/// Whether process `pid` (of this machine) is running.
-pub fn pid_alive(pid: i32) -> bool {
-    #[cfg(unix)]
-    { pid > 0 && unsafe { libc::kill(pid, 0) } == 0 }
-    #[cfg(windows)]
-    { windows::pid_alive(pid) }
-}
 
 /// Free and total MiB of the volume holding `p` (0, 0 when it isn't there).
 pub fn disk(p: &Path) -> (u64, u64) {
@@ -56,26 +49,38 @@ pub fn disk(p: &Path) -> (u64, u64) {
 /// the same program, arguments, environment and folder, run in the WSL distro.
 pub fn linux_cmd(cmd: std::process::Command) -> std::process::Command {
     #[cfg(windows)]
-    { crate::sandbox::wsl::wrap(&cmd, false) }
+    { crate::sandbox::wsl::wrap(&cmd, None) }
     #[cfg(not(windows))]
     { cmd }
 }
 
-/// A media runner: in its own process group, so stopping it stops everything it started (`kill_runner`).
-pub fn runner_cmd(#[allow(unused_mut)] mut cmd: std::process::Command) -> std::process::Command {
+/// A media runner: in its own process group, so stopping it stops everything it started (`kill_runner`). With it, the
+/// number of this run, for `runner_id`.
+pub fn runner_cmd(#[allow(unused_mut)] mut cmd: std::process::Command) -> (std::process::Command, i32) {
     #[cfg(unix)]
-    { use std::os::unix::process::CommandExt; cmd.process_group(0); cmd }
+    { use std::os::unix::process::CommandExt; cmd.process_group(0); (cmd, 0) }
     #[cfg(windows)]
-    { crate::sandbox::wsl::wrap(&cmd, true) }
+    {
+        // From a random start, so a run of an earlier process is never meant.
+        static NEXT: std::sync::OnceLock<std::sync::atomic::AtomicU32> = std::sync::OnceLock::new();
+        let run = NEXT.get_or_init(|| rand::random::<u32>().into()).fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let run = (run & 0x3fff_ffff) as i32 + 2;
+        (crate::sandbox::wsl::wrap(&cmd, Some(run)), run)
+    }
+}
+/// What `kill_runner` stops a started runner by: its process, which leads its group; on Windows the number of its run
+/// (the process there is only wsl.exe, and the group is in the distro).
+pub fn runner_id(#[allow(unused_variables)] pid: Option<u32>, #[allow(unused_variables)] run: i32) -> i32 {
+    if cfg!(windows) { run } else { pid.unwrap_or(0) as i32 }
 }
 
-/// Stops the runner started with `runner_cmd` (`pid` is what spawning it returned) and its group. Never 0 or 1.
-pub fn kill_runner(pid: i32, hard: bool) {
-    if pid <= 1 { return; }
+/// Stops the runner `id` (`runner_id`) and its group. Never 0 or 1.
+pub fn kill_runner(id: i32, hard: bool) {
+    if id <= 1 { return; }
     #[cfg(unix)]
-    unsafe { libc::kill(-pid, if hard { libc::SIGKILL } else { libc::SIGTERM }); }
+    unsafe { libc::kill(-id, if hard { libc::SIGKILL } else { libc::SIGTERM }); }
     #[cfg(windows)]
-    crate::sandbox::wsl::kill_runner(hard);
+    crate::sandbox::wsl::kill_runner(id, hard);
 }
 
 /// A host path as the sandbox runtime sees it (a bind mount's source): itself, or on Windows the distro's Linux path.
