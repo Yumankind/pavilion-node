@@ -42,10 +42,11 @@ fn runner_file(run: i32) -> String { format!("{HOME}/.runner.{run}.pid") }
 fn tracked_argv(run: i32, argv: Vec<String>) -> Vec<String> {
     ["/usr/bin/setsid", "-w", "/bin/sh", "-c", "echo $$ > \"$0\"; exec \"$@\""].iter().map(|s| s.to_string()).chain([runner_file(run)]).chain(argv).collect()
 }
-/// Stops that run's whole group; the last time (`hard`) its file goes too.
+/// Stops that run's whole group; the last time (`hard`) its file goes too. `kill -s`: dash, a Linux distro's sh, refuses
+/// `kill -KILL -- -123` ("Illegal number: -") and stops nothing.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn stop_argv(run: i32, hard: bool) -> Vec<String> {
-    let script = "p=$(cat \"$0\" 2>/dev/null) && [ \"$p\" -gt 1 ] && kill \"-$1\" -- \"-$p\"; [ \"$1\" != KILL ] || rm -f \"$0\"";
+    let script = "p=$(cat \"$0\" 2>/dev/null) && [ \"$p\" -gt 1 ] && kill -s \"$1\" -- \"-$p\"; [ \"$1\" != KILL ] || rm -f \"$0\"";
     vec!["/bin/sh".into(), "-c".into(), script.into(), runner_file(run), if hard { "KILL" } else { "TERM" }.into()]
 }
 
@@ -496,7 +497,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn stopping_one_media_run_never_reaches_another() {
-        // The same scripts as in the distro, with this computer's sh and a folder of its own.
+        // In every sh a distro may have: macOS's own took a form of kill that Linux's dash refuses (22 Dec 2026).
+        for sh in ["/bin/sh", "/bin/dash", "/bin/bash"] { if std::path::Path::new(sh).exists() { stopping_one_in(sh); } }
+    }
+    #[cfg(unix)]
+    fn stopping_one_in(sh: &str) {
+        // The same scripts as in the distro, with this computer's shell and a folder of its own.
         let d = std::env::temp_dir().join(format!("pav-runs-{}", rand::random::<u32>()));
         std::fs::create_dir_all(&d).unwrap();
         let here = |v: Vec<String>| -> Vec<String> { v.iter().map(|a| a.replace(HOME, &d.to_string_lossy())).collect() };
@@ -505,14 +511,15 @@ mod tests {
             use std::os::unix::process::CommandExt;
             let a = here(tracked_argv(run, vec!["/bin/sleep".into(), "60".into()]));
             assert_eq!(&a[..2], ["/usr/bin/setsid", "-w"]);
-            std::process::Command::new(&a[2]).args(&a[3..]).process_group(0).spawn().unwrap()
+            assert_eq!(a[2], "/bin/sh");
+            std::process::Command::new(sh).args(&a[3..]).process_group(0).spawn().unwrap()
         };
-        let stop = |run: i32| { let a = here(stop_argv(run, true)); std::process::Command::new(&a[0]).args(&a[1..]).stderr(std::process::Stdio::null()).status().unwrap(); };
+        let stop = |run: i32| { let a = here(stop_argv(run, true)); assert_eq!(a[0], "/bin/sh"); std::process::Command::new(sh).args(&a[1..]).stderr(std::process::Stdio::null()).status().unwrap(); };
         let (mut one, mut two) = (start(7), start(8));
         let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !(1..=2).all(|i| std::fs::read_to_string(d.join(format!(".runner.{}.pid", i + 6))).is_ok_and(|s| s.ends_with('\n'))) { assert!(std::time::Instant::now() < until); std::thread::sleep(std::time::Duration::from_millis(20)); }
         stop(7);
-        assert!(!one.wait().unwrap().success());
+        assert!(!one.wait().unwrap().success(), "{sh} stopped it");
         stop(7); // the second look, 3 seconds later
         std::thread::sleep(std::time::Duration::from_millis(100));
         assert!(two.try_wait().unwrap().is_none(), "the other run goes on");

@@ -451,6 +451,12 @@ impl Lock {
         Ok(Lock(f))
     }
 }
+/// Let go by name, not only by closing the file: a program being started by another thread at that moment holds a copy of
+/// it for an instant, and the next sync would be told that another one runs.
+#[cfg(unix)]
+impl Drop for Lock {
+    fn drop(&mut self) { use std::os::unix::io::AsRawFd; unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN); } }
+}
 
 /// Where this folder's sync of this project and branch keeps its state.
 fn state_file(root: &Path, project: &str, branch: &str) -> PathBuf {
@@ -685,6 +691,15 @@ mod tests {
         assert!(Lock::take(d.join("x.lock")).is_err_and(|e| e.to_string().contains("another sync")));
         drop(held);
         assert!(Lock::take(d.join("x.lock")).is_ok());
+        // A program started meanwhile may still hold a copy of the open file: the lock is let go all the same.
+        #[cfg(unix)]
+        {
+            let held = Lock::take(d.join("x.lock")).unwrap();
+            let copy = held.0.try_clone().unwrap();
+            drop(held);
+            assert!(Lock::take(d.join("x.lock")).is_ok(), "a copy elsewhere doesn't hold it");
+            drop(copy);
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 
