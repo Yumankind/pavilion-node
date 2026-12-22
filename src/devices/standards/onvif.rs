@@ -260,7 +260,9 @@ pub mod tests {
             let x = junk.repeat((1 << 20) / junk.len());
             assert!(texts(&x, "Uri").len() <= 64 && attrs(&x, "Uri", "token").len() <= 128);
         }
-        assert!(t.elapsed() < std::time::Duration::from_secs(5), "{:?}", t.elapsed());
+        // Without the limits this took minutes. With them it grows with the size and no faster: 2 s in a test build on a
+        // quick Mac, 7 s on GitHub's (22 Dec 2026), 0.2 s as released.
+        assert!(t.elapsed() < std::time::Duration::from_secs(60), "{:?}", t.elapsed());
         assert_eq!(texts("<t:Uri>http://a/?x=1&amp;y</t:Uri><Uri/><Uri> b </Uri>", "Uri"), ["http://a/?x=1&y", "b"]);
     }
 
