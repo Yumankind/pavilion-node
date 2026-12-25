@@ -612,6 +612,8 @@ impl Broker {
             return text(StatusCode::NOT_FOUND, "Blocked by the node: this job is not a member's agent's work.\n".into());
         }
         if path == "/plan/turn" && self.role.is_none() && !absolute && req.method() != hyper::Method::CONNECT { return self.plan_turn(req).await; }
+        // The job's own task (task_door.rs): its tools and what is new about it. The Gate says whether this job has them.
+        if path == "/task" || path.starts_with("/task/") { return self.task(req, &path, &query, absolute).await; }
         if path == "/pkg" || path.starts_with("/pkg/") {
             if self.role.is_some() || self.work.is_some() { return text(StatusCode::FORBIDDEN, "Blocked by the node: this sandbox has no package door.\n".into()); }
             return self.pkg(req, &path, &query).await;
@@ -796,6 +798,20 @@ impl Broker {
         out.body(BodyExt::boxed(StreamBody::new(stream))).unwrap()
     }
 
+    /// The door to an agent job's own task, or None for a hosted role, a member's agent's work and a live session.
+    fn task_door(&self) -> Option<crate::task_door::TaskDoor> {
+        if self.role.is_some() || self.work.is_some() || is_live_job(&self.job) { return None; }
+        Some(crate::task_door::TaskDoor { gate: self.gate.clone(), pavilion: self.pavilion.clone(), job: self.job.clone(), key: self.key.clone(), http: self.http.clone() })
+    }
+    async fn task(&self, req: Request<Incoming>, path: &str, query: &str, absolute: bool) -> Response<Body> {
+        let Some(door) = self.task_door().filter(|_| !absolute) else { return text(StatusCode::FORBIDDEN, "Blocked by the node: this sandbox has no task tools.\n".into()) };
+        let Some(at) = crate::task_door::target(req.method().as_str(), path, query) else { return text(StatusCode::NOT_FOUND, "Blocked by the node: a job's task is POST /task/mcp and GET /task/inbox.\n".into()) };
+        let Ok(body) = held_body(&self.job, req.into_body(), crate::task_door::ASK_MAX).await else { return text(StatusCode::PAYLOAD_TOO_LARGE, "Blocked by the node: over 60 KB.\n".into()) };
+        match door.send(&at, if at.starts_with("/task/mcp") { body } else { Bytes::new() }).await {
+            Ok((status, b)) => Response::builder().status(status).header("content-type", "application/json").body(Full::new(b).map_err(|never| match never {}).boxed()).unwrap(),
+            Err(e) => text(StatusCode::BAD_GATEWAY, format!("Blocked by the node: {e}.\n")),
+        }
+    }
     /// The role's own MCP, for its turn on a subscription (plan_box.rs).
     pub(crate) async fn role_mcp(&self, req: Request<Incoming>) -> Response<Body> {
         match &self.role { Some(r) => self.mcp(req, r).await, None => text(StatusCode::FORBIDDEN, "Blocked by the node: no pavilion tools here.\n".into()) }
@@ -806,7 +822,7 @@ impl Broker {
         let Some(door) = self.slot.clone().filter(|d| !d.api_key) else { return text(StatusCode::FORBIDDEN, "Blocked by the node: this job has no subscription.\n".into()) };
         if req.method() != hyper::Method::POST { return text(StatusCode::METHOD_NOT_ALLOWED, "POST here.\n".into()); }
         let Ok(system) = held_body(&self.job, req.into_body(), 64 * 1024).await else { return text(StatusCode::PAYLOAD_TOO_LARGE, "Blocked by the node: over 64 KB.\n".into()) };
-        let (code, said) = crate::plan_box::job_turn(&self.job, &door, String::from_utf8_lossy(&system).into_owned()).await.unwrap_or_else(|e| (70, format!("{e}\n")));
+        let (code, said) = crate::plan_box::job_turn(&self.job, &door, String::from_utf8_lossy(&system).into_owned(), self.task_door()).await.unwrap_or_else(|e| (70, format!("{e}\n")));
         Response::builder().status(StatusCode::OK).header("content-type", "text/plain; charset=utf-8").header("x-pavilion-exit", (if (0..=255).contains(&code) { code } else { 70 }).to_string())
             .body(Full::new(Bytes::from(said)).map_err(|never| match never {}).boxed()).unwrap()
     }

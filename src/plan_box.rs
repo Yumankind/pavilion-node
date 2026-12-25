@@ -8,6 +8,7 @@
 //! to read the login with.
 use crate::accounts::SlotDoor;
 use crate::sandbox::{self, Runtime};
+use crate::task_door::TaskDoor;
 use anyhow::{anyhow, bail, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use bytes::Bytes;
@@ -73,17 +74,17 @@ pub fn end(job: &str) { forget(job); if let Some(n) = with(&ENDS, |m| m.get(job)
 pub fn watch(job: &str) -> Arc<tokio::sync::Notify> { let n = Arc::new(tokio::sync::Notify::new()); with(&ENDS, |m| m.insert(job.into(), n.clone())); n }
 
 /// The job's turn, asked for by its work VM: what it printed and its exit code. Once per job.
-pub async fn job_turn(job: &str, door: &SlotDoor, system: String) -> Result<(i32, String)> {
+pub async fn job_turn(job: &str, door: &SlotDoor, system: String, task: Option<TaskDoor>) -> Result<(i32, String)> {
     let a = with(&ASKS, |m| match m.get(job) { Some(a) if a.place.is_some() => m.remove(job), _ => None }).ok_or_else(|| anyhow!("this job has no turn to start, or it had it already"))?;
     if a.harness != door.harness { bail!("this job's subscription is for {}, not {}", door.harness, a.harness); }
-    let tools = Tools::Work(a.place.clone().expect("checked"));
+    let tools = Tools::Work(a.place.clone().expect("checked"), task);
     turn(Turn { job, door, model: a.model.as_deref(), system: &system, prompt: &a.prompt, timeout_s: a.timeout_s, tools }).await
 }
 
-/// What the agent in the login VM may use: a job's work VM, or a hosted Steward's pavilion tools.
+/// What the agent in the login VM may use: a job's work VM and its own task (task_door.rs), or a hosted Steward's pavilion tools.
 #[derive(Clone)]
-pub enum Tools { Work(Place), Role(Arc<crate::broker::Broker>) }
-impl Tools { fn server(&self) -> &'static str { match self { Tools::Work(_) => "work", Tools::Role(_) => "pavilion" } } }
+pub enum Tools { Work(Place, Option<TaskDoor>), Role(Arc<crate::broker::Broker>) }
+impl Tools { fn server(&self) -> &'static str { match self { Tools::Work(..) => "work", Tools::Role(_) => "pavilion" } } }
 
 pub struct Turn<'a> { pub job: &'a str, pub door: &'a SlotDoor, pub model: Option<&'a str>, pub system: &'a str, pub prompt: &'a str, pub timeout_s: u64, pub tools: Tools }
 
@@ -130,7 +131,7 @@ impl Door {
         let keyed = req.headers().get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).is_some_and(|k| same(k, &self.key));
         if !keyed { return say(StatusCode::UNAUTHORIZED, "Blocked by the node: not this turn's key."); }
         if req.method() != Method::POST { return say(StatusCode::METHOD_NOT_ALLOWED, "POST JSON-RPC here."); }
-        let place = match tools { Tools::Role(b) => return b.role_mcp(req).await, Tools::Work(p) => p.clone() };
+        let (place, task) = match tools { Tools::Role(b) => return b.role_mcp(req).await, Tools::Work(p, t) => (p.clone(), t.clone()) };
         let Ok(b) = Limited::new(req.into_body(), 2 * FILE_MAX).collect().await else { return say(StatusCode::PAYLOAD_TOO_LARGE, "Blocked by the node: too large.") };
         let Ok(m) = serde_json::from_slice::<Value>(&b.to_bytes()) else { return say(StatusCode::BAD_REQUEST, "Not JSON.") };
         let id = m["id"].clone();
@@ -139,13 +140,13 @@ impl Door {
         match m["method"].as_str().unwrap_or("") {
             "initialize" => ok(json!({ "protocolVersion": m["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"), "capabilities": { "tools": {} }, "serverInfo": { "name": "work", "version": env!("CARGO_PKG_VERSION") } })),
             "ping" => ok(json!({})),
-            "tools/list" => ok(json!({ "tools": work_tools() })),
+            "tools/list" => { let mut all = work_tools(); if let (Some(t), Value::Array(a)) = (&task, &mut all) { a.extend(t.list().await); } ok(json!({ "tools": all })) }
             "tools/call" => {
                 // A command may run for an hour: the answer starts now and a comment every 15 s keeps it open.
                 let (name, args) = (m["params"]["name"].as_str().unwrap_or("").to_string(), m["params"]["arguments"].clone());
                 let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(2);
                 let work = sandbox::AbortOnDrop(tokio::spawn(async move {
-                    let mut w = std::pin::pin!(call(&place, &name, &args));
+                    let mut w = std::pin::pin!(tool(&place, task.as_ref(), &name, &args));
                     let v = loop { match tokio::time::timeout(Duration::from_secs(15), &mut w).await { Ok(v) => break v, Err(_) => if tx.send(Bytes::from_static(b": working\n\n")).await.is_err() { return } } };
                     let _ = tx.send(Bytes::from(format!("event: message\ndata: {}\n\n", json!({ "jsonrpc": "2.0", "id": id, "result": v })))).await;
                 }));
@@ -454,7 +455,7 @@ pub async fn turn(t: Turn<'_>) -> Result<(i32, String)> {
     if h.text.is_empty() && !matches!(ended, Ok(0 | 124 | 143)) { h.text = sandbox::exec_in(&b.vm.name, &[], "tail -c 2000 /tmp/turn/err", 20).await.1; }
     // The tool loses its provider and its tools at once; then nothing it started is left running.
     b.door.take();
-    let left = async { match &t.tools { Tools::Work(p) => p.run(STOP, &[], vec![], 20, 200).await.map(|_| ()), Tools::Role(_) => Ok(()) } };
+    let left = async { match &t.tools { Tools::Work(p, _) => p.run(STOP, &[], vec![], 20, 200).await.map(|_| ()), Tools::Role(_) => Ok(()) } };
     if let (Err(e), _) = tokio::join!(left, b.close()) { if ended.is_ok() { ended = Err(e.context("stopping what the turn left running")); } }
     let slot = &t.door.slot;
     if let Some(r) = h.reading.take() { crate::accounts::plan_read(slot, r); }
@@ -524,6 +525,15 @@ fn work_answer(s: String, bad: bool) -> Value { json!({ "content": [{ "type": "t
 /// The job's prompt and system words as the login VM gets them: cleaned, with the line that says so.
 fn turn_words(t: &Turn<'_>) -> (String, String) { (crate::visible::shown(t.prompt), crate::visible::shown(t.system)) }
 
+/// A tool of the turn: one of its task's (task_door.rs), or a work tool with, after it, what people wrote about the task
+/// meanwhile. The login VM has no hooks and reaches no pavilion, so its messages come this way.
+async fn tool(p: &Place, task: Option<&TaskDoor>, name: &str, a: &Value) -> Value {
+    let Some(t) = task else { return call(p, name, a).await };
+    if crate::task_door::TOOLS.contains(&name) { return t.call(name, a).await; }
+    let mut r = call(p, name, a).await;
+    if let (Some(n), Some(c)) = (t.news().await, r["content"].as_array_mut()) { c.push(json!({ "type": "text", "text": n })); }
+    r
+}
 /// One work tool, carried out in the work VM: an MCP result. What failed is said to the agent, as any tool does.
 async fn call(p: &Place, name: &str, a: &Value) -> Value {
     // What a command printed or a file holds reaches the model with no character a person can't see, and a line says so
@@ -596,7 +606,7 @@ mod tests {
         assert_eq!(work_answer("plain 👨\u{200D}👩".into(), true)["content"][0]["text"], "plain 👨\u{200D}👩");
         let door = SlotDoor { slot: "slt_test1234".into(), harness: "claude-code".into(), ..crate::accounts::tests::door_of("slt_test1234") };
         let (p, sy) = (format!("Fix the bug{tag}"), format!("You work here.\u{200B}"));
-        let t = Turn { job: "job_x", door: &door, model: None, system: &sy, prompt: &p, timeout_s: 60, tools: Tools::Work(Place::Box { name: "pav-test".into(), user: None }) };
+        let t = Turn { job: "job_x", door: &door, model: None, system: &sy, prompt: &p, timeout_s: 60, tools: Tools::Work(Place::Box { name: "pav-test".into(), user: None }, None) };
         assert_eq!(turn_words(&t), ("Fix the bug\n(8 hidden characters were removed from this text)".into(), "You work here.\n(1 hidden character was removed from this text)".into()));
         // Every work tool's words and both of the turn's go through them.
         let src = include_str!("plan_box.rs");
@@ -658,7 +668,7 @@ mod tests {
         let ask = Ask { harness: "codex", model: None, prompt: "x".into(), timeout_s: 60, place: None };
         let door = SlotDoor { slot: "slt_test1234".into(), harness: "claude-code".into(), ..crate::accounts::tests::door_of("slt_test1234") };
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let go = || rt.block_on(job_turn("job_once", &door, String::new())).unwrap_err().to_string();
+        let go = || rt.block_on(job_turn("job_once", &door, String::new(), None)).unwrap_err().to_string();
         assert!(go().contains("no turn"));
         expect("job_once", ask);
         assert!(go().contains("no turn"), "not before its VM is up");
@@ -700,7 +710,7 @@ mod tests {
             println!("BUSY {:?}", LoginBox::start(slot, &harness, None, 300).await.err().map(|e| e.to_string()));
             b.close().await;
             let (system, prompt) = (v("PAV_TEST_SYSTEM"), v("PAV_TEST_PROMPT"));
-            let tools = || Tools::Work(Place::Box { name: work.clone(), user: None });
+            let tools = || Tools::Work(Place::Box { name: work.clone(), user: None }, None);
             let t = || Turn { job: "job_real", door: &door, model: None, system: &system, prompt: &prompt, timeout_s: 240, tools: tools() };
             println!("TURN {:?}", turn(t()).await);
             // Ended by a person in the middle of a long command.

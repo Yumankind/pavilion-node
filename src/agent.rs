@@ -329,7 +329,8 @@ fn plan_ask(a: &AgentJob) -> Option<crate::plan_box::Ask> {
 /// what the agent is told, and the job's one turn. `$1` is that file, `$2` where the answer goes.
 pub const PLAN_TURN: &str = r#"plan_turn() {
   E=${HOME:-/tmp}/.pavilion-turn; mkdir -p "$E" && export -p > "$E/env.sh" && pwd > "$E/cwd" || return 70
-  printf '%s\n' "- Your work tools act in that VM, in $(pwd). You have no other tools." >> "$1"
+  own=""; [ "${tasktools:-}" != 1 ] || own=" but those for your task"
+  printf '%s\n' "- Your work tools act in that VM, in $(pwd). You have no other tools$own." >> "$1"
   for f in CLAUDE.md AGENTS.md; do [ -f "$f" ] && { printf '\n%s\n' "The repository's $f:"; head -c 30000 "$f"; printf '\n'; } >> "$1" && break; done
   curl -sS --noproxy '*' --max-time $((T + 240)) -H 'expect:' -H 'content-type: text/plain' --data-binary @"$1" -D "$E/head" -o "$2" "$PAVILION_BROKER/plan/turn" || return 70
   c=$(tr -d '\r' < "$E/head" | sed -n 's/^x-pavilion-exit: //p' | tail -n 1)
@@ -658,7 +659,7 @@ fi
   else printf '%s\n' "- End with a short summary, a few lines, of what you changed and what you checked."; fi
   [ -n "$note" ] && printf '%s\n' "- $note"
 } > "$D/system.md"
-# 4. The agent, with its tools and no permission prompts: this VM is the sandbox. The prompt arrives on stdin, from a
+"#, crate::task_door::task_setup!(), r#"# 4. The agent, with its tools and no permission prompts: this VM is the sandbox. The prompt arrives on stdin, from a
 # file. Claude Code by default; Codex, the Gemini CLI or Pi on a member's own slot of theirs (PAVILION_HARNESS).
 T=${PAVILION_TIMEOUT_S:-1800} H=${PAVILION_HARNESS:-claude-code}
 printf %s "${PAVILION_JOB:-}" > "$D/started" # from here on the folder holds this job's work (CUT_SCRIPT)
@@ -672,6 +673,7 @@ case "$H" in
     unset PAVILION_CODEX_AUTH_B64
     { cat "$D/system.md"; printf '\n'; cat "$D/prompt"; } > "$D/prompt.full"
     say "Codex starts (up to $T s)"
+    [ "$tasktools" != 1 ] || set -- "$@" -c "mcp_servers.pavilion.url=\"$PAVILION_BROKER/task/mcp\""
     tmo "$T" codex exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check \
       -c "openai_base_url=\"$PAVILION_CODEX_BASE\"" -c "chatgpt_base_url=\"$PAVILION_CODEX_CHATGPT_BASE\"" \
       -c 'web_search="disabled"' -c features.enable_request_compression=false \
@@ -700,8 +702,10 @@ case "$H" in
     code=$? name="Gemini CLI" ;;
   *)
     say "Claude Code starts (up to $T s)"
+    set --
+    [ "$tasktools" != 1 ] || set -- --mcp-config "$D/task-mcp.json" --settings "$D/task-hooks.json"
     tmo "$T" claude -p --dangerously-skip-permissions --output-format text --model "${PAVILION_MODEL:-opus}" \
-      --append-system-prompt-file "$D/system.md" < "$D/prompt" > "$D/summary"
+      --append-system-prompt-file "$D/system.md" "$@" < "$D/prompt" > "$D/summary"
     code=$? name="Claude Code" ;;
 esac
 # A CLI that stopped before saying anything: the end of its log stands in for the summary.

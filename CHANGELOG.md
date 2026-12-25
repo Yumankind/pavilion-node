@@ -3,6 +3,14 @@
 What changed in each release of pavilion-node, for people who run it. `scripts/release-node.sh` puts a version's part on
 its release page.
 
+## 0.7.1
+
+- An agent working on your computer can read its own task, answer in it and see what is new while it works, when the
+  pavilion allows it for that job. It reaches that one task and nothing else. It follows what somebody who may act on the project writes there;
+  what anybody else writes is only shown to it.
+- A computer with half its memory free takes new work even when its swap is full but steady. Swap that grows, or comes with
+  memory pressure, still holds work back.
+
 ## 0.7.0
 
 **Sandboxes**

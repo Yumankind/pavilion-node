@@ -125,6 +125,10 @@ impl Limits {
 /// keeps 200 characters of it.
 const CLOSE_APPS: &str = "Close apps you aren't using";
 
+/// With this much memory free, swap that is full but steady holds nothing back (25 Dec 2026): macOS leaves old pages in
+/// swap long after the memory they came from is free again, so a Mac with 62% free took no work for hours.
+pub const SWAP_IGNORED_FREE_PCT: u32 = 50;
+
 /// The level for this sample, and why, in words the console shows. `swap_growth_mib_per_min` comes from the previous
 /// samples (Watch).
 pub fn level(s: &Sample, l: &Limits, swap_growth_mib_per_min: f64) -> (Level, String) {
@@ -141,7 +145,7 @@ pub fn level(s: &Sample, l: &Limits, swap_growth_mib_per_min: f64) -> (Level, St
     if swap_pct >= r.swap_high_pct && growth >= r.swap_fast_mib_per_min as f64 { return (Level::Red, format!("swap {swap_pct}% full and growing fast, {growth:.0} MiB/min: jobs are being stopped. {CLOSE_APPS}")); }
     if s.disk_free_mib < l.disk_floor_mib { return (Level::Red, format!("free disk {} MiB, under the floor of {} MiB: jobs are being stopped. Free some space on {}", s.disk_free_mib, l.disk_floor_mib, s.storage)); }
     if pressured { return (Level::Amber, format!("memory pressure warn: new jobs wait until it eases. {CLOSE_APPS} to start them sooner")); }
-    if swap_pct >= r.swap_high_pct { return (Level::Amber, format!("swap {swap_pct}% full but steady, memory pressure normal: new jobs wait. {CLOSE_APPS}, or raise guard.swap_high_pct in config.json")); }
+    if swap_pct >= r.swap_high_pct && s.mem_free_pct < SWAP_IGNORED_FREE_PCT { return (Level::Amber, format!("swap {swap_pct}% full but steady, memory pressure normal: new jobs wait. {CLOSE_APPS}, or raise guard.swap_high_pct in config.json")); }
     if growing { return (Level::Amber, format!("swap growing {growth:.0} MiB/min: new jobs wait until it settles. {CLOSE_APPS}")); }
     if s.disk_free_mib < l.disk_floor_mib + 5 * 1024 { return (Level::Amber, format!("free disk {} MiB, near the floor: new jobs wait. Free some space on {}", s.disk_free_mib, s.storage)); }
     (Level::Green, "ok".into())
@@ -317,6 +321,12 @@ mod tests {
         assert_eq!(at(80, 1, 300.0).0, Level::Amber);
         // High with pressure "warn" but under nearly full: Amber, for the pressure.
         assert_eq!(at(80, 2, 0.0), (Level::Amber, "memory pressure warn: new jobs wait until it eases. Close apps you aren't using to start them sooner".into()));
+        // Half the memory free: swap that only stays full holds nothing back. Growth and pressure still do.
+        let free = |pct: u64, pressure: u32, growth: f64| level(&Sample { mem_free_pct: 62, swap_used_mib: (s.swap_total_mib * pct).div_ceil(100), pressure, ..s.clone() }, &l, growth).0;
+        assert_eq!((free(76, 1, 0.0), free(99, 1, 0.0)), (Level::Green, Level::Green));
+        assert_eq!((free(84, 1, 250.0), free(84, 2, 0.0), free(92, 2, 0.0), free(92, 1, 250.0), free(80, 1, 1200.0)), (Level::Amber, Level::Amber, Level::Red, Level::Red, Level::Red));
+        let edge = |free_pct: u32| level(&Sample { mem_free_pct: free_pct, ..s.clone() }, &l, 0.0).0;
+        assert_eq!((edge(SWAP_IGNORED_FREE_PCT - 1), edge(SWAP_IGNORED_FREE_PCT)), (Level::Amber, Level::Green));
         // A machine without swap (Linux servers often) never trips on it.
         assert_eq!(level(&Sample { swap_total_mib: 0, swap_used_mib: 0, ..s.clone() }, &l, 0.0).0, Level::Green);
     }

@@ -110,6 +110,7 @@ mod keychain;
 mod sims;
 mod slot_auth;
 mod state;
+mod task_door;
 mod tls;
 mod proxy;
 mod private_net;
