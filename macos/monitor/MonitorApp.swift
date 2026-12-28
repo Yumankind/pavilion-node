@@ -7,7 +7,8 @@
 // (`pause`, asked first) with Restart (`service restart`) beside it. "Pause here" (docs/MACHINE-ACCESS.md §7b) runs
 // `access pause` / `access resume`, which only narrow who may use this Mac. Settings, Models and Devices run other fixed
 // commands of that same node, by argument list, never through a shell; Limits saves the ceiling through macOS's own
-// administrator prompt (Admin). `setup terminal add` is the Terminal command's button, and Pavilion Node's window opens
+// administrator prompt (Admin). Pavilions lists the pavilions this Mac works for, with a pause for each (`pause
+// --pavilion`), what it may use here (`pavilions allow|deny`) and Leave (`leave <pavilion> --yes`). `setup terminal add` is the Terminal command's button, and Pavilion Node's window opens
 // to join or add the firewall rule.
 //
 // It lives inside Pavilion Node.app (Contents/Helpers/Pavilion Monitor.app) and finds the node two folders up.
@@ -35,6 +36,16 @@ struct J {
 }
 
 // MARK: - Reading the node
+
+/// Who can see this Mac's own screen: the words of `pavilion-node screen` (node/src/screen_here.rs).
+struct ScreenWho {
+    let word: String, title: String, about: String
+    static let all = [
+        ScreenWho(word: "nobody", title: "Nobody", about: "While you use this Mac"),
+        ScreenWho(word: "ask", title: "Ask me each time", about: "You press Allow here first"),
+        ScreenWho(word: "let", title: "Owners, without asking", about: "For when you are away"),
+    ]
+}
 
 /// What the node's button does. The Linux and Windows windows choose the same way (node/desktop/src/model.rs).
 enum NodeAction: String {
@@ -89,6 +100,8 @@ final class Feed: ObservableObject {
     @Published var busy: NodeAction? = nil
     @Published var actionError: String? = nil
     @Published var terminal: TerminalCommand = .unknown
+    /// A page the menu asks the window for.
+    @Published var goTo: Page? = nil
     /// The graphs: the node's last hour with the newest reading, or what this app has seen.
     @Published var hist = Hist()
     private var local = Hist()
@@ -233,13 +246,16 @@ final class Feed: ObservableObject {
     @Published var said: String? = nil
     @Published var pausing = false
     /// Pauses (true) or resumes (false) this Mac for people's work: one of two fixed commands of the node beside it.
-    func setPausedHere(_ on: Bool) {
+    func setPausedHere(_ on: Bool) { switchHere(on ? ["access", "pause", "paused from Pavilion Monitor"] : ["access", "resume"]) }
+    /// Who can see this Mac's own screen: nobody, ask, let; never past its limits (docs/MACHINE-ACCESS.md §7c).
+    func setScreen(_ who: String) { switchHere(["screen", who]) }
+    private func switchHere(_ arguments: [String]) {
         guard !pausing, let bin = Feed.nodeBinary() else { return }
         pausing = true
         let p = Process()
         p.executableURL = bin
         p.environment = AdminStep.given
-        p.arguments = on ? ["access", "pause", "paused from Pavilion Monitor"] : ["access", "resume"]
+        p.arguments = arguments
         let out = Pipe()
         p.standardOutput = out
         p.standardError = out
@@ -269,6 +285,20 @@ final class Feed: ObservableObject {
     @Published var models: J? = nil
     func loadModels() { capture(["models", "catalog", "--json"]) { [weak self] code, out in
         if code == 0, let d = out.data(using: .utf8), let v = try? JSONSerialization.jsonObject(with: d) { self?.models = J(v) } } }
+    /// `pavilion-node space --json`: the Storage page (StorageView.swift).
+    @Published var space: J? = nil
+    @Published var spaceBusy = false
+    @Published var spaceProblem: String? = nil
+    func loadSpace() {
+        if spaceBusy { return }
+        spaceBusy = true
+        capture(["space", "--json"]) { [weak self] code, out in
+            guard let self else { return }
+            self.spaceBusy = false
+            if code == 0, let d = out.data(using: .utf8), let v = try? JSONSerialization.jsonObject(with: d) { self.space = J(v); self.spaceProblem = nil }
+            else if self.space == nil { self.spaceProblem = "This couldn’t be measured now: \(Feed.plainError(out))" }
+        }
+    }
     func loadDevices() { capture(["devices", "status", "--json"]) { [weak self] code, out in
         if code == 0, let d = out.data(using: .utf8), let v = try? JSONSerialization.jsonObject(with: d) { self?.devices = J(v) } } }
 
@@ -318,6 +348,7 @@ final class Feed: ObservableObject {
                 self?.loadSettings()
                 if id.hasPrefix("perm-") || id.hasPrefix("scan-") { self?.loadDevices() }
                 if id.hasPrefix("model-") || id.hasPrefix("ollama-") { self?.loadModels() }
+                if id.hasPrefix("space-") || id.hasSuffix("storage") { self?.loadSpace() }
             }
         }
         do { try p.run() } catch { jobs[id] = Job(running: false, out: "Couldn't start the node: \(error.localizedDescription)", ok: false) }
@@ -367,11 +398,12 @@ enum Fresh {
 enum SetupWindow {
     /// The file the rule's installer leaves, so it comes back after a restart.
     static var firewallThere: Bool { FileManager.default.fileExists(atPath: "/Library/LaunchDaemons/com.cloudpavilion.pf.plist") }
-    static func open() {
+    /// `add`: to join another pavilion beside the ones this Mac works for.
+    static func open(add: Bool = false) {
         guard let bin = Feed.nodeBinary() else { return }
         let c = NSWorkspace.OpenConfiguration()
         c.createsNewApplicationInstance = true
-        c.arguments = ["setup", "window"]
+        c.arguments = ["setup", "window"] + (add ? ["--add"] : [])
         NSWorkspace.shared.openApplication(at: bin.resolvingSymlinksInPath().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent(), configuration: c)
     }
 }
@@ -639,14 +671,16 @@ func openAccounts() {
 
 /// The window's pages: all about this Mac. A member's own things (tasks, projects, their Steward) are on the web.
 enum Page: String, CaseIterable, Identifiable {
-    case overview = "Overview", access = "Who may use it", work = "Work", vms = "VMs", devices = "Devices", models = "Models", health = "Health", accounts = "AI accounts", limits = "Limits", settings = "Settings"
+    case overview = "Overview", pavilions = "Pavilions", access = "Who may use it", work = "Work", vms = "VMs", storage = "Storage", devices = "Devices", models = "Models", health = "Health", accounts = "AI accounts", limits = "Limits", settings = "Settings"
     var id: String { rawValue }
     var symbol: String {
         switch self {
         case .overview: return "square.grid.2x2"
+        case .pavilions: return "building.columns"
         case .access: return "person.2"
         case .work: return "list.bullet"
         case .vms: return "shippingbox"
+        case .storage: return "internaldrive"
         case .devices: return "dot.radiowaves.left.and.right"
         case .models: return "cpu"
         case .health: return "waveform.path.ecg"
@@ -657,9 +691,51 @@ enum Page: String, CaseIterable, Identifiable {
     }
 }
 
+/// One pavilion this Mac works for, as `pavilion-node status --json` lists it (node/src/pavilions.rs).
+struct Pavilion: Identifiable {
+    let id: String, name: String, host: String, state: String, why: String?
+    /// The one this Mac joined first: it uses the Mac as its limits say, and the node's own settings are with it.
+    let first: Bool
+    /// Paused by itself; "Pause all work" is another thing.
+    let paused: Bool
+    let running: Int, waiting: Int
+    let shares: [String: Bool]
+    /// What a second pavilion may use only when the person here says so: the node's word, its title, what it means.
+    static let mayUse: [(word: String, title: String, about: String)] = [
+        ("plans", "Your AI plans", "Your Claude and Codex sign-ins. Its work counts against your plan."),
+        ("devices", "Devices", "Cameras, lights and the other devices your limits allow."),
+        ("network", "Your home network", "The addresses on it your limits allow."),
+    ]
+    static func all(_ s: J?) -> [Pavilion] {
+        (s?["pavilions"].arr ?? []).compactMap { p in
+            guard let id = p["id"].str else { return nil }
+            return Pavilion(id: id, name: p["label"].str ?? p["name"].str ?? "Pavilion", host: p["host"].str ?? "", state: p["state"].str ?? "", why: p["why"].str, first: p["first"].bool,
+                            paused: p["paused"].bool, running: p["running"].int ?? 0, waiting: p["waiting"].int ?? 0,
+                            shares: Dictionary(uniqueKeysWithValues: mayUse.map { ($0.word, p["shares"][$0.word].bool) }))
+        }
+    }
+    var words: String {
+        switch state {
+        case "connected": return "Connected"
+        case "paused": return "Paused"
+        case "removed": return "It removed this Mac"
+        case "stopped": return "Not running"
+        default: return "Connecting…"
+        }
+    }
+    var work: String? {
+        let w = [running > 0 ? "\(running) running" : nil, waiting > 0 ? "\(waiting) waiting" : nil].compactMap { $0 }
+        return w.isEmpty ? nil : w.joined(separator: ", ")
+    }
+    var tone: Tone { switch state { case "connected": return .ok; case "paused", "connecting": return .warn; case "removed": return .bad; default: return .off } }
+    var web: URL? { webAt(host) }
+    static let leaveBody = "Its work here stops, and this Mac's key, sandboxes and files for it are deleted. Your other pavilions go on. To come back, join it again with a new code."
+}
+
 /// The pavilion's web console, where a member's own things are: the Gate's address (it serves the console).
-func webURL(_ s: J?) -> URL? {
-    guard let host = s?["gate"]["host"].str, !host.isEmpty,
+func webURL(_ s: J?) -> URL? { webAt(s?["gate"]["host"].str) ?? Pavilion.all(s).lazy.compactMap(\.web).first }
+func webAt(_ host: String?) -> URL? {
+    guard let host, !host.isEmpty,
           host.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) || $0 == "." || $0 == "-" || $0 == ":" }) else { return nil }
     return URL(string: "https://\(host)/")
 }
@@ -796,6 +872,77 @@ struct JobOutput: View {
     }
 }
 
+/// The pavilions this Mac works for: each one's state, its pause, and what it may use here. They never see each other;
+/// they take turns for this Mac's room.
+struct PavilionsPage: View {
+    let s: J
+    let feed: Feed?
+    var body: some View {
+        let all = Pavilion.all(s), pausedAll = s["node"]["paused"].bool, screen = s["ceiling"]["screen"]
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .firstTextBaseline) {
+                SectionTitle(title: "Pavilions", detail: all.count > 1 ? "they take turns, and never see each other" : nil)
+                if !all.isEmpty { Button("Add a pavilion…") { SetupWindow.open(add: true) }.controlSize(.small) }
+            }
+            if s["pavilions"].isNil {
+                Text("The node running now is older and doesn't say. Restart it to see them.").font(.system(size: 12)).foregroundStyle(.secondary).padding(.vertical, 8)
+            } else if all.isEmpty {
+                // The button to join is in the header above.
+                Text("The pavilions this Mac works for show here.").font(.system(size: 12)).foregroundStyle(.secondary).padding(.vertical, 8)
+            }
+            ForEach(all) { p in one(p, all.count, pausedAll); Hairline() }
+            if !all.isEmpty, screen["watch"].bool, let who = screen["who"].str {
+                let choice = Choice(options: ScreenWho.all.map { ($0.word, $0.title) }, value: Binding(get: { who }, set: { if $0 != who { feed?.setScreen($0) } }), enabled: feed?.pausing != true)
+                let title = Text("Who can see this screen").font(.system(size: 13, weight: .semibold)).fixedSize()
+                VStack(alignment: .leading, spacing: 4) {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) { title; Spacer(minLength: 8); choice }
+                        VStack(alignment: .leading, spacing: 4) { title; choice }
+                    }
+                    Text(ScreenWho.all.first { $0.word == who }?.about ?? "Nobody").font(.system(size: 12)).foregroundStyle(.secondary)
+                    Text(all.count > 1 ? "One answer for this Mac: it holds for every pavilion." : "Only this Mac's screen, mouse and keyboard. Work goes on.")
+                        .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.vertical, 12)
+                if let said = feed?.said { Text(said).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).padding(.bottom, 4) }
+            }
+        }
+    }
+    @ViewBuilder func one(_ p: Pavilion, _ count: Int, _ pausedAll: Bool) -> some View {
+        let id = "pavilion-\(p.id)", job = feed?.jobs[id], busy = job?.running == true
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(p.name).font(.system(size: 13, weight: .semibold)).lineLimit(1).truncationMode(.middle)
+                Spacer(minLength: 8)
+                if let u = p.web { Button("Open ↗") { NSWorkspace.shared.open(u) }.buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(.secondary).accessibilityLabel("Open \(p.name) on the web") }
+                if p.state != "removed" {
+                    Button(p.paused ? "Resume" : "Pause") { feed?.run(id, [p.paused ? "resume" : "pause", "--pavilion", p.id]) }
+                        .controlSize(.small).disabled(busy || (pausedAll && !p.paused))
+                        .help(pausedAll && !p.paused ? "All work on this Mac is paused already." : p.paused ? "It may use this Mac again." : "Its work here stops, and it gets no more until you resume.")
+                        .accessibilityLabel("\(p.paused ? "Resume" : "Pause") \(p.name)")
+                }
+                Button("Leave…") { if confirm("Leave \(p.name)?", Pavilion.leaveBody, "Leave") { feed?.run(id, ["leave", p.id, "--yes"]) } }
+                    .controlSize(.small).disabled(busy).accessibilityLabel("Leave \(p.name)")
+            }
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Circle().fill(p.tone.color).frame(width: 7, height: 7)
+                Text([p.words, p.work, p.host].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")).font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            if let why = p.why, p.state != "paused" { Text(why.prefix(1).uppercased() + why.dropFirst()).font(.system(size: 11)).foregroundStyle(p.state == "removed" ? Tone.bad.color : .secondary).fixedSize(horizontal: false, vertical: true) }
+            if p.first && count > 1 { Text("Your first one here: it uses this Mac as its limits say.").font(.system(size: 11)).foregroundStyle(.secondary) }
+            if !p.first && p.state != "removed" {
+                Text("It may use").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary).padding(.top, 6)
+                ForEach(Pavilion.mayUse, id: \.word) { u in
+                    Check(title: u.title, detail: u.about, on: Binding(get: { p.shares[u.word] == true }, set: { feed?.run(id, ["pavilions", $0 ? "allow" : "deny", p.id, u.word]) }), enabled: !busy)
+                }
+            }
+            // What went wrong; a change that worked shows in the lines above.
+            if let job, job.ok != true { JobOutput(job: job) }
+        }
+        .padding(.vertical, 12)
+    }
+}
+
 /// Settings this Mac's person can change without an administrator. Each control runs one of the node's commands.
 struct SettingsPage: View {
     let s: J
@@ -843,11 +990,8 @@ struct SettingsPage: View {
                 let vs = st["vm_storage"]
                 Setting(title: "VM storage", state: "\(vs["path"].str ?? "—") · \(Fmt.mib(vs["free_mib"].num)) free of \(Fmt.mib(vs["total_mib"].num))\(vs["missing"].bool ? " · not mounted" : "")",
                         tone: vs["missing"].bool ? .bad : nil,
-                        detail: "Where VM images and disks live: an APFS drive, best encrypted. Moving works only while nothing runs in a VM.",
-                        job: job("storage")) {
-                    Button("Move…") {
-                        if let f = pickFolder("Use for VMs"), confirm("Keep VMs in \(f)?", "Apple's container service restarts there and gets its images again. If any VM is running, nothing is moved.", "Move") { run("storage", ["storage", f]) }
-                    }.controlSize(.small).disabled(busy("storage"))
+                        detail: "Where VM images and disks live. Storage shows what fills it, and how to free it, move it or get more.") {
+                    Button("Open Storage") { choose?(.storage) }.controlSize(.small)
                 }
                 Hairline()
                 if let feed, feed.terminal != .unknown { command(feed); Hairline() }
@@ -1472,7 +1616,7 @@ struct DevicesPage: View {
                             Text(st).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
                             Spacer(minLength: 8)
                             if let ask = p.ask, st == "not asked yet" {
-                                Button("Ask…") { if confirm("Let macOS ask about \(p.title.lowercased())?", p.what, "Ask") { run("perm-\(p.key)", ask) } }.controlSize(.small).disabled(busy("perm-\(p.key)"))
+                                Button("Ask…") { if ask[1] == "test" /* the node asks in a window of its own */ || confirm("Let macOS ask about \(p.title.lowercased())?", p.what, "Ask") { run("perm-\(p.key)", ask) } }.controlSize(.small).disabled(busy("perm-\(p.key)"))
                             }
                             Button("Open Settings") { openPrivacy(p.pane) }.controlSize(.small)
                         }
@@ -1773,6 +1917,7 @@ struct StatusView: View {
             if let s {
                 switch page {
                 case .overview: overview(s)
+                case .pavilions: PavilionsPage(s: s, feed: feed)
                 case .access: access(s)
                 case .work: work(s)
                 case .vms: vms(s)
@@ -1780,6 +1925,7 @@ struct StatusView: View {
                 case .accounts: accounts(s)
                 case .devices: DevicesPage(s: s, feed: feed, choose: choose)
                 case .models: ModelsPage(feed: feed, live: live)
+                case .storage: StoragePage(feed: feed, live: live)
                 case .limits: LimitsPage(s: s, feed: feed, live: live)
                 case .settings: SettingsPage(s: s, feed: feed, live: live, choose: choose)
                 }
@@ -1909,14 +2055,24 @@ struct StatusView: View {
                     if let why = s?["guard"]["why"].str { Text(why).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(3).fixedSize(horizontal: false, vertical: true) }
                 }
             }
-            HStack(alignment: .top, spacing: 8) {
+            let several = Pavilion.all(s)
+            if several.count > 1 {
+                let up = several.filter { $0.state == "connected" }.count, off = several.filter { $0.state == "connecting" || $0.state == "removed" }
+                HStack(alignment: .top, spacing: 8) {
+                    Circle().fill(!off.isEmpty ? Tone.bad.color : up > 0 ? Tone.ok.color : Tone.off.color).frame(width: 9, height: 9).padding(.top, 3)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("\(up) of \(several.count) pavilions connected").font(.system(size: 13, weight: .medium))
+                        Text(several.map { "\($0.name): \($0.words.prefix(1).lowercased() + $0.words.dropFirst())" }.joined(separator: " · ")).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            } else { HStack(alignment: .top, spacing: 8) {
                 Circle().fill(gate.isNil ? Tone.off.color : gate["connected"].bool ? Tone.ok.color : Tone.bad.color).frame(width: 9, height: 9).padding(.top, 3)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(gate.isNil ? "Gate —" : gate["connected"].bool ? "Gate connected" : "Gate offline").font(.system(size: 13, weight: .medium))
                     let detail = gate.isNil ? "" : gate["connected"].bool ? "\(gate["host"].str ?? "") since \(Fmt.time(gate["since"].str))" : (gate["error"].str ?? "")
                     if !detail.isEmpty { Text(detail).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(2).fixedSize(horizontal: false, vertical: true) }
                 }
-            }
+            } }
             // An older node that runs but doesn't share its work says so; "not running" and "not joined" are said above.
             if running, let note = node["live_note"].str { Text(note).font(.system(size: 12)).foregroundStyle(Tone.warn.color).fixedSize(horizontal: false, vertical: true) }
         }
@@ -2092,6 +2248,7 @@ struct StatusView: View {
                     HStack(spacing: 12) {
                         Text("CPU \(Fmt.pct(vm["cpu_pct"].num))\(vm["cpus"].int.map { " of \($0)" } ?? "")")
                         Text("Mem \(Fmt.mib(used)) / \(Fmt.mib(limit))")
+                        if let p = vm["pavilion"].str { Text(p).lineLimit(1).truncationMode(.middle) }
                         Spacer()
                     }
                     .font(.system(size: 11).monospacedDigit()).foregroundStyle(.secondary).padding(.leading, 15)
@@ -2127,7 +2284,7 @@ struct StatusView: View {
         let tone: Tone = ["running", "done"].contains(st) ? .ok : st == "waiting" || st == "requeued" ? .warn : ["failed", "refused"].contains(st) ? .bad : .off
         let open = st == "running" || st == "waiting"
         let when = open ? "\(Fmt.time(x["started"].str)) · \(Fmt.dur(x["seconds"].int))" : "\(Fmt.time(x["ended"].str)) · \(Fmt.dur(x["seconds"].int))"
-        let detail = [x["what"].str, x["note"].str].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+        let detail = [x["pavilion"].str, x["what"].str, x["note"].str].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
         return VStack(alignment: .leading, spacing: 2) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Circle().fill(tone.color).frame(width: 7, height: 7)
@@ -2175,6 +2332,10 @@ struct Summary {
     var pausedHere: Bool? = nil
     /// Pause here means nothing to the running node (NodeAction.deaf).
     var deaf = false
+    /// The pavilions this Mac works for; empty with an older node.
+    var pavilions: [Pavilion] = []
+    /// Who can see this Mac's own screen, as the person here chose; nil when its limits have it off, or the node is older: no choice then.
+    var screenWho: String? = nil
     var symbol = "circle.dashed"
     var vms = 0
     var web: URL? = nil
@@ -2188,15 +2349,19 @@ struct Summary {
         guard let s else { if let problem { state = problem }; return }
         let node = s["node"], level = s["guard"]["level"].str, gate = s["gate"]
         machine = Summary.clip(node["name"].str ?? "This Mac")
+        pavilions = Pavilion.all(s)
         web = webURL(s)
         (main, beside) = NodeAction.choose(node)
         last = Hist.point(s)
         cores = s["host"]["cpu"]["cores"].int
-        let gateWord = gate.isNil ? nil : gate["connected"].bool ? "Gate connected" : "Gate offline"
+        let up = pavilions.filter { $0.state == "connected" }.count
+        let gateWord = pavilions.count > 1 ? "\(up) of \(pavilions.count) pavilions connected" : gate.isNil ? nil : gate["connected"].bool ? "Gate connected" : "Gate offline"
         state = main == nil ? "Not joined to a pavilion"
             : node["paused"].bool ? "All work paused"
             : !node["running"].bool ? "The node isn't running"
             : ["Running", level.map { "guard \($0)" }, gateWord].compactMap { $0 }.joined(separator: " · ")
+        let screen = s["ceiling"]["screen"]
+        if screen["watch"].bool, !NodeAction.deaf(node) { screenWho = screen["who"].str }
         let a = s["access"], l = a["list"], here = a["paused_here"]
         if !a.isNil {
             pausedHere = !here.isNil
@@ -2346,6 +2511,23 @@ final class StatusMenu: NSObject, NSMenuDelegate {
             header("Who may use it")
             summary.access.forEach(info)
         }
+        if !summary.pavilions.isEmpty {
+            menu.addItem(.separator())
+            header(summary.pavilions.count > 1 ? "Pavilions" : "Pavilion")
+            for p in summary.pavilions {
+                let i = NSMenuItem(title: Summary.clip(p.name, 40), action: nil, keyEquivalent: "")
+                let line = Summary.clip([p.words, p.work].compactMap { $0 }.joined(separator: " · "))
+                if #available(macOS 14.4, *) { i.subtitle = line } else { i.title += " · \(line)" }
+                let sub = NSMenu(); sub.autoenablesItems = false
+                func one(_ t: String, _ a: Selector, _ on: Bool = true) { let o = NSMenuItem(title: t, action: a, keyEquivalent: ""); o.target = self; o.representedObject = p.id; o.isEnabled = on; sub.addItem(o) }
+                if p.state != "removed" { one(p.paused ? "Resume" : "Pause", #selector(pausePavilion(_:)), p.paused || summary.main != .resume) }
+                if p.web != nil { one("Open on the web ↗", #selector(openPavilion(_:))) }
+                one("Pavilions…", #selector(openPavilions))
+                i.submenu = sub
+                menu.addItem(i)
+            }
+            act("Add a pavilion…", #selector(addPavilion))
+        }
         menu.addItem(.separator())
         header("Now")
         summary.now.forEach(info)
@@ -2360,7 +2542,22 @@ final class StatusMenu: NSObject, NSMenuDelegate {
             if #available(macOS 14.4, *) { i.subtitle = summary.deaf ? "The running node is older: restart it first" : p ? "No new Steward turns or agent jobs" : "Stops new Steward turns and agent jobs" }
             menu.addItem(i)
         }
-        if summary.pausedHere == nil && summary.main != nil { menu.addItem(.separator()) }
+        if let who = summary.screenWho {
+            if summary.pausedHere == nil { menu.addItem(.separator()) }
+            let i = NSMenuItem(title: "Who can see this screen", action: nil, keyEquivalent: "")
+            i.toolTip = "Only this Mac's screen, mouse and keyboard. Work goes on."
+            if #available(macOS 14.4, *) { i.subtitle = ScreenWho.all.first { $0.word == who }?.title ?? "Nobody" }
+            let sub = NSMenu(); sub.autoenablesItems = false
+            for w in ScreenWho.all {
+                let o = NSMenuItem(title: w.title, action: #selector(pickScreen(_:)), keyEquivalent: "")
+                o.target = self; o.representedObject = w.word; o.state = w.word == who ? .on : .off; o.isEnabled = !pausing
+                if #available(macOS 14.4, *) { o.subtitle = w.about }
+                sub.addItem(o)
+            }
+            i.submenu = sub
+            menu.addItem(i)
+        }
+        if summary.pausedHere == nil && summary.screenWho == nil && summary.main != nil { menu.addItem(.separator()) }
         if let b = busy { info(b.busy) }
         else {
             for a in [summary.main, summary.beside].compactMap({ $0 }) {
@@ -2373,11 +2570,21 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         if let error { info(Summary.clip(error, 80)) }
         menu.addItem(.separator())
         act("Open Pavilion Monitor…", #selector(openWindow), "o")
-        if summary.web != nil { act("Your pavilion on the web ↗", #selector(openWeb)) }
+        if summary.web != nil && summary.pavilions.isEmpty { act("Your pavilion on the web ↗", #selector(openWeb)) }
         act("Quit Pavilion Monitor", #selector(quit), "q")
     }
 
     @objc func togglePause() { if let p = summary.pausedHere { pause?(!p) } }
+    /// Pauses or resumes one pavilion; the window's page about them.
+    var pausePavilion: ((Pavilion) -> Void)?
+    var showPavilions: (() -> Void)?
+    private func pavilion(_ i: NSMenuItem) -> Pavilion? { summary.pavilions.first { $0.id == i.representedObject as? String } }
+    @objc func pausePavilion(_ i: NSMenuItem) { if let p = pavilion(i) { pausePavilion?(p) } }
+    @objc func openPavilion(_ i: NSMenuItem) { if let u = pavilion(i)?.web { NSWorkspace.shared.open(u) } }
+    @objc func openPavilions() { showPavilions?() }
+    @objc func addPavilion() { SetupWindow.open(add: true) }
+    var screen: ((String) -> Void)?
+    @objc func pickScreen(_ i: NSMenuItem) { if let w = i.representedObject as? String, w != summary.screenWho { screen?(w) } }
     var act: ((NodeAction) -> Void)?
     @objc func nodeAction(_ i: NSMenuItem) { if let a = (i.representedObject as? String).flatMap(NodeAction.init(rawValue:)) { act?(a) } }
     @objc func openWindow() { open?() }
@@ -2427,6 +2634,7 @@ struct MonitorWindow: View {
             Shell(s: feed.status, problem: feed.problem, width: g.size.width, page: page, hist: feed.hist, choose: { page = $0; if $0 == .settings || $0 == .limits { feed.loadSettings() }; if $0 == .devices { feed.loadDevices() }; if $0 == .models { feed.loadModels() } },
                   pauseHere: feed.setPausedHere, said: feed.said, pausing: feed.pausing, busy: feed.busy, actionError: feed.actionError, act: feed.perform, feed: feed)
         }
+        .onReceive(feed.$goTo) { p in if let p { page = p; DispatchQueue.main.async { feed.goTo = nil } } }
         .frame(minWidth: 360, idealWidth: 960, minHeight: 460, idealHeight: 720)
         .background(Color(nsColor: .windowBackgroundColor))
     }
@@ -2447,6 +2655,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.mainMenu = mainMenu()
         let bar = StatusMenu()
         bar.pause = { [weak self] on in self?.feed.setPausedHere(on) }
+        bar.screen = { [weak self] who in self?.feed.setScreen(who) }
+        bar.pausePavilion = { [weak self] p in self?.feed.run("pavilion-\(p.id)", [p.paused ? "resume" : "pause", "--pavilion", p.id]) }
+        bar.showPavilions = { [weak self] in self?.feed.goTo = .pavilions; self?.showWindow() }
         bar.open = { [weak self] in self?.showWindow() }
         bar.act = { [weak self] a in self?.feed.perform(a) }
         self.bar = bar
@@ -2559,6 +2770,8 @@ enum Snapshot {
         let feed = Feed()
         if page == .devices, let f = arg("--devices"), let d = FileManager.default.contents(atPath: f) { feed.devices = (try? JSONSerialization.jsonObject(with: d)).map(J.init) }
         if page == .models, let f = arg("--models"), let d = FileManager.default.contents(atPath: f) { feed.models = (try? JSONSerialization.jsonObject(with: d)).map(J.init) }
+        if page == .storage { StoragePage.start = (Set((arg("--open") ?? "").split(separator: ",").map(String.init)), Set((arg("--tick") ?? "").split(separator: ",").map(String.init))) }
+        if page == .storage, let f = arg("--space"), let d = FileManager.default.contents(atPath: f) { feed.space = (try? JSONSerialization.jsonObject(with: d)).map(J.init) }
         if page == .settings || page == .limits {
             if let f = arg("--settings"), let d = FileManager.default.contents(atPath: f) { feed.settings = (try? JSONSerialization.jsonObject(with: d)).map(J.init) }
             else if let bin = Feed.nodeBinary() {

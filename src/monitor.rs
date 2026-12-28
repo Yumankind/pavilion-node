@@ -187,7 +187,7 @@ static HIST: Mutex<Option<History>> = Mutex::new(None);
 /// One sample: CPU and network as rates since the last one, memory and the VM drive from the guard's sample, the VMs.
 async fn sample_history(last: &mut Option<(u64, Option<(u64, u64)>, Option<(u64, u64)>)>) {
     let (cpu, net, now) = (cpu_ticks(), net_bytes(), now_ms());
-    let (vms, _) = vms().await;
+    let (vms, _) = vms(crate::state::first()).await;
     let s = guard::sample();
     let (cpu_pct, rx, tx) = match last.take() {
         Some((at, pc, pn)) => {
@@ -404,7 +404,10 @@ pub struct Vm {
 /// What a sandbox is, from its name and its `pavilion.job` label (sandbox.rs, roles.rs, media/vm.rs, media/warmvm.rs).
 pub fn classify(name: &str, job_label: Option<&str>) -> Option<(&'static str, String)> {
     let rest = name.strip_prefix("pav-")?;
+    // Another pavilion's box carries its folder's tag (state::box_tag): `pav-x1a2b3c4d-role-…`, `pav-wx1a2b3c4d-…`.
     let label = job_label.unwrap_or("");
+    let untagged = tag_of(name).and_then(|t| rest.strip_prefix(&format!("{t}-")));
+    let rest = untagged.unwrap_or(rest);
     Some(if let Some(r) = rest.strip_prefix("role-") { ("role", r.to_string()) }
     else if rest.starts_with("media-warm-") { ("talk", "Talk mode".to_string()) }
     else if let Some(j) = label.strip_prefix("media-") { ("media", j.to_string()) }
@@ -415,6 +418,14 @@ pub fn classify(name: &str, job_label: Option<&str>) -> Option<(&'static str, St
     else if rest.starts_with('w') && !rest.starts_with("w-") && label.is_empty() { ("warm", String::new()) }
     else if !label.is_empty() { ("job", label.to_string()) }
     else { ("other", rest.to_string()) })
+}
+
+/// The tag in a sandbox's name when it is another pavilion's than the first one's.
+pub fn tag_of(name: &str) -> Option<&str> {
+    let r = name.strip_prefix("pav-")?;
+    let r = r.strip_prefix('w').unwrap_or(r);
+    let (t, _) = r.split_once('-')?;
+    (t.len() == 9 && t.starts_with('x') && t[1..].bytes().all(|b| b.is_ascii_hexdigit())).then_some(t)
 }
 
 /// Apple container: `container list --all --format json`.
@@ -472,8 +483,18 @@ pub fn apply_podman_stats(vms: &mut [Vm], v: &Value) {
     }
 }
 
-/// The node's VMs now, from its runtime (read only: `list` and `stats`, never anything that changes one).
-async fn vms() -> (Vec<Vm>, String) {
+/// Another pavilion's sandboxes on this computer are in its own list (pavilions.rs), never in this one's.
+fn mine(list: Value) -> Value { without(list, &crate::pavilions::other_nodes()) }
+fn without(mut list: Value, others: &[String]) -> Value {
+    if let Some(a) = list.as_array_mut().filter(|_| !others.is_empty()) {
+        a.retain(|c| { let l = if c["configuration"].is_object() { &c["configuration"]["labels"] } else { &c["Labels"] }; !l["pavilion.node"].as_str().is_some_and(|n| others.iter().any(|o| o == n)) });
+    }
+    list
+}
+/// The node's VMs now, from its runtime (read only: `list` and `stats`, never anything that changes one). `all`: every
+/// pavilion's, only for the person at this computer.
+async fn vms(all: bool) -> (Vec<Vm>, String) {
+    let mine = |l: Value| if all { l } else { mine(l) };
     use crate::sandbox::{detect, runtime_command, Runtime};
     let rt = match detect() { Ok(rt) => rt, Err(e) => return (vec![], e.to_string()) };
     let run = |args: &'static [&'static str]| {
@@ -487,13 +508,13 @@ async fn vms() -> (Vec<Vm>, String) {
     match rt {
         Runtime::Apple => {
             let Some(list) = run(&["list", "--all", "--format", "json"]).await else { return (vec![], "Apple container isn't answering (container system start)".into()) };
-            let mut v = parse_apple_list(&list);
+            let mut v = parse_apple_list(&mine(list));
             if v.iter().any(|m| m.state == "running") { if let Some(s) = run(&["stats", "--no-stream", "--format", "json"]).await { apply_apple_stats(&mut v, &s); } }
             (v, rt.describe())
         }
         Runtime::Podman { .. } => {
             let Some(list) = run(&["ps", "--all", "--format", "json"]).await else { return (vec![], "Podman isn't answering".into()) };
-            let mut v = parse_podman_list(&list);
+            let mut v = parse_podman_list(&mine(list));
             if v.iter().any(|m| m.state == "running") { if let Some(s) = run(&["stats", "--no-stream", "--format", "json"]).await { apply_podman_stats(&mut v, &s); } }
             (v, rt.describe())
         }
@@ -510,6 +531,8 @@ fn rate(now: u64, then: u64, ms: u64) -> Option<u64> { (ms > 0 && now >= then).t
 
 /// The live part `run` wrote, if it is fresh and written by the run that holds this computer's lock.
 pub(crate) fn read_live(holder: Option<u32>) -> Option<Value> { read_live_from(&live_file(), holder) }
+/// Another pavilion's on this computer (pavilions.rs).
+pub(crate) fn read_live_in(d: &std::path::Path, holder: Option<u32>) -> Option<Value> { read_live_from(&d.join("live.json"), holder) }
 fn read_live_from(path: &std::path::Path, holder: Option<u32>) -> Option<Value> {
     let v: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
     let fresh = now_ms().saturating_sub(v["at_ms"].as_u64()?) < STALE_MS;
@@ -527,7 +550,7 @@ fn drives(s: &guard::Sample, l: &guard::Limits) -> Vec<Value> {
     let mut uses: Vec<(String, &'static str)> = vec![(s.storage.clone(), "VM storage")];
     if cfg!(target_os = "macos") { uses.push(("/System/Volumes/Data".into(), "boot")); }
     if let Some(m) = crate::state::config()["model_storage"].as_str() { uses.push((m.into(), "models")); }
-    uses.push((crate::state::dir().to_string_lossy().to_string(), "node data"));
+    uses.push((crate::state::root().to_string_lossy().to_string(), "node data"));
     let mut out: Vec<(String, Vec<&str>, u64, u64)> = vec![];
     for (path, what) in uses {
         let (free, total) = crate::platform::disk(std::path::Path::new(&path));
@@ -558,7 +581,17 @@ fn ceiling() -> Value {
     let (screen, screen_problem) = crate::ceiling::load_screen();
     json!({ "file": crate::ceiling::path().display().to_string(), "present": crate::ceiling::path().exists(), "jobs": jobs,
         "devices": c.devices.capabilities.iter().collect::<Vec<_>>(), "devices_problem": c.problem,
-        "screen": { "watch": screen.watch, "control": screen.control, "without_asking": screen.without_asking, "problem": screen_problem } })
+        "screen": { "watch": screen.watch, "control": screen.control, "without_asking": screen.without_asking, "who": crate::screen_here::who().word(), "problem": screen_problem } })
+}
+
+/// One list of work for the person at this computer, each row saying whose it is. `lives` is empty with one pavilion.
+fn all_work(lives: &[crate::pavilions::Live]) -> Value {
+    let one = |k: &str| {
+        let mut rows: Vec<Value> = lives.iter().flat_map(|o| o.live["work"][k].as_array().cloned().unwrap_or_default().into_iter().map(|mut r| { r["pavilion"] = json!(o.label); r })).collect();
+        rows.sort_by_key(|r| std::cmp::Reverse(r[if k == "recent" { "ended" } else { "started" }].as_str().unwrap_or_default().to_string()));
+        rows
+    };
+    json!({ "running": one("running"), "waiting": one("waiting"), "recent": one("recent") })
 }
 
 /// Everything the monitor shows, now. `prev` carries the last reading, for rates; the first reading waits 0.3 s to
@@ -566,9 +599,13 @@ fn ceiling() -> Value {
 pub async fn collect(prev: &mut Prev) -> Value {
     let t0 = now_ms();
     if prev.at_ms == 0 { prev.cpu = cpu_ticks(); prev.net = net_bytes(); prev.at_ms = t0; tokio::time::sleep(Duration::from_millis(300)).await; }
-    let (vms, runtime) = vms().await;
+    let several = if crate::state::first() { crate::pavilions::lives() } else { vec![] };
+    let (vms, runtime) = vms(crate::state::first()).await;
     let now = now_ms();
-    let live_boxes = read_live(crate::state::run_holder()).map(|v| v["boxes"].clone());
+    let mut live_boxes = read_live(crate::state::run_holder()).map(|v| v["boxes"].clone());
+    for o in several.iter().filter(|o| !o.tag.is_empty()) {
+        if let Some(b) = o.live["boxes"].as_object() { let to = live_boxes.get_or_insert_with(|| json!({})); if let Some(to) = to.as_object_mut() { to.extend(b.clone()); } }
+    }
     let ms = now.saturating_sub(prev.at_ms);
 
     let (cpu, net) = (cpu_ticks(), net_bytes());
@@ -582,7 +619,8 @@ pub async fn collect(prev: &mut Prev) -> Value {
         if let (Some(u), Some(pu)) = (v.cpu_usec, prev.vm_cpu.get(&v.name)) { if ms > 0 && u >= *pu { v.cpu_pct = Some(((u - pu) as f64 / ms as f64).round() / 10.0); } }
         if let Some(u) = v.cpu_usec { prev.vm_cpu.insert(v.name.clone(), u); }
         let who = live_boxes.as_ref().and_then(|b| b[&v.name].as_str().map(String::from));
-        json!({ "name": v.name, "kind": v.kind, "serves": v.serves, "who": who, "state": v.state, "started": v.started_ms.map(iso),
+        let of = tag_of(&v.name).unwrap_or_default();
+        json!({ "name": v.name, "kind": v.kind, "serves": v.serves, "who": who, "pavilion": several.iter().find(|o| o.tag == of).map(|o| o.label.clone()), "state": v.state, "started": v.started_ms.map(iso),
             "uptime_s": v.started_ms.map(|s| now.saturating_sub(s) / 1000), "cpus": v.cpus, "cpu_pct": v.cpu_pct,
             "memory_limit_mib": v.memory_limit_mib, "memory_used_mib": v.memory_used_mib })
     }).collect();
@@ -592,7 +630,7 @@ pub async fn collect(prev: &mut Prev) -> Value {
     let l = guard::Limits::configured(&s);
     let holder = crate::state::run_holder();
     let live = read_live(holder);
-    let (level, why) = guard::level(&s, &l, live.as_ref().and_then(|v| v["guard"]["swap_growth_mib_per_min"].as_f64()).unwrap_or(0.0));
+    let (level, why) = guard::judge(&s, &l, live.as_ref().and_then(|v| v["guard"]["swap_growth_mib_per_min"].as_f64()).unwrap_or(0.0), false);
     let joined = crate::state::load().ok();
     let node_usage = holder.and_then(proc_usage);
     let state = |k: &str| live.as_ref().map(|v| v[k].clone()).unwrap_or(Value::Null);
@@ -603,7 +641,7 @@ pub async fn collect(prev: &mut Prev) -> Value {
         "node": {
             "version": env!("CARGO_PKG_VERSION"),
             "running": holder.is_some() || (cfg!(windows) && live.is_some()),
-            "joined": joined.is_some(),
+            "joined": joined.is_some() || crate::pavilions::any_joined(),
             "pid": holder,
             "since": state("since"),
             "live": live.is_some(),
@@ -611,7 +649,7 @@ pub async fn collect(prev: &mut Prev) -> Value {
             "run_version": state("version"),
             // The running node is from before this program: what this one writes for it (Pause here) it may not know.
             "run_older": run_older_from(holder.is_some(), live.as_ref()),
-            "paused": crate::state::paused(),
+            "paused": crate::state::pause_file().exists(), // everything; each pavilion's own is in `pavilions`
             "cpu_pct": node_usage.map(|u| u.0),
             "memory_mib": node_usage.map(|u| u.1),
             "name": joined.as_ref().map(|s| s.name.clone()),
@@ -619,6 +657,8 @@ pub async fn collect(prev: &mut Prev) -> Value {
             "pavilion": joined.as_ref().map(|s| s.pavilion.clone()),
         },
         "gate": state("gate"),
+        // Each pavilion this computer works for, for the person at it only: this is never sent anywhere (pavilions.rs).
+        "pavilions": if crate::state::first() { json!(crate::pavilions::view()) } else { Value::Null },
         "guard": { "level": live.as_ref().and_then(|v| v["guard"]["level"].as_str().map(String::from)).unwrap_or_else(|| format!("{level:?}").to_lowercase()),
             "why": live.as_ref().and_then(|v| v["guard"]["why"].as_str().map(String::from)).unwrap_or(why) },
         "host": {
@@ -630,7 +670,7 @@ pub async fn collect(prev: &mut Prev) -> Value {
         },
         "runtime": runtime,
         "vms": vms,
-        "work": live.as_ref().map(|v| v["work"].clone()).unwrap_or(json!({ "running": [], "waiting": [], "recent": [] })),
+        "work": if several.is_empty() { live.as_ref().map(|v| v["work"].clone()).unwrap_or(json!({ "running": [], "waiting": [], "recent": [] })) } else { all_work(&several) },
         "streams": state("streams"),
         "model_calls": state("model_calls"),
         "accounts": live.as_ref().map(|v| v["accounts"].clone()).unwrap_or_else(crate::accounts::current),
@@ -684,7 +724,7 @@ pub fn settings() -> Value {
         "startup": startup,
         "keep_awake": crate::platform::awake::state(&live),
         "ceiling": crate::ceiling::editor(),
-        "paused": crate::state::paused(),
+        "paused": crate::state::pause_file().exists(), // everything; each pavilion's own is in `pavilions`
         "updates": updates_now(&live),
         "vm_storage": { "path": s.storage, "free_mib": s.disk_free_mib, "total_mib": s.disk_total_mib, "missing": s.storage_missing },
         "models": { "storage": crate::media::catalog::storage_report(&st), "list": models },
@@ -944,7 +984,7 @@ pub fn render(v: &Value, width: usize, color: bool) -> String {
     o.push(format!("{:<9}{}", "Accounts", if acc.is_empty() { dim("none") } else { acc.join(" · ") }));
     let ce = &v["ceiling"];
     let sc = &ce["screen"];
-    let screen = if sc["control"] == true { "watch + control" } else if sc["watch"] == true { "watch" } else { "off" };
+    let screen = if sc["watch"] == true && sc["who"] == "nobody" { "closed here" } else if sc["control"] == true { "watch + control" } else if sc["watch"] == true { "watch" } else { "off" };
     let devices = ce["devices"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", ")).filter(|s| !s.is_empty()).unwrap_or("none".into());
     o.push(format!("{:<9}{} · devices {devices} · screen {screen}{}", "Ceiling", clip(ce["jobs"]["text"].as_str().unwrap_or(""), 60), if ce["present"] == true { String::new() } else { dim(" · no ceiling file") }));
     o.push(rule.clone());
@@ -1000,6 +1040,20 @@ fn run_older_from(held: bool, live: Option<&Value>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn another_pavilions_boxes_are_known_by_their_tag_and_left_out_of_a_pavilions_own_list() {
+        assert_eq!(classify("pav-x1a2b3c4d-role-steward", None), Some(("role", "steward".into())));
+        assert_eq!(classify("pav-x1a2b3c4d-job_abc", Some("job_abc")), Some(("job", "job_abc".into())));
+        assert_eq!(tag_of("pav-x1a2b3c4d-role-steward"), Some("x1a2b3c4d"));
+        assert_eq!(tag_of("pav-wx1a2b3c4d-abc"), Some("x1a2b3c4d"));
+        for own in ["pav-role-steward", "pav-wabc", "pav-job_abc", "pav-xylophone-1", "x1a2b3c4d-role"] { assert_eq!(tag_of(own), None, "{own}"); }
+        let apple = |n: &str| json!({ "configuration": { "id": n, "labels": { "pavilion.node": n } } });
+        let podman = |n: &str| json!({ "Names": [n], "Labels": { "pavilion.node": n } });
+        let old = json!({ "Names": ["pav-old"], "Labels": null }); // made before the label: this one's
+        let l = without(json!([apple("a"), apple("b"), podman("a"), podman("b"), old.clone()]), &["b".into()]);
+        assert_eq!(l, json!([apple("a"), podman("a"), old]));
+        assert_eq!(without(json!([apple("b")]), &[]), json!([apple("b")]));
+    }
     #[test]
     fn an_older_running_node_is_told_apart() {
         let me = env!("CARGO_PKG_VERSION");

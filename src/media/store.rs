@@ -351,6 +351,29 @@ pub fn remove_old(old_hub: &Path, names: &[String], shared: &[PathBuf]) -> Resul
     Ok(())
 }
 
+/// Every file under `dir`, links left out.
+pub fn files_of(dir: &Path) -> Vec<PathBuf> { walk(dir).into_iter().filter(|(_, link)| !link).map(|(p, _)| p).collect() }
+/// The files one downloaded repo links to in the shared store beside it, inside `hub` only.
+fn shared_of(hub: &Path, dir: &Path) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = walk(dir).into_iter().filter(|(_, link)| *link).filter_map(|(p, _)| Some(resolve(p.parent()?, &std::fs::read_link(&p).ok()?)))
+        .filter(|r| r.starts_with(hub) && !r.starts_with(dir)).collect();
+    v.sort(); v.dedup(); v
+}
+/// What a downloaded repo takes, with the shared files it links to.
+pub fn repo_bytes(dir: &Path) -> u64 {
+    let hub = dir.parent().unwrap_or(dir);
+    files_of(dir).into_iter().chain(shared_of(hub, dir)).filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum()
+}
+/// Removes one downloaded repo of the catalogue for good, and the shared files nothing else links to (space.rs).
+pub fn remove_repo(hub: &Path, repo: &str) -> Result<(), String> {
+    if !manifests().iter().filter_map(|m| m.weights.as_ref()).any(|w| w.hf == repo || w.also.iter().any(|a| a == repo)) { return Err("not a model of this app's list".into()); }
+    let dir = repo_dir(hub, repo);
+    // The folder itself, never what a link in its place points to.
+    if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) { return Err("that model isn't here".into()); }
+    let shared: Vec<PathBuf> = shared_of(hub, &dir).iter().filter_map(|p| p.strip_prefix(hub).ok().map(Path::to_path_buf)).collect();
+    remove_old(hub, &[dir.file_name().unwrap_or_default().to_string_lossy().to_string()], &shared)
+}
+
 async fn move_models(old_hub: &Path, new_hub: &Path, all: bool, _from_default: bool) -> Result<()> {
     if super::busy() { bail!("a media job is running; wait for it (or stop the node) before moving models"); }
     if old_hub == new_hub { println!("the models are already there"); return Ok(()); }

@@ -220,7 +220,7 @@ pub fn check_update(got: &Fetched, trust: &Trust, seen: Option<Seen>, now_s: u64
 
 /* ================================================================ what this machine has seen and said */
 
-fn seen_path() -> PathBuf { state::dir().join("release-seen.json") }
+fn seen_path() -> PathBuf { state::root().join("release-seen.json") }
 fn load_seen() -> Option<Seen> {
     let v: Value = serde_json::from_slice(&std::fs::read(seen_path()).ok()?).ok()?;
     Some(Seen { version: parse_version(v["version"].as_str()?)?, issued_at: v["issued_at"].as_u64()?, fresh_issued_at: v["fresh_issued_at"].as_u64().unwrap_or(0) })
@@ -298,7 +298,7 @@ pub async fn check() -> Result<Option<Release>, String> {
     set_status(json!({ "current": version_text(cur), "latest": version_text(r.version), "min_version": version_text(r.min_version), "below_minimum": cur < r.min_version,
         "signed_by": r.signer, "current_until": r.expires_text, "checked_at": now, "error": null, "wait_days": wait, "waiting_until": waiting }));
     // A release rolled back on this machine isn't installed again; a newer one is (rollback.rs).
-    Ok((r.version > cur && !crate::rollback::is_bad(&state::dir(), r.version)).then_some(r))
+    Ok((r.version > cur && !crate::rollback::is_bad(&state::root(), r.version)).then_some(r))
 }
 
 /// The newest release's metadata and freshness, fetched and checked for `platform` (not saved as seen).
@@ -406,8 +406,8 @@ async fn install(r: &Release) -> Result<PathBuf, String> {
     let exe = std::env::current_exe().and_then(|p| p.canonicalize()).map_err(|e| e.to_string())?;
     // One install at a time on this computer: the service's daily look and `pavilion-node update` typed beside it would
     // download into, and swap from, the same folder.
-    let _one = only_one(&state::dir())?;
-    let work = state::dir().join("update");
+    let _one = only_one(&state::root())?;
+    let work = state::root().join("update");
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(work.join("x")).map_err(|e| e.to_string())?;
     #[cfg(unix)]
@@ -438,10 +438,10 @@ fn install_app(r: &Release, exe: &Path, archive: &Path, x: &Path) -> Result<Path
     if let Err(e) = checked { let _ = std::fs::remove_dir_all(&staged); return Err(e); }
     // The app running now is kept, whole, in the state folder before anything changes (rollback.rs).
     let name = app.file_name().ok_or("the app has no name")?.to_string_lossy().to_string();
-    if let Err(e) = crate::rollback::begin(&state::dir(), crate::rollback::Kind::App, parent, &[name], current(), r.version, r.min_version) {
+    if let Err(e) = crate::rollback::begin(&state::root(), crate::rollback::Kind::App, parent, &[name], current(), r.version, r.min_version) {
         let _ = std::fs::remove_dir_all(&staged); return Err(e);
     }
-    if let Err(e) = swap(&staged, &app) { crate::rollback::abandon(&state::dir()); let _ = std::fs::remove_dir_all(&staged); return Err(e); }
+    if let Err(e) = swap(&staged, &app) { crate::rollback::abandon(&state::root()); let _ = std::fs::remove_dir_all(&staged); return Err(e); }
     // `staged` is the old app now; its copy is in the state folder. Also gone: the `.old` an earlier version kept here.
     let _ = std::fs::remove_dir_all(&staged);
     let _ = std::fs::remove_dir_all(&old);
@@ -496,7 +496,7 @@ fn install_binary(r: &Release, exe: &Path, archive: &Path, x: &Path) -> Result<P
     }
     // The binaries running now are kept in the state folder before anything changes (rollback.rs).
     let names: Vec<String> = staged.iter().map(|(_, _, n)| n.clone()).collect();
-    if let Err(e) = crate::rollback::begin(&state::dir(), crate::rollback::Kind::Binary, dir, &names, current(), r.version, r.min_version) {
+    if let Err(e) = crate::rollback::begin(&state::root(), crate::rollback::Kind::Binary, dir, &names, current(), r.version, r.min_version) {
         for (st, _, _) in &staged { let _ = std::fs::remove_file(st); }
         return Err(e);
     }
@@ -504,7 +504,7 @@ fn install_binary(r: &Release, exe: &Path, archive: &Path, x: &Path) -> Result<P
         if let Err(e) = std::fs::rename(st, to) { // one atomic step each
             for (st, _, _) in &staged { let _ = std::fs::remove_file(st); }
             // Nothing swapped yet: nothing on trial. Part swapped: the trial stays, so a broken start rolls back.
-            if i == 0 { crate::rollback::abandon(&state::dir()); }
+            if i == 0 { crate::rollback::abandon(&state::root()); }
             return Err(format!("couldn't put the new {name} in place: {e}"));
         }
         let _ = std::fs::remove_file(dir.join(format!(".{name}.old"))); // what an earlier version kept here
@@ -554,11 +554,25 @@ async fn look(apply: bool) {
     eprintln!("update: installing pavilion-node {} (signed, SHA-256 checked)", version_text(r.version));
     match install(&r).await {
         Ok(bin) => {
-            // A job that started while the files were swapped (a few seconds) finishes first.
-            if !wait_idle(u64::MAX, Duration::from_secs(2)).await { eprintln!("update: still busy a day after the new version was put in place; starting it now"); }
-            crate::media::kill_running(); crate::cut::save_before_stop().await; let _ = crate::sandbox::sweep().await; restart(&bin) }
+            start_new(&bin).await }
         Err(e) => { eprintln!("update: {e}"); set_status(json!({ "current": version_text(current()), "latest": version_text(r.version), "checked_at": now_s(), "error": e })); }
     }
+}
+
+async fn start_new(bin: &Path) -> ! {
+    // A job that started while the files were swapped (a few seconds) finishes first.
+    if !wait_idle(u64::MAX, Duration::from_secs(2)).await { eprintln!("update: still busy a day after the new version was put in place; starting it now"); }
+    crate::media::kill_running(); crate::cut::save_before_stop().await; let _ = crate::sandbox::sweep().await; restart(bin)
+}
+/// The update an Owner signed and the person here (or this computer's own limits) let through (machine_update.rs): as
+/// `pavilion-node update` typed here, so the days of waiting don't hold it, and only to the version they saw. `before` runs
+/// once the new version is in place. Comes back only when it didn't work, with why.
+pub async fn install_asked(to: &str, before: impl FnOnce()) -> String {
+    let _one = BUSY.lock().await;
+    let r = match check().await { Ok(Some(r)) => r, Ok(None) => return "there is no newer version to install".into(), Err(e) => return e };
+    if version_text(r.version) != to { return format!("the newest is {} now, not {to}: look again in the pavilion", version_text(r.version)); }
+    if !wait_idle(r.expires_at, Duration::from_secs(10)).await { return "this computer was busy for a day: send it again".into(); }
+    match install(&r).await { Ok(bin) => { before(); tokio::time::sleep(Duration::from_secs(1)).await; start_new(&bin).await } Err(e) => e }
 }
 
 /// `{t: "node.update", version?, order?}` from the Gate: look now. Under a key list that requires signed updates, only an
@@ -566,15 +580,16 @@ async fn look(apply: bool) {
 /// protects the update itself.
 pub fn signal(v: &Value) -> bool {
     if v["t"] != "node.update" { return false; }
+    if !state::first() { return true; } // the node is the computer's: its first pavilion's process updates it for all
     // At most one look per ten minutes from signals: each fetches the metadata, and a Gate could send them in a loop.
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_s();
     if !signal_due(LAST.load(Ordering::Relaxed), now) { eprintln!("update: ignored a signal (one look per {} minutes)", SIGNAL_EVERY_S / 60); return true; }
-    LAST.store(now, Ordering::Relaxed);
     let Ok(st) = state::load() else { return true };
     let fields = crate::orders::fields_of("update", &json!({ "version": v["version"].as_str().unwrap_or_default() }));
     match crate::orders::check(&crate::orders::Policy::now(&st), &st, "update", &fields, &v["order"], crate::orders::now_ms(), &mut crate::orders::seen_store()) {
-        Ok(_) => { tokio::spawn(look(true)); }
+        // Counted only once it is one to follow: a bad signal must not hold back a good one.
+        Ok(_) => { LAST.store(now, Ordering::Relaxed); tokio::spawn(look(true)); }
         Err(why) => eprintln!("update: ignored a signal: {why}"),
     }
     true

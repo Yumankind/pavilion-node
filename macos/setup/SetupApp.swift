@@ -131,11 +131,17 @@ final class Model: ObservableObject {
     @Published var ticked: Set<String> = []
     struct Plan: Equatable { let harness: String, name: String }
     private var looked = false
+    /// Opened from the Monitor's "Add a pavilion…": this Mac works for one already, and joins another beside it.
+    @Published var adding = CommandLine.arguments.contains("--add")
+    /// The pavilion joined just now, while the status still names the first one.
+    private var into: String? = nil
     private static let asked = "plans-asked"
     var relocate: ((URL, [String]) -> Void)?
 
     var joined: Bool { status["joined"] as? Bool ?? false }
-    var pavilion: String { status["pavilion"] as? String ?? "" }
+    var pavilion: String { into ?? status["pavilion"] as? String ?? "" }
+    /// It was added beside another one: the person's AI plans aren't its to use until they say so.
+    var beside: Bool { into != nil && into != status["pavilion"] as? String }
     var version: String { status["version"] as? String ?? "" }
     var guarded: Bool { status["firewall"] as? String == "ok" }
     /// The rule is there, from another version: jobs run, and this version's rule is better.
@@ -167,12 +173,12 @@ final class Model: ObservableObject {
     /// The first step that isn't done yet.
     func next() {
         problem = nil
-        if !joined { step = .join } else if !guarded && !skippedFirewall { step = .firewall }
+        if !joined || adding { step = .join } else if !guarded && !skippedFirewall { step = .firewall }
         else if !looked { looked = true; step = .done; look() } else { step = .done }
     }
     /// Asked once, when jobs can run here; later it's in Pavilion Accounts.
     private func look() {
-        guard !approval, !stopped, !needsContainer, guarded, !UserDefaults.standard.bool(forKey: Model.asked) else { return }
+        guard !approval, !stopped, !beside, !needsContainer, guarded, !UserDefaults.standard.bool(forKey: Model.asked) else { return }
         Node.run(["found"], line: { [self] o in
             found = (o["found"] as? [[String: Any]] ?? []).filter { $0["signed_in"] as? Bool == true && $0["added"] as? Bool != true }
                 .compactMap { p in (p["harness"] as? String).map { Plan(harness: $0, name: p["provider"] as? String ?? $0) } }
@@ -258,12 +264,12 @@ final class Model: ObservableObject {
         problem = nil
         step = .connecting
         var over = false
-        joining = Node.run(["join"], input: c, line: { [self] o in
+        joining = Node.run(["join"] + (adding && joined ? ["add"] : []), input: c, line: { [self] o in
             if let e = o["error"] as? String { over = true; joining = nil; problem = e; step = .join; return }
             switch o["step"] as? String {
             case "gate": step = .gate(o["gate"] as? String ?? "")
-            case "digits": code = ""; step = .digits(o["digits"] as? String ?? "", o["pavilion"] as? String ?? "")
-            case "joined": over = true; joining = nil; approval = o["approval"] as? Bool ?? false; stopped = !(o["started"] as? Bool ?? true); read { [self] in next() }
+            case "digits": code = ""; into = o["pavilion"] as? String; step = .digits(o["digits"] as? String ?? "", o["pavilion"] as? String ?? "")
+            case "joined": over = true; joining = nil; adding = false; approval = o["approval"] as? Bool ?? false; stopped = !(o["started"] as? Bool ?? true); read { [self] in next() }
             default: break
             }
         }, end: { [self] in if !over { joining = nil; problem = "Joining stopped. Try again."; step = .join } })
@@ -370,7 +376,7 @@ struct SetupView: View {
         case .installing(let p, _): return p >= 1 ? "Installed" : "Installing Pavilion Node"
         case .busy: return "Agents are working here"
         case .failed: return "It isn’t installed yet"
-        case .join, .connecting: return "Join your pavilion"
+        case .join, .connecting: return m.adding && m.joined ? "Join another pavilion" : "Join your pavilion"
         case .gate: return "Is this the right address?"
         case .digits(_, let p): return "Confirm it in \(p)"
         case .firewall, .guarding: return "Keep jobs apart"
@@ -398,7 +404,8 @@ struct SetupView: View {
             case .failed(let e):
                 text(e).textSelection(.enabled)
             case .join, .connecting:
-                text("Get a code in your pavilion: Machines › Add a machine.")
+                text(m.adding && m.joined ? "Get a code in the other pavilion: Machines › Add a machine. It won’t see the work, the files or the name of \(m.pavilion)."
+                    : "Get a code in your pavilion: Machines › Add a machine.")
                 VStack(alignment: .leading, spacing: 6) {
                     TextField("", text: $m.code, prompt: Text("K7QM-2XPA").foregroundColor(look.control.opacity(0.55)))
                         .textFieldStyle(.plain).focused($typing).disableAutocorrection(true).disabled(m.step == .connecting)
@@ -409,6 +416,8 @@ struct SetupView: View {
                     Rectangle().fill(typing ? look.canopy : look.control).frame(height: typing ? 2 : 1).frame(height: 2, alignment: .bottom)
                 }
                 if m.problem != nil { problem }
+                // "Nobody sits here" is only for the first one: another is always asked at this computer (ceiling.rs).
+                else if m.adding && m.joined { EmptyView() }
                 else if !m.supervised { text("This Mac is set to share everything it can do with everyone in the pavilion. Only installing and joining it again changes that.") }
                 else if alone { (Text("It can share everything it has with everyone in the pavilion. Set that before it joins, in Terminal: ") + Text("pavilion-node ceiling unsupervised").font(.system(size: 12, design: .monospaced))).font(.system(size: 13)).foregroundStyle(look.text2).fixedSize(horizontal: false, vertical: true).textSelection(.enabled) }
                 else { Button("Nobody sits at this computer?") { alone = true }.buttonStyle(.plain).font(.system(size: 12)).underline().foregroundStyle(look.text2) }
@@ -442,6 +451,7 @@ struct SetupView: View {
                 if m.found.count > 1 { Text("Used from the top. Drag to change the order.").font(.system(size: 12)).foregroundStyle(look.text2) }
             case .done:
                 text(m.stopped ? "It hasn’t started yet. Open the Monitor and press Start." : m.approval ? "An Owner of \(m.pavilion) approves this computer. It connects by itself after that."
+                    : m.beside ? "It takes turns with your other pavilions here. It can’t use your AI plans or your devices until you allow it in the Monitor."
                     : m.how == "upgrade" ? "It’s on version \(m.version) now, and goes on working in the background."
                     : m.how == "same" ? "Version \(m.version) was installed already." : "It works in the background and starts when you log in.")
                 if !m.guarded { text(m.oldRule ? "The firewall rule has an update." : "Jobs wait for the firewall rule.") }
@@ -584,6 +594,7 @@ enum Snapshot {
         "join": { $0.step = .join },
         "join-typed": { $0.step = .join; $0.code = "K7QM-2XPA" },
         "join-wrong": { $0.step = .join; $0.code = "K7QM-2XP"; $0.problem = "That isn't a code from Add a machine. It has 8 letters and digits, like K7QM-2XPA." },
+        "join-another": { $0.step = .join; $0.adding = true; $0.status["joined"] = true },
         "join-shares-all": { $0.step = .join; $0.status["supervised"] = false },
         "connecting": { $0.step = .connecting; $0.code = "K7QM-2XPA" },
         "gate": { $0.step = .gate("https://pavilion.example.com") },

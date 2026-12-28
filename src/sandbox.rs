@@ -257,8 +257,13 @@ async fn remove(rt: &Runtime, name: &str) {
 /// node home on the computer (the installed node, a test's PAVILION_NODE_HOME).
 pub fn node_id() -> &'static str {
     static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    ID.get_or_init(|| crate::signing::sha256(crate::state::dir().to_string_lossy().as_bytes())[..8].iter().map(|b| format!("{b:02x}")).collect())
+    ID.get_or_init(|| node_of(&crate::state::dir()))
 }
+/// The id of the node whose folder is `d`.
+pub fn node_of(d: &std::path::Path) -> String { crate::signing::sha256(d.to_string_lossy().as_bytes())[..8].iter().map(|b| format!("{b:02x}")).collect() }
+/// A job's sandbox and its network. Two pavilions on one computer could give two jobs the same id: a second one's names
+/// carry a part of its folder's (state.rs `box_tag`), or one would stop or meet the other's.
+pub fn box_of(job: &str) -> String { format!("pav-{}{job}", crate::state::box_tag()) }
 /// The label every sandbox this node starts carries beside `pavilion.job`.
 pub fn node_label() -> String { format!("pavilion.node={}", node_id()) }
 
@@ -270,7 +275,7 @@ pub fn sweepable(labels: &Value, me: &str, legacy: bool) -> bool {
     match labels.get("pavilion.node") { Some(n) => n.as_str() == Some(me), None => legacy }
 }
 /// Only the installed node (no PAVILION_NODE_HOME) removes sandboxes that carry no node label.
-fn sweeps_unlabelled() -> bool { crate::state::own_home().is_none() }
+fn sweeps_unlabelled() -> bool { crate::state::own_home().is_none() && crate::state::first() }
 
 /// Sandboxes this node started earlier and no longer knows about (it crashed or restarted): stop them.
 pub async fn sweep() -> Vec<String> {
@@ -405,7 +410,7 @@ pub async fn stop_within(job: &str, most: Duration) {
     // A job running in a task's warm sandbox (agent jobs always do): that sandbox goes, and isn't reused.
     let warm = { let mut m = warm_boxes().lock().await; let k = m.iter().find(|(_, b)| b.busy && b.job == job).map(|(k, _)| k.clone()); k.and_then(|k| m.remove(&k)) };
     if let Some(b) = warm { remove(&rt, &b.name).await; return; }
-    let name = format!("pav-{job}");
+    let name = box_of(job);
     match rt { Runtime::Apple => { let _ = cli(&rt, &["stop", &name]).await; } Runtime::Podman { .. } => { let _ = cli(&rt, &["stop", "--time", "2", &name]).await; } }
 }
 
@@ -508,6 +513,7 @@ pub(crate) async fn cli_run(rt: &Runtime, args: &[String]) -> Result<String> { c
 /// A host-only network for one sandbox, in 10.89.0.0/16, so the host's packet filter can let sandboxes reach the brokers
 /// and nothing else (pf/pavilion.conf on macOS). Returns its gateway (where the broker answers) and subnet.
 pub(crate) async fn make_network(rt: &Runtime, name: &str, label: &str) -> Result<(String, (u32, u32))> {
+    let _one = crate::turns::one_network().await;
     make_network_in(rt, name, label, &free_subnet(&networks(rt).await, false)?).await
 }
 async fn make_network_in(rt: &Runtime, name: &str, label: &str, subnet_arg: &str) -> Result<(String, (u32, u32))> {
@@ -587,7 +593,7 @@ pub async fn run_hooked(spec: JobSpec, gate: &str, pavilion: &str, key: ed25519_
     let rt = detect()?;
     #[cfg(windows)]
     let net = wsl::ensure_ready().await?;
-    let name = format!("pav-{}", spec.job);
+    let name = box_of(&spec.job);
     // 1. A host-only network for this job alone.
     let label = format!("pavilion.job={}", spec.job);
     let (gw, sub) = make_network(&rt, &name, &label).await?;
@@ -661,7 +667,7 @@ async fn run_warm(spec: JobSpec, gate: &str, pavilion: &str, key: ed25519_dalek:
     // One whose sandbox ended by itself (the VM ran out of memory, the runtime restarted) would fail every later step.
     let idle = warm_boxes().lock().await.get(&w.key).filter(|b| !b.busy).map(|b| b.name.clone());
     if let Some(n) = idle { if ended(&rt, &n).await { if take_if(&w.key, |b| !b.busy && b.name == n).await { remove(&rt, &n).await; } } }
-    let new = format!("pav-w{}", &spec.job.trim_start_matches("job_"));
+    let new = format!("pav-w{}{}", crate::state::box_tag(), &spec.job.trim_start_matches("job_"));
     let (name, at) = {
         let mut m = warm_boxes().lock().await;
         match m.get_mut(&w.key) {
@@ -1082,7 +1088,8 @@ pub async fn probe_exposure() -> Result<Vec<String>> {
     let _one = ONE.lock().await;
     sweep_networks(&rt, false, Some(now_ms().saturating_sub(15 * 60_000))).await;
     if sweeps_unlabelled() { sweep_dead_probes(&rt).await; }
-    let (gw, _) = make_network_in(&rt, &name, "pavilion.job=probe", &free_subnet(&networks(&rt).await, true)?).await?;
+    let made = { let _one = crate::turns::one_network().await; make_network_in(&rt, &name, "pavilion.job=probe", &free_subnet(&networks(&rt).await, true)?).await };
+    let (gw, _) = made?;
     let mut targets = vec![gw.clone()]; targets.extend(host_ipv4s());
     #[cfg(unix)]
     targets.extend(host_ipv6_beside(&gw));

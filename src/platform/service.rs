@@ -272,7 +272,7 @@ fn mark() -> u64 {
 
 /// `service start`: the installed service, started now as this user; installed first if it isn't (which starts it).
 pub fn start() -> Result<String> {
-    let plan = start_plan(crate::state::run_holder(), crate::state::load().is_ok(), installed()?);
+    let plan = start_plan(crate::state::run_holder(), crate::pavilions::any_joined() || crate::state::load().is_ok(), installed()?);
     let from = mark();
     match plan {
         StartPlan::AlreadyRunning(pid) => return Ok(format!("It's already running (pid {pid}).")),

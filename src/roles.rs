@@ -14,7 +14,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, Mutex, Notify};
@@ -37,6 +37,33 @@ static WAITING: std::sync::Mutex<BTreeMap<u64, oneshot::Sender<Value>>> = std::s
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 /// The pavilion said something changed (a role, a queued turn, an orchestrator wake-up): renew and look for work now.
 pub fn nudge() { NUDGE.notify_one(); }
+/// The Gate's own nudge: a role changed, or somebody's words wait for one. It ends the wait of a role that rests after the
+/// guard stopped it (`Rests`), unless it only answers this machine's last renewal (the lease that just moved).
+pub fn called() {
+    if crate::orders::now_ms().saturating_sub(RENEWED.load(Ordering::Relaxed)) > 10_000 { CALLED.store(true, Ordering::Relaxed); }
+    nudge();
+}
+static RENEWED: AtomicU64 = AtomicU64::new(0);
+static CALLED: AtomicBool = AtomicBool::new(false);
+
+/// How long a role's sandbox stays away after the guard stopped it. On 28 Dec 2026 the Steward's was started as soon as the
+/// level was green and stopped again a little later, all morning, and each start cost the memory that ran short. So it
+/// waits: 2 minutes, then 5, 10, 20 and 30, until it has run for half an hour. Somebody who writes to it ends the wait.
+#[derive(Default)]
+struct Rests(BTreeMap<String, (u32, u64)>);
+impl Rests {
+    const MINUTES: [u64; 5] = [2, 5, 10, 20, 30];
+    const RAN: u64 = 30 * 60_000;
+    /// The guard stopped it after `ran_ms`.
+    fn stopped(&mut self, role: &str, ran_ms: u64, now: u64) {
+        let n = if ran_ms >= Rests::RAN { 0 } else { self.0.get(role).map_or(0, |r| r.0) };
+        self.0.insert(role.into(), (n + 1, now + Rests::MINUTES[(n as usize).min(4)] * 60_000));
+    }
+    fn runs(&mut self, role: &str, ran_ms: u64) { if ran_ms >= Rests::RAN { self.0.remove(role); } }
+    /// Minutes until it may start, rounded up; None: now. A clock set back by hours never makes it longer than the rule's most.
+    fn waits(&self, role: &str, now: u64) -> Option<u64> { self.0.get(role).filter(|r| now < r.1).map(|r| (r.1 - now).div_ceil(60_000)).filter(|m| *m <= 30) }
+    fn woken(&mut self) { for r in self.0.values_mut() { r.1 = 0; } }
+}
 
 /// The turns this node runs now: the id, the role's sandbox, and, when a subscription carries it, the name its login VM's
 /// turn goes by (plan_box.rs): such a turn has no process in the role's sandbox. Stop (`turn.stop`) only reaches one of these.
@@ -231,7 +258,7 @@ impl Runtime for Real {
     fn level(&self) -> Level { crate::media::level_now().0 }
     async fn admit(&self, level: Level) -> Result<(), String> {
         let s = crate::guard::sample();
-        let used = (crate::sandbox::running_memory_mib().await).max(memory_mib()) + crate::sandbox::warm_idle_memory_mib().await;
+        let used = (crate::sandbox::running_memory_mib().await).max(memory_mib() + crate::turns::others_mib()) + crate::sandbox::warm_idle_memory_mib().await;
         crate::guard::admit(&s, &crate::guard::Limits::defaults(&s), level, used, ROLE_MEMORY_MIB, 3 * 1024)
     }
     async fn own_image(&self) -> Option<String> { crate::agent::image_for("claude-code").await }
@@ -277,7 +304,7 @@ impl GateLink {
 }
 
 /// A role's sandbox and its broker.
-struct RoleBox { role_broker: Arc<Broker>, name: String, door: Arc<RoleDoor>, broker: tokio::task::JoinHandle<()>, url: String, ready: bool, note: Option<String>, busy: bool, display: bool }
+struct RoleBox { since_ms: u64, role_broker: Arc<Broker>, name: String, door: Arc<RoleDoor>, broker: tokio::task::JoinHandle<()>, url: String, ready: bool, note: Option<String>, busy: bool, display: bool }
 impl Drop for RoleBox { fn drop(&mut self) { self.broker.abort(); } }
 
 pub struct Manager<R: Runtime> {
@@ -301,6 +328,8 @@ pub struct Manager<R: Runtime> {
     refused: Mutex<BTreeMap<String, String>>,
     /// The roles whose sandbox didn't start at the last try, and why (reported to the Gate, so a person can fix it).
     unstarted: Mutex<BTreeMap<String, String>>,
+    /// The roles the guard stopped, and until when they stay away.
+    rests: std::sync::Mutex<Rests>,
     /// What the log last said about each role that didn't start.
     said: std::sync::Mutex<BTreeMap<String, String>>,
     /// This machine's own slots (accounts.rs `own_usable`); tests use none unless they say so.
@@ -317,8 +346,8 @@ type SeenFn = Box<dyn FnMut(&str, u64) -> bool + Send>;
 /// id (a person id has capitals and `_`, which not every container runtime takes in a name).
 fn box_name(role: &str) -> String {
     match role_person(role) {
-        Some(person) => format!("pav-role-steward-{}", crate::signing::sha256(person.as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect::<String>()),
-        None => format!("pav-role-{}", role.replace(':', "-")),
+        Some(person) => format!("pav-{}role-steward-{}", crate::state::box_tag(), crate::signing::sha256(person.as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect::<String>()),
+        None => format!("pav-{}role-{}", crate::state::box_tag(), role.replace(':', "-")),
     }
 }
 
@@ -330,7 +359,7 @@ impl<R: Runtime> Manager<R> {
         let seen: SeenFn = if cfg!(test) { let mut used = std::collections::BTreeSet::new(); Box::new(move |n: &str, _: u64| used.insert(n.to_string())) } else { Box::new(crate::orders::seen_store()) };
         Ok(Manager { gate: GateLink::new(gate_base, pavilion, key.clone())?, rt, pavilion: pavilion.into(), gate_base: gate_base.into(), key,
             boxes: Mutex::default(), wants: Mutex::default(), local: std::sync::Mutex::new(None), image,
-            access: std::sync::Mutex::new(access), seen: std::sync::Mutex::new(seen), refused: Mutex::default(), unstarted: Mutex::default(), said: Default::default(), draining: Default::default(),
+            access: std::sync::Mutex::new(access), seen: std::sync::Mutex::new(seen), refused: Mutex::default(), unstarted: Mutex::default(), rests: Default::default(), said: Default::default(), draining: Default::default(),
             plan_slots: if cfg!(test) { Box::new(|_, _, _| (false, None)) } else { Box::new(crate::accounts::own_usable) } })
     }
 
@@ -396,7 +425,11 @@ impl<R: Runtime> Manager<R> {
     /// Returns whether this machine is asked to run anything.
     pub async fn tick(self: &Arc<Self>) -> Result<bool> {
         let level = self.rt.level();
+        // Somebody writes to a role, and none that runs here is meant: those that rest may start.
+        let called = CALLED.swap(false, Ordering::Relaxed) && !self.wants.lock().await.iter().any(|w| w.held);
+        if called { self.rests.lock().unwrap().woken(); }
         let v = self.renew(&self.report().await).await.map_err(|e| anyhow!(e))?;
+        RENEWED.store(crate::orders::now_ms(), Ordering::Relaxed);
         let wants = self.allowed(parse_wants(&v["roles"])).await;
         *self.wants.lock().await = wants.clone();
         let names: Vec<String> = wants.iter().map(|w| w.role.clone()).collect();
@@ -407,15 +440,24 @@ impl<R: Runtime> Manager<R> {
         let mut readied = false;
         for a in plan(&names, &alive, level) {
             match a {
-                Action::Stop(r) => { if let Some(b) = self.boxes.lock().await.remove(&r) { eprintln!("host: stopping the {r} sandbox"); end_plan_turns(&b.name); crate::screen::forget_box(&r); self.rt.remove(&b.name).await; } }
+                Action::Stop(r) => { if let Some(b) = self.boxes.lock().await.remove(&r) { eprintln!("host: stopping the {r} sandbox");
+                    if level >= Level::Red { let now = crate::orders::now_ms(); self.rests.lock().unwrap().stopped(&r, now.saturating_sub(b.since_ms), now); }
+                    end_plan_turns(&b.name); crate::screen::forget_box(&r); self.rt.remove(&b.name).await; } }
                 Action::Restart(r) => {
                     if let Some(b) = self.boxes.lock().await.remove(&r) { eprintln!("host: the {r} sandbox died; starting it again"); crate::screen::forget_box(&r); self.rt.remove(&b.name).await; }
                     readied |= self.start(&r, &wants, level).await;
                 }
-                Action::Start(r) => readied |= self.start(&r, &wants, level).await,
+                Action::Start(r) => {
+                    let rest = self.rests.lock().unwrap().waits(&r, crate::orders::now_ms());
+                    match rest {
+                        Some(m) => { self.unstarted.lock().await.insert(r, format!("its sandbox didn't start: this computer ran short of memory and stopped it. It starts again in {m} minute{}, or when somebody writes to it", if m == 1 { "" } else { "s" })); }
+                        None => readied |= self.start(&r, &wants, level).await,
+                    }
+                }
             }
         }
         MEMORY.store(self.boxes.lock().await.len() as u64 * ROLE_MEMORY_MIB, Ordering::Relaxed);
+        for (r, b) in self.boxes.lock().await.iter() { self.rests.lock().unwrap().runs(r, crate::orders::now_ms().saturating_sub(b.since_ms)); }
         self.apply(&wants).await;
         // A sandbox just became ready: say so now, so the lease moves without waiting 30 s.
         let wants = if readied {
@@ -509,7 +551,7 @@ impl<R: Runtime> Manager<R> {
         let display = code == 0;
         if code != 0 && code != 3 { eprintln!("host: {role}: the sandbox's display didn't start (exit {code}); glimpses show no screen"); }
         crate::screen::note_box(role, &name, display);
-        self.boxes.lock().await.insert(role.to_string(), RoleBox { role_broker: broker, name, door, broker: task, url: format!("http://{gw}:{port}"), ready, note, busy: false, display });
+        self.boxes.lock().await.insert(role.to_string(), RoleBox { since_ms: crate::orders::now_ms(), role_broker: broker, name, door, broker: task, url: format!("http://{gw}:{port}"), ready, note, busy: false, display });
         Ok(ready)
     }
 
@@ -622,9 +664,11 @@ impl<R: Runtime> Manager<R> {
             crate::monitor::end("turn", &id, if code == 0 { "done" } else { "failed" }, &note);
             let output = if note.is_empty() { out } else { format!("{out}\n[{note}]") };
             // The plan slot goes back as soon as the turn ends; the Gate keeps which account carried it (never a credential).
+            let used = plan.as_ref().and_then(|(_, job, _)| crate::spent::take(job));
             let account = plan.as_ref().map(|(slot, job, label)| { door.slot.write().unwrap().take(); crate::accounts::release(slot, job); json!({ "harness": "claude-code", "label": label }) });
             let mut done = json!({ "role": w.role, "epoch": w.epoch, "id": id, "output": output, "exitCode": code });
             if let Some(a) = account { done["account"] = a; }
+            if let Some(u) = used { done["usage"] = u; }
             if let Err(e) = self.gate.post("/done", &done).await { eprintln!("host: {} {id}: {e}", w.role); }
             nudge(); // there may be more
         }
@@ -705,6 +749,34 @@ mod tests {
         assert!(!STOP_SCRIPT.contains('\0') && STOP_SCRIPT.contains(r"tr '\000' '\n'"));
     }
 
+    #[test]
+    fn a_role_the_guard_stopped_stays_away_longer_each_time() {
+        let (mut r, min) = (Rests::default(), 60_000);
+        assert_eq!(r.waits("steward", 0), None);
+        let mut now = 100_000_000;
+        for m in [2, 5, 10, 20, 30, 30] {
+            r.stopped("steward", 5 * min, now);
+            assert_eq!((r.waits("steward", now), r.waits("steward", now + m * min - 1), r.waits("steward", now + m * min)), (Some(m), Some(1), None));
+            assert_eq!(r.waits("orchestrator:a", now), None, "each role its own");
+            now += m * min;
+        }
+        // Somebody writes to it: now. It is still one that the guard keeps stopping.
+        r.stopped("steward", 0, now);
+        r.woken();
+        assert_eq!(r.waits("steward", now), None);
+        r.stopped("steward", min, now);
+        assert_eq!(r.waits("steward", now), Some(30));
+        // It ran for half an hour: from the start again, whether or not it runs still.
+        r.runs("steward", 29 * min);
+        assert_eq!(r.waits("steward", now), Some(30));
+        r.runs("steward", 30 * min);
+        r.stopped("steward", 31 * min, now);
+        assert_eq!(r.waits("steward", now), Some(2));
+        r.stopped("steward", 40 * min, now);
+        assert_eq!(r.waits("steward", now), Some(2));
+        // A clock set back doesn't keep it away for hours.
+        assert_eq!(r.waits("steward", now - 600 * min), None);
+    }
     #[test]
     fn plans() {
         let s = |x: &str| x.to_string();
@@ -1059,7 +1131,13 @@ mod tests {
         *fake.level.lock().unwrap() = Some(Level::Red);
         m.tick().await.unwrap();
         assert!(m.boxes.lock().await.is_empty() && fake.log.lock().unwrap().last().unwrap() == "remove pav-role-steward");
+        // Green again: it stays away for two minutes, says so, and starts when somebody writes to it.
         *fake.level.lock().unwrap() = None;
+        for _ in 0..3 { m.tick().await.unwrap(); }
+        assert!(m.boxes.lock().await.is_empty(), "not started and stopped in a loop");
+        let note = m.report().await["roles"]["steward"]["note"].as_str().unwrap().to_string();
+        assert_eq!(note, "its sandbox didn't start: this computer ran short of memory and stopped it. It starts again in 2 minutes, or when somebody writes to it");
+        m.rests.lock().unwrap().woken();
         m.tick().await.unwrap();
         assert_eq!(m.boxes.lock().await.len(), 1);
 

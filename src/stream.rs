@@ -69,6 +69,11 @@ const MODIFIERS: [i64; 10] = [0xffe1, 0xffe2, 0xffe3, 0xffe4, 0xffe7, 0xffe8, 0x
 static OPEN: AtomicUsize = AtomicUsize::new(0);
 /// The person at this Mac took control back: whoever asks next (in any stream) waits for their Allow.
 static LOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Sessions of this computer's own screen running now, each let in.
+static LET_IN: AtomicUsize = AtomicUsize::new(0);
+struct LetIn;
+impl LetIn { fn new() -> Self { LET_IN.fetch_add(1, Ordering::SeqCst); LetIn } }
+impl Drop for LetIn { fn drop(&mut self) { LET_IN.fetch_sub(1, Ordering::SeqCst); } }
 /// How many times they did: every other stream of this screen sees it change, and whoever drives there lets go too.
 static TAKEN: AtomicUsize = AtomicUsize::new(0);
 
@@ -160,9 +165,10 @@ pub async fn sources(v: &Value) -> Option<Value> {
 /// This computer's displays and windows, where its ceiling lets its screen be watched; else why not.
 pub async fn own_sources() -> std::result::Result<Value, String> {
     let (sc, problem) = crate::ceiling::load_screen();
-    if !sc.watch {
-        return Err(problem.unwrap_or_else(|| format!("this computer's own screen is off: someone at it switches it on in {} (screen: watch: on)", crate::ceiling::path().display())));
-    }
+    let who = crate::screen_here::who();
+    if let Some(why) = crate::screen_here::refusal(&sc, problem, who) { return Err(why); }
+    // Asked each time: what is open here is seen only by someone let in, so not before a session of this screen runs.
+    if who == crate::screen_here::Who::Ask && LET_IN.load(Ordering::SeqCst) == 0 { return Err("the person at this computer is asked first: open its screen, then pick a window".into()); }
     if !cfg!(target_os = "macos") { return Err("only a Mac's own screen can be watched for now".into()); }
     Ok(clean_sources(&helper_sources().await?))
 }
@@ -174,19 +180,22 @@ async fn helper_sources() -> std::result::Result<Value, String> { Err("only a Ma
 /// What the node signs: the same words as the Gate's `keyTranscript` and the console's check.
 pub fn transcript(stream: &str, viewer_pub: &str, node_pub: &str) -> String { format!("pavilion-stream-v1\n{stream}\n{viewer_pub}\n{node_pub}") }
 
-/// The key for node → viewer, from the ECDH secret: HKDF-SHA256, salt "pavilion-stream-v1:<stream>", info "node->viewer".
-pub fn seal_key(secret: &[u8], stream: &str) -> Result<aead::LessSafeKey> {
-    let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, format!("pavilion-stream-v1:{stream}").as_bytes()).extract(secret);
-    let okm = prk.expand(&[b"node->viewer"], &aead::AES_256_GCM).map_err(|_| anyhow!("hkdf"))?;
+fn classic_salt(stream: &str) -> String { format!("pavilion-stream-v1:{stream}") }
+/// Bound to the stream and to both keys sent, which the machine's signature covers too.
+fn hybrid_salt(stream: &str, viewer_pub: &str, node_pub: &str) -> String {
+    format!("pavilion-stream-v2:{stream}:{}", crate::signing::b64(ring::digest::digest(&ring::digest::SHA256, transcript(stream, viewer_pub, node_pub).as_bytes()).as_ref()))
+}
+/// One direction's key: HKDF-SHA256 over the agreed secret; info "node->viewer" for the pictures, "viewer->node" for Take control.
+fn derive(secret: &[u8], salt: &str, info: &[u8]) -> Result<aead::LessSafeKey> {
+    let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, salt.as_bytes()).extract(secret);
+    let info = [info];
+    let okm = prk.expand(&info, &aead::AES_256_GCM).map_err(|_| anyhow!("hkdf"))?;
     Ok(aead::LessSafeKey::new(aead::UnboundKey::from(okm)))
 }
-
-/// The key for viewer → node (Take control): the same secret, info "viewer->node".
-pub fn open_key(secret: &[u8], stream: &str) -> Result<aead::LessSafeKey> {
-    let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, format!("pavilion-stream-v1:{stream}").as_bytes()).extract(secret);
-    let okm = prk.expand(&[b"viewer->node"], &aead::AES_256_GCM).map_err(|_| anyhow!("hkdf"))?;
-    Ok(aead::LessSafeKey::new(aead::UnboundKey::from(okm)))
-}
+#[cfg(test)]
+pub fn seal_key(secret: &[u8], stream: &str) -> Result<aead::LessSafeKey> { derive(secret, &classic_salt(stream), b"node->viewer") }
+#[cfg(test)]
+pub fn open_key(secret: &[u8], stream: &str) -> Result<aead::LessSafeKey> { derive(secret, &classic_salt(stream), b"viewer->node") }
 
 /// Opens one `in` message's `d`: its counter, which must be above `last`, and its JSON. None for anything else.
 pub fn open_input(key: &aead::LessSafeKey, stream: &str, d: &str, last: u64) -> Option<(u64, Value)> {
@@ -324,14 +333,30 @@ pub fn seal_once(id: &str, viewer_pub: &str, plain: Vec<u8>) -> Result<(String, 
     let (seat, my_pub, sig) = agree(id, viewer_pub)?;
     Ok((my_pub, sig, crate::signing::b64(&seal(&seat.key, id, 1, plain)?)))
 }
-fn agree(stream: &str, viewer_pub: &str) -> Result<(Seat, String, String)> {
+/// The bytes of an ML-KEM-768 encapsulation key and of its ciphertext (FIPS 203).
+const KEM_KEY: usize = 1184;
+/// Our half of the key (docs/STREAMS.md §2h): P-256 alone for a viewer that sent only that, and P-256 with ML-KEM-768 for
+/// one that sent both. The keys then come from both secrets, so whoever records the stream has to break both.
+fn agree_keys(stream: &str, viewer_pub: &str) -> Result<(aead::LessSafeKey, aead::LessSafeKey, String)> {
     let vp = crate::signing::unb64(viewer_pub).context("the viewer's key")?;
-    if vp.len() != 65 || vp[0] != 4 { bail!("the viewer's key isn't an uncompressed P-256 point"); }
-    let rng = SystemRandom::new();
-    let mine = agreement::EphemeralPrivateKey::generate(&agreement::ECDH_P256, &rng).map_err(|_| anyhow!("key"))?;
-    let my_pub = crate::signing::b64(mine.compute_public_key().map_err(|_| anyhow!("key"))?.as_ref());
-    let (key, in_key) = agreement::agree_ephemeral(mine, &agreement::UnparsedPublicKey::new(&agreement::ECDH_P256, &vp), |secret| -> Result<_> { Ok((seal_key(secret, stream)?, open_key(secret, stream)?)) })
-        .map_err(|_| anyhow!("the viewer's key isn't on the curve"))??;
+    if (vp.len() != 65 && vp.len() != 65 + KEM_KEY) || vp[0] != 4 { bail!("the viewer's key isn't an uncompressed P-256 point, alone or with an ML-KEM-768 key"); }
+    let (point, ek) = vp.split_at(65);
+    let mine = agreement::EphemeralPrivateKey::generate(&agreement::ECDH_P256, &SystemRandom::new()).map_err(|_| anyhow!("key"))?;
+    let mut my = mine.compute_public_key().map_err(|_| anyhow!("key"))?.as_ref().to_vec();
+    let mut secret = zeroize::Zeroizing::new(Vec::with_capacity(64));
+    if !ek.is_empty() {
+        use aws_lc_rs::kem;
+        let (ct, shared) = kem::EncapsulationKey::new(&kem::ML_KEM_768, ek).ok().and_then(|k| k.encapsulate().ok()).ok_or_else(|| anyhow!("the viewer's ML-KEM key can't be used"))?;
+        secret.extend_from_slice(shared.as_ref());
+        my.extend_from_slice(ct.as_ref());
+    }
+    agreement::agree_ephemeral(mine, &agreement::UnparsedPublicKey::new(&agreement::ECDH_P256, point), |s| secret.extend_from_slice(s)).map_err(|_| anyhow!("the viewer's key isn't on the curve"))?;
+    let my_pub = crate::signing::b64(&my);
+    let salt = if ek.is_empty() { classic_salt(stream) } else { hybrid_salt(stream, viewer_pub, &my_pub) };
+    Ok((derive(&secret, &salt, b"node->viewer")?, derive(&secret, &salt, b"viewer->node")?, my_pub))
+}
+fn agree(stream: &str, viewer_pub: &str) -> Result<(Seat, String, String)> {
+    let (key, in_key, my_pub) = agree_keys(stream, viewer_pub)?;
     let sig = ed25519_dalek::Signer::sign(&crate::state::key()?, transcript(stream, viewer_pub, &my_pub).as_bytes());
     Ok((Seat { key, in_key, n: 0, last_in: 0, h264: false }, my_pub, crate::signing::b64(&sig.to_bytes())))
 }
@@ -392,10 +417,7 @@ async fn run(stream: &str, turn: Option<&str>, until: u64, input: bool) -> Resul
 /// menu bar for as long as it runs, and its Stop ends it.
 async fn run_host(stream: &str, until: u64, input: bool, by: &str, window: Option<u32>) -> Result<String> {
     let (sc, problem) = crate::ceiling::load_screen();
-    if !sc.watch {
-        let why = problem.unwrap_or_else(|| format!("this computer's own screen is off: someone at it switches it on in {} (screen: watch: on)", crate::ceiling::path().display()));
-        refuse(stream, &why).await?; bail!("the screen is off here");
-    }
+    if let Some(why) = crate::screen_here::refusal(&sc, problem, crate::screen_here::who()) { refuse(stream, &why).await?; bail!("the screen is off here"); }
     if !cfg!(target_os = "macos") { refuse(stream, "only a Mac's own screen can be watched for now").await?; bail!("not a Mac"); }
     let Some(helper) = helper_file() else { refuse(stream, "Pavilion Node.app isn't installed on this Mac, and its screen is captured by the app").await?; bail!("no app") };
     // `control: on` asks the person at the Mac before each new control session; `without-asking` doesn't (M3, 3 Dec 2026).
@@ -416,16 +438,52 @@ pub async fn serve_camera(stream: &str, until: u64, frames: tokio::sync::watch::
     serve(stream, until, false, Start::Camera(frames)).await
 }
 
+/// Asks the person here, telling the viewer that it waits. A viewer who leaves, or a relay that ends it, is a no.
+/// What the relay says meanwhile about others (`kept`) is read once the stream runs, so someone who came during the question isn't lost.
+async fn let_in<S>(ws: &mut S, q: &crate::devices::Ask, seat: u8, seats_on: bool, kept: &mut std::collections::VecDeque<String>) -> Result<(), String>
+where S: futures_util::Stream<Item = std::result::Result<Message, tokio_tungstenite::tungstenite::Error>> + futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin {
+    ws.send(Message::text(json!({ "t": "wait", "why": "Waiting for the person at the computer to allow it" }).to_string())).await.map_err(|e| e.to_string())?;
+    let mut ask = std::pin::pin!(crate::devices::platform_ask(q));
+    loop {
+        tokio::select! {
+            d = &mut ask => return match d {
+                // Closed while the question was up: that wins.
+                Ok(crate::devices::Decision::Allow) if crate::screen_here::who() == crate::screen_here::Who::Nobody => Err(crate::screen_here::WORDS.into()),
+                Ok(crate::devices::Decision::Allow) => Ok(()),
+                Ok(crate::devices::Decision::Deny) => Err(crate::screen_here::SAID_NO.into()),
+                Ok(crate::devices::Decision::NoAnswer) => Err(crate::screen_here::NO_ANSWER.into()),
+                Err(e) => Err(format!("the question couldn't be shown there: {}", e.chars().take(200).collect::<String>())),
+            },
+            m = ws.next() => match m {
+                None | Some(Err(_)) | Some(Ok(Message::Close(_))) => return Err("the viewer left".into()),
+                Some(Ok(Message::Text(t))) => { let v: Value = serde_json::from_str(&t).unwrap_or_default(); if v["t"] == "end" || (v["t"] == "left" && seat_of(&v, seats_on) == Some(seat)) { return Err("the viewer left".into()); }
+                    if seats_on && t.len() <= 4096 && kept.len() < 64 { kept.push_back(t.to_string()); } }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// The answer to a question about a viewer who came while others watch.
+type Answer = std::pin::Pin<Box<dyn std::future::Future<Output = std::result::Result<crate::devices::Decision, String>> + Send>>;
+/// Whether a viewer of this computer's own screen is an Owner: by its own key list when the device signed, else in the
+/// pavilion's words. A pavilion that says nothing is one from before the screen could be shared: only Owners came then.
+fn is_owner(proved_owner: bool, proved: bool, told: Option<&Value>) -> bool {
+    proved_owner || (!proved && told.is_none_or(|w| w["may"].as_array().is_some_and(|l| l.iter().any(|m| m == "pass"))))
+}
+
 /// The stream itself, once its source is known: the relay, each viewer's key, the pictures, the input.
 async fn serve(stream: &str, until: u64, input: bool, start: Start) -> Result<String> {
     let (mut ws, on) = connect_seats(stream).await?;
 
-    // The first viewer's key, then ours, signed.
+    // The first viewer's key, then ours, signed. `told`: who each seat is, in the relay's words (§4h, crowd.rs).
+    let mut told: std::collections::BTreeMap<u8, Value> = Default::default();
     let (first, hello) = tokio::time::timeout(HELLO_WAIT, async {
         while let Some(m) = ws.next().await {
             if let Message::Text(t) = m? {
                 let v: Value = serde_json::from_str(&t).unwrap_or_default();
                 if v["t"] == "hello" { if let Some(n) = seat_of(&v, on) { return Ok::<_, anyhow::Error>((n, v)); } }
+                if v["t"] == "who" && on { if let Some(n) = seat_of(&v, on) { told.insert(n, v); continue; } }
                 if v["t"] == "end" { bail!("the relay ended it before the viewer came"); }
             }
         }
@@ -434,10 +492,11 @@ async fn serve(stream: &str, until: u64, input: bool, start: Start) -> Result<St
     // Who it is, when their device says (viewer.rs): before the key, and before anything is captured. A camera's session
     // already has the person's Allow here, and no screen.
     let is_host = matches!(start, Start::Host { .. });
+    if is_host && crate::screen_here::was_taken() { LOCKED.store(true, Ordering::SeqCst); } // taken back before the node restarted
     let is_screen = !matches!(start, Start::Camera(_));
     let is_emulator = matches!(start, Start::Emulator(_));
-    let who = |v: &Value| if is_screen { crate::viewer::check_now(is_host, is_emulator, stream, v) } else { Ok(None) };
-    let proved = match who(&hello) {
+    let who = |v: &Value| if is_host { crate::viewer::check_own_now(stream, v) } else if is_screen { crate::viewer::check_now(false, is_emulator, stream, v).map(|n| (n, false)) } else { Ok((None, false)) };
+    let (proved, first_owner) = match who(&hello) {
         Ok(p) => p,
         Err(why) => {
             let _ = ws.send(Message::text(json!({ "t": "none", "why": why.chars().take(300).collect::<String>() }).to_string())).await;
@@ -445,6 +504,18 @@ async fn serve(stream: &str, until: u64, input: bool, start: Start) -> Result<St
             bail!("a viewer was refused: {why}");
         }
     };
+    // This computer's own screen, asked each time: the person here says yes to this viewer before anything is captured.
+    let mut kept: std::collections::VecDeque<String> = Default::default();
+    // Where its choice is "without asking", that is for Owners: a member it is shared with is asked about as well (§4h).
+    if is_host && crate::screen_here::asks(crate::screen_here::who(), crate::screen_here::team(), is_owner(first_owner, proved.is_some(), told.get(&first))) {
+        let name: String = proved.as_deref().or(if let Start::Host { by, .. } = &start { Some(by.as_str()) } else { None }).unwrap_or("Someone").chars().filter(|c| !c.is_control()).take(80).collect();
+        if let Err(why) = let_in(&mut ws, &crate::screen_here::question(&name, proved.is_some(), input, now_ms() / 1000), first, on, &mut kept).await {
+            let _ = ws.send(Message::text(json!({ "t": "none", "why": why }).to_string())).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), ws.close(None)).await;
+            bail!("its screen wasn't shown: {why}");
+        }
+    }
+    let _let_in = is_host.then(LetIn::new);
     let (mut seat, my_pub, sig) = agree(stream, hello["pub"].as_str().unwrap_or_default())?;
     seat.h264 = says_h264(&hello);
     let mut seats: std::collections::BTreeMap<u8, Seat> = std::collections::BTreeMap::new();
@@ -463,6 +534,14 @@ async fn serve(stream: &str, until: u64, input: bool, start: Start) -> Result<St
     // their first input in this stream (M3, security audit 3 Dec 2026), whatever the relay says about the hand.
     let mut ask_first = matches!(start, Start::Host { ask: true, .. });
     let mut allowed: std::collections::BTreeSet<u8> = std::collections::BTreeSet::new();
+    // Several people (§4h): who is here and what each sends the others, opened and sealed here alone. `shown_hand`: whose
+    // the hand is as they were told. The next viewers of this computer's own screen are asked about one at a time.
+    let mut crowd = (on && is_screen).then(crate::crowd::Crowd::default);
+    if let Some(c) = &mut crowd { for (n, w) in &told { c.who(*n, w, names.get(n).map(String::as_str)); } c.greet(); }
+    let mut shown_hand: Option<u8> = None;
+    let mut waiting: std::collections::VecDeque<(u8, Value, Option<String>)> = Default::default();
+    let mut question: Option<(u8, Value, Option<String>, Answer)> = None;
+    let mut admit: Option<(u8, Value, Option<String>)> = None;
     let started = match start { Start::Sandbox(name) => Source::start(&name, input).await, Start::Host { helper, by, control, window, .. } => Source::host(&helper, &by, control, seats_h264(&seats), window).await,
         Start::MacVm(job) => Source::mac_vm(&job), Start::Emulator(d) => Source::emulator(d).await, Start::Camera(rx) => Ok(Source::Camera { rx, again: true }) };
     let mut src = match started {
@@ -490,7 +569,7 @@ async fn serve(stream: &str, until: u64, input: bool, start: Start) -> Result<St
     // was dropped there (a slow link), so a whole screen follows once `last_full` allows.
     let (mut rtc, mut behind) = (crate::rtc::Peers::new(crate::rtc::Opts::machine()), false);
     let to_seat = |n: u8, mut m: Value| { if on { m["v"] = json!(n); } Message::text(m.to_string()) };
-    let mut screen_check = tokio::time::interval(Duration::from_secs(5));
+    let mut screen_check = tokio::time::interval(Duration::from_secs(if is_host { 1 } else { 5 })); // the Mac's own: who closes it there isn't watched on
     let mut taken = TAKEN.load(Ordering::SeqCst);
     let why: Result<String> = async {
         loop {
@@ -505,9 +584,55 @@ async fn serve(stream: &str, until: u64, input: bool, start: Start) -> Result<St
                     src.say_hand(false).await;
                 }
             }
+            // Another viewer let in: their own key, and the whole screen so they have a picture at once.
+            if let Some((n, v, name)) = admit.take() {
+                if let Ok((mut s, p, g)) = agree(stream, v["pub"].as_str().unwrap_or_default()) {
+                    s.h264 = says_h264(&v);
+                    match name { Some(x) => { names.insert(n, x); } None => { names.remove(&n); } }
+                    seats.insert(n, s);
+                    tx.send(key_msg(n, &p, &g)).await.context("sending")?;
+                    src.set_h264(seats_h264(&seats)).await; // tiles for everyone when the new viewer can't decode H.264
+                    src.keyframe().await; last_full = tokio::time::Instant::now();
+                    if let Some(c) = &mut crowd { if let Some(w) = told.get(&n) { c.who(n, w, names.get(&n).map(String::as_str)); } c.greet(); }
+                }
+            }
+            // The next one to ask the person here about.
+            if question.is_none() {
+                if let Some((n, v, name)) = waiting.pop_front() {
+                    let said = name.clone().unwrap_or_else(|| told.get(&n).map_or(String::new(), |w| crate::crowd::clean_name(w["name"].as_str().unwrap_or_default())));
+                    let q = crate::screen_here::question(if said.is_empty() { "Someone" } else { &said }, name.is_some(), input, now_ms() / 1000);
+                    question = Some((n, v, name, Box::pin(async move { crate::devices::platform_ask(&q).await })));
+                }
+            }
+            // What the others are to know: who is here, where they point, who controls. Sealed to each with their own key.
+            let mut nap = None;
+            if let Some(c) = &mut crowd {
+                if shown_hand != hand { if let Some(h) = shown_hand { c.gave(h, false); } if let Some(h) = hand { c.gave(h, true); } shown_hand = hand; }
+                for (n, m) in c.take(now_ms(), |n| seats.contains_key(&n)) {
+                    let Some(s) = seats.get_mut(&n) else { continue };
+                    s.n += 1;
+                    let d = crate::signing::b64(&seal(&s.key, stream, s.n, m.to_string().into_bytes())?);
+                    tx.send(Message::text(json!({ "t": "pt", "v": n, "d": d }).to_string())).await.context("sending")?;
+                }
+                nap = c.next(now_ms()).map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms.max(5)));
+            }
             let plain = tokio::select! {
                 _ = tokio::time::sleep_until(deadline) => return Ok("its time is up".into()),
-                m = rx.next() => match m {
+                _ = tokio::time::sleep_until(nap.unwrap_or(deadline)), if nap.is_some() => continue, // a pointer is due, or rests
+                d = async { match question.as_mut() { Some(q) => q.3.as_mut().await, None => std::future::pending().await } }, if question.is_some() => {
+                    let Some((n, v, name, _)) = question.take() else { continue };
+                    let no = match d {
+                        Ok(crate::devices::Decision::Allow) if crate::screen_here::who() == crate::screen_here::Who::Nobody => crate::screen_here::WORDS.to_string(), // closed while the question was up
+                        Ok(crate::devices::Decision::Allow) => { admit = Some((n, v, name)); continue; }
+                        Ok(crate::devices::Decision::Deny) => crate::screen_here::SAID_NO.into(),
+                        Ok(crate::devices::Decision::NoAnswer) => crate::screen_here::NO_ANSWER.into(),
+                        Err(e) => format!("the question couldn't be shown there: {}", e.chars().take(200).collect::<String>()),
+                    };
+                    refused.insert(n);
+                    tx.send(to_seat(n, json!({ "t": "end", "why": no }))).await.context("sending")?;
+                    continue;
+                }
+                m = async { match kept.pop_front() { Some(t) => Some(Ok(Message::text(t))), None => rx.next().await } } => match m {
                     None | Some(Err(_)) => return Ok("the relay closed".into()),
                     Some(Ok(Message::Close(_))) => return Ok("the viewer left".into()),
                     Some(Ok(Message::Text(t))) => {
@@ -515,22 +640,34 @@ async fn serve(stream: &str, until: u64, input: bool, start: Start) -> Result<St
                         let v: Value = serde_json::from_str(&t).unwrap_or_default();
                         if v["t"] == "end" { return Ok(v["why"].as_str().unwrap_or("ended").chars().take(120).collect()); }
                         let Some(n) = seat_of(&v, on) else { continue };
-                        // Another viewer arrives (seats): its own key, and the whole screen so it has a picture at once.
-                        if v["t"] == "hello" && on && !seats.contains_key(&n) && !refused.contains(&n) && seats.len() < 32 {
+                        // Another viewer arrives (seats): let in at the top of the loop, after the person here where they are asked.
+                        if v["t"] == "hello" && on && !seats.contains_key(&n) && !refused.contains(&n) && seats.len() < 32 && !waiting.iter().any(|w| w.0 == n) && question.as_ref().is_none_or(|q| q.0 != n) {
                             match who(&v) {
-                                Ok(Some(name)) => { names.insert(n, name); }
-                                Ok(None) => { names.remove(&n); }
-                                Err(why) => { refused.insert(n); tx.send(to_seat(n, json!({ "t": "end", "why": why.chars().take(300).collect::<String>() }))).await.context("sending")?; continue; }
+                                Err(why) => { refused.insert(n); tx.send(to_seat(n, json!({ "t": "end", "why": why.chars().take(300).collect::<String>() }))).await.context("sending")?; }
+                                Ok((name, owner)) if is_host && crate::screen_here::asks(crate::screen_here::who(), crate::screen_here::team(), is_owner(owner, name.is_some(), told.get(&n))) => {
+                                    tx.send(to_seat(n, json!({ "t": "wait", "why": "Waiting for the person at the computer to allow it" }))).await.context("sending")?;
+                                    waiting.push_back((n, v, name));
+                                }
+                                Ok((name, _)) => admit = Some((n, v, name)),
                             }
-                            if let Ok((mut s, p, g)) = agree(stream, v["pub"].as_str().unwrap_or_default()) {
-                                s.h264 = says_h264(&v);
-                                seats.insert(n, s);
-                                tx.send(key_msg(n, &p, &g)).await.context("sending")?;
-                                src.set_h264(seats_h264(&seats)).await; // tiles for everyone when the new viewer can't decode H.264
-                                src.keyframe().await; last_full = tokio::time::Instant::now();
-                            }
+                            continue;
+                        }
+                        // Who a seat is, or that it changed: a word of the relay's own, as `left` and `hand` are.
+                        if v["t"] == "who" && on { if let Some(c) = &mut crowd { c.who(n, &v, names.get(&n).map(String::as_str)); } told.insert(n, v); continue; }
+                        // A viewer's own pointer, and what they say of the hand: opened with their key, so nobody speaks for another.
+                        if v["t"] == "pt" || v["t"] == "say" {
+                            let (Some(c), Some(s)) = (&mut crowd, seats.get_mut(&n)) else { continue };
+                            let Some((k, p)) = v["d"].as_str().and_then(|d| open_input(&s.in_key, stream, d, s.last_in)) else { continue };
+                            s.last_in = k;
+                            if v["t"] == "pt" { c.point(n, &p, now_ms()); }
+                            else if let Some((to, by)) = c.say(n, &p, now_ms()) { tx.send(Message::text(json!({ "t": "hand_to", "v": to, "by": by }).to_string())).await.context("sending")?; }
+                            continue;
                         }
                         if v["t"] == "left" && on {
+                            // A question about them still up goes away with them, so its answer lets nobody in.
+                            waiting.retain(|w| w.0 != n); if question.as_ref().is_some_and(|q| q.0 == n) { question = None; }
+                            if let Some(c) = &mut crowd { c.left(n); } if shown_hand == Some(n) { shown_hand = None; }
+                            told.remove(&n); names.remove(&n);
                             seats.remove(&n); rtc.remove(n);
                             seat_left(n, &mut allowed, &mut asking); refused.remove(&n);
                             src.set_h264(seats_h264(&seats)).await;
@@ -586,7 +723,7 @@ async fn serve(stream: &str, until: u64, input: bool, start: Start) -> Result<St
                     continue;
                 }
                 _ = tokio::time::sleep_until(last_full + Duration::from_secs(2)), if behind => { behind = false; src.keyframe().await; last_full = tokio::time::Instant::now(); continue; }
-                // This computer's own screen: its root-owned switch is read again every few seconds (security review
+                // This computer's own screen: its root-owned switch and the person's own (screen_here.rs) are read again every second (security review
                 // 30 Nov, #3). Turned off at the computer, the stream ends; control off, input stops at once.
                 _ = screen_check.tick() => {
                     // Paused by the owner at this computer (M6): every stream ends, whatever it shows.
@@ -594,8 +731,10 @@ async fn serve(stream: &str, until: u64, input: bool, start: Start) -> Result<St
                     // `screens: signed` written since: a stream with a viewer who proved nothing ends (they may open it again, signed).
                     if is_screen && (if is_host { crate::viewer::own_signed() } else { crate::viewer::signed_only() }) && seats.keys().any(|n| !names.contains_key(n)) { return Ok("this computer now shows this screen only to signed devices".into()); }
                     if !is_host { continue; }
+                    // Taken back in a stream of another pavilion on this computer: here too (one screen, one person).
+                    if !LOCKED.load(Ordering::SeqCst) && crate::screen_here::was_taken() { LOCKED.store(true, Ordering::SeqCst); TAKEN.fetch_add(1, Ordering::SeqCst); }
                     let (sc, _) = crate::ceiling::load_screen();
-                    if !sc.watch { return Ok("its screen was switched off at the computer".into()); }
+                    if crate::screen_here::refusal(&sc, None, crate::screen_here::who()).is_some() { return Ok(if sc.watch { crate::screen_here::WORDS.into() } else { "its screen was switched off at the computer".into() }); }
                     if !sc.control && takes_input.load(Ordering::Relaxed) {
                         takes_input.store(false, Ordering::Relaxed); touched = false;
                         src.drop_control().await;
@@ -627,7 +766,7 @@ async fn serve(stream: &str, until: u64, input: bool, start: Start) -> Result<St
                     // The viewer it was asked for is gone: whatever the answer, nobody gets the hand from it.
                     b'A' | b'D' if asking == Some(NOBODY) => { asking = None; src.say_hand(hand.is_some()).await; }
                     b'Y' => {
-                        LOCKED.store(true, Ordering::SeqCst);
+                        LOCKED.store(true, Ordering::SeqCst); crate::screen_here::keep_taken(true);
                         taken = TAKEN.fetch_add(1, Ordering::SeqCst) + 1;
                         allowed.clear();
                         takes_input.store(false, Ordering::Relaxed); touched = false;
@@ -638,7 +777,7 @@ async fn serve(stream: &str, until: u64, input: bool, start: Start) -> Result<St
                     }
                     b'P' => if let Some(h) = hand { tx.send(to_seat(h, json!({ "t": "paused", "on": why == "1" }))).await.context("sending")?; },
                     b'A' => if let Some(n) = asking.take() {
-                        LOCKED.store(false, Ordering::SeqCst);
+                        LOCKED.store(false, Ordering::SeqCst); crate::screen_here::keep_taken(false);
                         allowed.insert(n);
                         src.restore_control(); takes_input.store(input && src.takes_input(), Ordering::Relaxed);
                         hand = Some(n);
@@ -674,11 +813,11 @@ async fn serve(stream: &str, until: u64, input: bool, start: Start) -> Result<St
 pub fn guest_name(uname_m: &str) -> Option<&'static str> {
     match uname_m.trim() { "aarch64" | "arm64" => Some("pavilion-screen-linux-aarch64"), "x86_64" | "amd64" => Some("pavilion-screen-linux-x86_64"), _ => None }
 }
-/// Where the node finds the guest builds (node/screen-guest/build.sh): PAVILION_SCREEN_GUEST_DIR, else beside its own
+/// Where the node finds the guest builds (node/screen-guest/build.sh): PAVILION_SCREEN_GUEST_DIR (a development build only), else beside its own
 /// executable, else the app bundle's Resources.
 fn guest_file(name: &str) -> Option<std::path::PathBuf> {
     let mut dirs: Vec<std::path::PathBuf> = vec![];
-    if let Ok(d) = std::env::var("PAVILION_SCREEN_GUEST_DIR") { dirs.push(d.into()); }
+    if let Some(d) = crate::dev_env("PAVILION_SCREEN_GUEST_DIR") { dirs.push(d.into()); }
     if let Some(d) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())) { dirs.push(d.join("../Resources")); dirs.push(d); }
     dirs.into_iter().map(|d| d.join(name)).find(|p| p.is_file())
 }
@@ -1211,6 +1350,13 @@ mod tests {
     }
 
     #[test]
+    fn an_owner_is_known_by_the_key_list_first_and_by_the_pavilions_word_only_without_one() {
+        let (owner, member) = (json!({ "may": ["watch", "control", "pass"] }), json!({ "may": ["watch", "control"] }));
+        assert!(is_owner(true, true, Some(&member)) && is_owner(false, false, Some(&owner)) && is_owner(false, false, None));
+        assert!(!is_owner(false, true, Some(&owner)), "a signed Operator is no Owner, whatever the pavilion says");
+        assert!(!is_owner(false, false, Some(&member)));
+    }
+    #[test]
     fn a_guest_build_for_each_processor() {
         assert_eq!(guest_name("aarch64\n"), Some("pavilion-screen-linux-aarch64"));
         assert_eq!(guest_name("x86_64"), Some("pavilion-screen-linux-x86_64"));
@@ -1244,6 +1390,42 @@ mod tests {
         let mut other = sealed[12..].to_vec();
         assert!(kb.open_in_place(aead::Nonce::try_assume_unique_for_key(&sealed[..12]).unwrap(), aead::Aad::from(b"str_y"), &mut other).is_err(), "bound to its stream");
         assert_eq!(transcript("str_x", "V", "N"), "pavilion-stream-v1\nstr_x\nV\nN");
+    }
+
+    /// What HKDF gives for a fixed secret under a hybrid key's salt: gate/test/stream-key.test.ts reads this same line.
+    const HYBRID_VECTOR: &str = "2886f846e95f69cc6a7c242361b9a148b859e06e4dd15e32ccf82f16f078fb3a";
+    #[test]
+    fn a_viewer_with_both_keys_gets_both_and_one_without_gets_the_old_one() {
+        use aws_lc_rs::kem;
+        let rng = SystemRandom::new();
+        let point = || { let k = agreement::EphemeralPrivateKey::generate(&agreement::ECDH_P256, &rng).unwrap(); let p = k.compute_public_key().unwrap().as_ref().to_vec(); (k, p) };
+        let opens = |key: &aead::LessSafeKey, sealed: &[u8]| { let mut b = sealed[12..].to_vec(); key.open_in_place(aead::Nonce::try_assume_unique_for_key(&sealed[..12]).unwrap(), aead::Aad::from(b"str_x"), &mut b).map(|p| p.to_vec()).ok() };
+        // Both: 65 + 1184 bytes out, 65 + 1088 back, and the key needs both secrets.
+        let dk = kem::DecapsulationKey::generate(&kem::ML_KEM_768).unwrap();
+        let (mine, p) = point();
+        let v = crate::signing::b64(&[p.as_slice(), dk.encapsulation_key().unwrap().key_bytes().unwrap().as_ref()].concat());
+        let (key, _, my_pub) = agree_keys("str_x", &v).unwrap();
+        let back = crate::signing::unb64(&my_pub).unwrap();
+        assert_eq!(back.len(), 65 + 1088);
+        let shared = dk.decapsulate(kem::Ciphertext::from(&back[65..])).unwrap();
+        let ecdh = agreement::agree_ephemeral(mine, &agreement::UnparsedPublicKey::new(&agreement::ECDH_P256, &back[..65]), |s| s.to_vec()).unwrap();
+        let salt = hybrid_salt("str_x", &v, &my_pub);
+        let sealed = seal(&key, "str_x", 1, b"tiles".to_vec()).unwrap();
+        assert_eq!(opens(&derive(&[shared.as_ref(), &ecdh].concat(), &salt, b"node->viewer").unwrap(), &sealed).unwrap(), b"tiles");
+        for wrong in [ecdh.clone(), shared.as_ref().to_vec(), [&ecdh, shared.as_ref()].concat()] { assert!(opens(&derive(&wrong, &salt, b"node->viewer").unwrap(), &sealed).is_none(), "one half, or the wrong order, opens nothing"); }
+        // One: exactly as before.
+        let (mine, p) = point();
+        let (key, _, my_pub) = agree_keys("str_x", &crate::signing::b64(&p)).unwrap();
+        let back = crate::signing::unb64(&my_pub).unwrap();
+        assert_eq!(back.len(), 65);
+        let theirs = agreement::agree_ephemeral(mine, &agreement::UnparsedPublicKey::new(&agreement::ECDH_P256, &back), |s| seal_key(s, "str_x")).unwrap().unwrap();
+        assert_eq!(opens(&theirs, &seal(&key, "str_x", 1, b"tiles".to_vec()).unwrap()).unwrap(), b"tiles");
+        for n in [0usize, 64, 66, 1184, 1248, 1250] { assert!(agree_keys("str_x", &crate::signing::b64(&vec![4u8; n])).is_err(), "{n} bytes"); }
+        // The same derivation as the console's and the Worker's (HKDF's raw output, from a fixed secret).
+        struct Len; impl hkdf::KeyType for Len { fn len(&self) -> usize { 32 } }
+        let mut out = [0u8; 32];
+        hkdf::Salt::new(hkdf::HKDF_SHA256, hybrid_salt("str_x", "V", "N").as_bytes()).extract(&[7u8; 64]).expand(&[b"node->viewer"], Len).unwrap().fill(&mut out).unwrap();
+        assert_eq!(out.iter().map(|b| format!("{b:02x}")).collect::<String>(), HYBRID_VECTOR);
     }
 
     #[test]

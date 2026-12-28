@@ -24,22 +24,61 @@ pub struct State {
     pub last_seq: u64,
 }
 
-/// The owner's stop switch (`pavilion-node pause`): while this file exists the node takes no work at all. It is the
-/// owner's at the machine; nothing the pavilion sends can remove it (security audit 23 Nov 2026 #4).
-pub fn pause_file() -> PathBuf { dir().join("paused") }
-pub fn paused() -> bool { pause_file().exists() }
+/// The owner's stop switch (`pavilion-node pause`): while this file exists the node takes no work at all, of any
+/// pavilion. It is the owner's at the machine; nothing the pavilion sends can remove it (security audit 23 Nov 2026 #4).
+pub fn pause_file() -> PathBuf { root().join("paused") }
+/// The pause of this one pavilion (`pavilion-node pause --pavilion <name>`): the others go on.
+pub fn pause_here_file() -> PathBuf { dir().join("paused-pavilion") }
+/// Whether this process's pavilion takes no work: the whole computer is paused, or this pavilion is, or it is being left.
+pub fn paused() -> bool { pause_file().exists() || pause_here_file().exists() || dir().join("leaving").exists() }
 
 /// A machine its pavilion removed (link.rs, security audit 3 Dec 2026 L3): while this file is here `run` stops at once
 /// with its words, and `join` may replace the key. Written only by this node.
 pub fn removed_file() -> PathBuf { dir().join("removed") }
-pub fn removed() -> Option<String> { std::fs::read_to_string(removed_file()).ok().map(|t| t.trim().to_string()) }
+pub fn removed() -> Option<String> { removed_in(&dir()) }
+pub fn removed_in(d: &std::path::Path) -> Option<String> { std::fs::read_to_string(d.join("removed")).ok().map(|t| t.trim().to_string()) }
 
 /// The folder a test node was given (`PAVILION_NODE_HOME`); None in a release, which has the one `dir` says. Everything
 /// that treats such a node differently asks here: half of it used to read the variable in a release too, where the node
 /// then ran on the computer's own folder but took itself for a test one (audit of 21 Dec 2026).
 pub fn own_home() -> Option<String> { if cfg!(debug_assertions) || cfg!(test) { std::env::var("PAVILION_NODE_HOME").ok().filter(|h| !h.is_empty()) } else { None } }
+
+/// The pavilion this process works for when it isn't the first one: its folder's name under `<root>/pavilions/`
+/// (pavilions.rs, docs/MACHINES.md "One machine, several pavilions"). Set once, before anything is read, from this
+/// program's own `--pavilion`; never from the environment, and never a path.
+static CHOSEN: std::sync::RwLock<Option<&'static str>> = std::sync::RwLock::new(None);
+/// Works for the pavilion in `<root>/pavilions/<id>` from here on. One per process; only a window that adds pavilions
+/// goes back to the first one when it is done (`unchoose`).
+pub fn choose(id: &str) -> Result<()> {
+    if !folder_ok(id) { return Err(anyhow!("that isn't a pavilion on this computer")); }
+    let mut c = CHOSEN.write().unwrap_or_else(|p| p.into_inner());
+    if c.is_some_and(|c| c != id) { return Err(anyhow!("this command works for one pavilion at a time")); }
+    *c = Some(Box::leak(id.to_string().into_boxed_str()));
+    Ok(())
+}
+/// After a join (pavilions.rs `Joining`): never in a process that runs a pavilion's work.
+pub fn unchoose() {
+    *CHOSEN.write().unwrap_or_else(|p| p.into_inner()) = None;
+    *CACHE.lock().unwrap_or_else(|p| p.into_inner()) = None;
+}
+/// A folder name this node gives: `pv-` and 12 hex digits (pavilions.rs `folder_of`). Nothing else is ever joined to a path.
+pub fn folder_ok(id: &str) -> bool { id.len() == 15 && id.starts_with("pv-") && id[3..].bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) }
+/// The folder of the pavilion this process works for; None for the first one, whose folder is `root` itself.
+pub fn chosen() -> Option<&'static str> { *CHOSEN.read().unwrap_or_else(|p| p.into_inner()) }
+/// Whether this process works for the first pavilion: the one that also looks after the computer (updates, VM storage).
+pub fn first() -> bool { chosen().is_none() }
+/// Where the pavilions after the first one live.
+pub fn pavilions_dir() -> PathBuf { root().join("pavilions") }
+/// What a second pavilion's sandboxes carry in their names, so two pavilions can't meet in one name; nothing for the first.
+pub fn box_tag() -> String { box_tag_of(chosen()) }
+pub fn box_tag_of(id: Option<&str>) -> String { id.map(|i| format!("x{}-", &i[3..11])).unwrap_or_default() }
+
+/// The folder of the pavilion this process works for: its key, its lists, its limits, its jobs' files.
+pub fn dir() -> PathBuf { match chosen() { Some(id) => pavilions_dir().join(id), None => root() } }
+/// The node's own folder on this computer: the first pavilion's, and what belongs to the computer (`MACHINE_KEYS`, the
+/// pause of everything, who can see the screen, the line for its job places).
 #[cfg_attr(windows, allow(unreachable_code))]
-pub fn dir() -> PathBuf {
+pub fn root() -> PathBuf {
     // Development and test builds only (security audit 23 Nov 2026): in a release, whatever can set this process's
     // environment (a LaunchAgent the user can edit) could point the node at another folder, past its pause file.
     if let Some(d) = own_home() { return PathBuf::from(d); }
@@ -185,6 +224,12 @@ pub fn forget_unfinished_join() -> Result<bool> {
     if st.exists() { return Ok(false); }
     forget_key_in(store().as_deref(), &key_file())
 }
+/// This pavilion's key goes for good, everywhere it is kept (pavilions.rs `leave`).
+pub fn forget_keys() -> Result<()> {
+    forget_key_in(store().as_deref(), &key_file())?;
+    if let Some(p) = pending_store() { p.delete().map_err(|e| anyhow!(e))?; }
+    Ok(())
+}
 fn forget_key_in(store: Option<&dyn KeyStore>, file: &std::path::Path) -> Result<bool> {
     let held = store.map_or(Ok(false), |s| s.delete()).map_err(|e| anyhow!(e))?;
     let filed = file.exists();
@@ -323,8 +368,9 @@ pub fn key_place() -> String {
     }
 }
 
-pub fn load() -> Result<State> {
-    let p = dir().join("state.json");
+pub fn load() -> Result<State> { load_in(&dir()) }
+pub fn load_in(d: &std::path::Path) -> Result<State> {
+    let p = d.join("state.json");
     Ok(serde_json::from_slice(&std::fs::read(&p).with_context(|| format!("no state at {}; run `pavilion-node join` first", p.display()))?)?)
 }
 pub fn save(s: &State) -> Result<()> { write_private(&dir().join("state.json"), &serde_json::to_vec_pretty(s)?) }
@@ -398,17 +444,36 @@ fn sync_dir(d: &std::path::Path) -> Result<()> {
 #[cfg(windows)]
 fn sync_dir(_: &std::path::Path) -> Result<()> { Ok(()) }
 
-/// The node's settings (config.json): `vm_storage`, `model_storage`. Missing or damaged reads as empty.
-pub fn config() -> serde_json::Value {
-    std::fs::read(dir().join("config.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).filter(|v| v.is_object()).unwrap_or_else(|| serde_json::json!({}))
+/// Settings that are the computer's, not a pavilion's: every pavilion on it reads them from the one file in `root`. The
+/// rest (simulators, local models, programs, the network list…) says what a pavilion may use, so each has its own, and a
+/// new one starts with none of the first one's.
+pub const MACHINE_KEYS: [&str; 13] = ["guard", "vm_storage", "vm_storage_image", "model_storage", "models_off", "keep_awake", "update_wait_days", "release_url",
+    "terminal_command", "macos_vm", "agent_image", "host_image", "rosetta_images"];
+pub fn config_at(d: &std::path::Path) -> serde_json::Value {
+    std::fs::read(d.join("config.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).filter(|v| v.is_object()).unwrap_or_else(|| serde_json::json!({}))
 }
+/// The settings as one pavilion sees them: its own, and the computer's from `machine`.
+pub fn config_of(own: &serde_json::Value, machine: &serde_json::Value) -> serde_json::Value {
+    let mut c = own.clone();
+    if let Some(o) = c.as_object_mut() {
+        for k in MACHINE_KEYS { o.remove(k); if let Some(v) = machine.get(k) { o.insert(k.into(), v.clone()); } }
+        // A model of this computer goes to another pavilion only when it was switched on for that one (`"model_relay": "on"`).
+        if own["model_relay"] != "on" { o.insert("model_relay".into(), "off".into()); }
+        o.remove("live"); // live sessions run a server and firewall rules of the whole computer: the first pavilion's only
+    }
+    c
+}
+/// The node's settings (config.json): `vm_storage`, `model_storage`. Missing or damaged reads as empty.
+pub fn config() -> serde_json::Value { if first() { config_at(&root()) } else { config_of(&config_at(&dir()), &config_at(&root())) } }
 /// Sets one setting, keeping the others. Written owner-only like the key: it names where VM disks live and which disk
 /// image the node attaches.
 pub fn set_config(key: &str, value: serde_json::Value) -> Result<()> {
-    let _one = file_lock(&make_dir()?.join("config.lock"));
-    let mut c = config();
+    make_dir()?;
+    let d = if MACHINE_KEYS.contains(&key) { root() } else { dir() };
+    let _one = file_lock(&d.join("config.lock"));
+    let mut c = config_at(&d);
     c[key] = value;
-    write_private(&dir().join("config.json"), &serde_json::to_vec_pretty(&c)?)
+    write_private(&d.join("config.json"), &serde_json::to_vec_pretty(&c)?)
 }
 
 /// One `pavilion-node run` per computer: two would hold the same machine's link and take turns being kicked off it
@@ -451,17 +516,19 @@ pub(crate) fn try_lock(path: &std::path::Path) -> Result<Option<std::fs::File>> 
     }
 }
 
-/// The pid of the `pavilion-node run` holding this computer's lock, if one does.
+/// The pid of the `pavilion-node run` holding this pavilion's lock, if one does.
+pub fn run_holder() -> Option<u32> { run_holder_in(&dir()) }
+/// The same for another pavilion's folder on this computer: while its process lives, whatever became of its files.
 #[cfg(unix)]
-pub fn run_holder() -> Option<u32> {
+pub fn run_holder_in(d: &std::path::Path) -> Option<u32> {
     use std::os::unix::io::AsRawFd;
-    let f = std::fs::File::open(dir().join("run.lock")).ok()?;
+    let f = std::fs::File::open(d.join("run.lock")).ok()?;
     if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 { return None; }
-    std::fs::read_to_string(dir().join("run.lock")).ok()?.trim().parse().ok()
+    std::fs::read_to_string(d.join("run.lock")).ok()?.trim().parse().ok()
 }
 #[cfg(windows)]
-pub fn run_holder() -> Option<u32> {
-    let path = dir().join("run.lock");
+pub fn run_holder_in(d: &std::path::Path) -> Option<u32> {
+    let path = d.join("run.lock");
     if !path.is_file() || std::fs::OpenOptions::new().write(true).open(&path).is_ok() { return None; }
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }

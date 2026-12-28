@@ -475,15 +475,15 @@ impl Side for Real {
 }
 
 #[cfg(target_os = "macos")]
-async fn platform_ask(a: &Ask) -> Result<Decision, String> { helper::ask(a).await }
+pub(crate) async fn platform_ask(a: &Ask) -> Result<Decision, String> { helper::ask(&crate::pavilions::said_by(a)).await }
 #[cfg(target_os = "macos")]
 async fn platform_preview(p: &Preview) -> Result<bool, String> { helper::preview(p).await }
 #[cfg(windows)]
-async fn platform_ask(a: &Ask) -> Result<Decision, String> { windows::ask(a).await }
+pub(crate) async fn platform_ask(a: &Ask) -> Result<Decision, String> { windows::ask(a).await }
 #[cfg(windows)]
 async fn platform_preview(p: &Preview) -> Result<bool, String> { windows::preview(p).await }
 #[cfg(not(any(target_os = "macos", windows)))]
-async fn platform_ask(_a: &Ask) -> Result<Decision, String> { Err("this system has no way to ask the person at the computer yet".into()) }
+pub(crate) async fn platform_ask(_a: &Ask) -> Result<Decision, String> { Err("this system has no way to ask the person at the computer yet".into()) }
 #[cfg(not(any(target_os = "macos", windows)))]
 async fn platform_preview(_p: &Preview) -> Result<bool, String> { Err("no preview on this system yet".into()) }
 
@@ -704,8 +704,30 @@ async fn scan_standard(kind: &str, rest: &[&str]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// What a test would take of the person here, in the words of its question; None for one that takes nothing of theirs.
+fn takes(op: &Op) -> Option<&'static str> {
+    match op {
+        Op::CameraSnapshot { .. } => Some("take one photo with this computer's camera"),
+        Op::CameraClip { .. } | Op::LiveVideo { .. } => Some("film with this computer's camera"),
+        Op::RecordAudio { .. } => Some("record with this computer's microphone"),
+        Op::ScreenCapture => Some("take a picture of this screen"),
+        Op::Location { .. } => Some("read where this computer is"),
+        _ => None,
+    }
+}
+/// Any program of this user can type this command, and the app that runs it has the camera, the microphone and the
+/// screen allowed: so the person at the computer is asked first, in the app's own window, whoever typed it (audit, 27 Dec 2026).
+async fn asked_first(op: &Op, ask: impl std::future::Future<Output = Result<Decision, String>>) -> anyhow::Result<()> {
+    if takes(op).is_none() { return Ok(()); }
+    match ask.await.map_err(|e| anyhow::anyhow!(e))? {
+        Decision::Allow => Ok(()),
+        Decision::Deny => anyhow::bail!("not allowed at this computer, so nothing was taken"),
+        Decision::NoAnswer => anyhow::bail!("nobody answered at this computer, so nothing was taken"),
+    }
+}
+
 /// Tries one capability here, for the person at this computer (checking permissions): nothing is sent anywhere, and
-/// the ceiling isn't involved, since nobody else asked. The output is saved in the node's folder.
+/// the ceiling isn't involved, since nobody else asked. One that takes something of theirs asks them first. The output is saved in the node's folder.
 async fn test(tool: &str, args: Option<&str>) -> anyhow::Result<()> {
     let args: Value = serde_json::from_str(args.unwrap_or("{}"))?;
     if tool == "ask" {
@@ -721,6 +743,9 @@ async fn test(tool: &str, args: Option<&str>) -> anyhow::Result<()> {
         return Ok(());
     }
     let op = caps::parse(tool, &args, None).map_err(|e| anyhow::anyhow!(e))?;
+    let q = Ask { text: format!("Let a test {}?", takes(&op).unwrap_or("run")), reason: None, agent: "A command on this computer".into(), device: None,
+        detail: "It is kept in the node's folder on this computer and sent nowhere. If you didn't start this test, choose Deny.".into(), presence: false, expires_at: now() + 120 };
+    asked_first(&op, platform_ask(&q)).await?;
     let out = caps::run(&op, "local", &Lent::default()).await.map_err(|e| anyhow::anyhow!(e))?;
     match out {
         Output::Json(v) => println!("{}", serde_json::to_string_pretty(&v)?),
@@ -750,6 +775,29 @@ mod tests {
         clear_captures(&d);
         assert!(!d.join("capture").exists() && !d.join("preview").exists() && d.join("seen.json").exists());
         let _ = std::fs::remove_dir_all(&d);
+    }
+    #[tokio::test]
+    async fn a_test_that_takes_something_of_the_person_asks_them_first() {
+        let takers = || vec![Op::CameraSnapshot { camera: String::new(), max_px: 100 }, Op::CameraClip { camera: String::new(), seconds: 1 }, Op::RecordAudio { seconds: 1 }, Op::ScreenCapture, Op::Location { accuracy_m: 100 }];
+        for t in takers() {
+            let t = &t;
+            assert!(asked_first(t, async { Ok(Decision::Allow) }).await.is_ok(), "{t:?}");
+            for (d, why) in [(Decision::Deny, "not allowed"), (Decision::NoAnswer, "nobody answered")] {
+                assert!(asked_first(t, async move { Ok(d) }).await.unwrap_err().to_string().contains(why), "{t:?}");
+            }
+            // No way to ask is a no, never a yes.
+            assert!(asked_first(t, async { Err("no window".to_string()) }).await.is_err(), "{t:?}");
+        }
+        assert!(asked_first(&Op::LanDiscover { types: vec![], seconds: 1 }, async { panic!("nothing of the person's: not asked") }).await.is_ok());
+    }
+    /// A release never takes the path of one of its helpers from the environment, which any program of this user can set.
+    #[test]
+    fn helpers_are_named_by_the_environment_only_in_a_development_build() {
+        for (src, name) in [(include_str!("helper.rs"), "PAVILION_DEVICES_HELPER"), (include_str!("../sandbox/macos_vm.rs"), "PAVILION_VMHOST"), (include_str!("../stream.rs"), "PAVILION_SCREEN_GUEST_DIR")] {
+            assert!(src.contains(&format!("crate::dev_env(\"{name}\")")), "{name}");
+            for f in ["var", "var_os"] { assert!(!src.contains(&format!("env::{f}(\"{name}\")")), "{name}"); }
+        }
+        assert!(include_str!("../main.rs").contains("fn dev_env(name: &str) -> Option<String> { if cfg!(debug_assertions)"));
     }
     use std::sync::Mutex;
 

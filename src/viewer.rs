@@ -68,6 +68,25 @@ pub fn check(policy: &Policy, st: &State, own_screen: bool, stream: &str, hello:
             if own_screen { ". Or someone at this computer writes screens: any in its ceiling" } else { "" })),
     }
 }
+/// Who opens this computer's own screen (docs/STREAMS.md §4h): the name its own key list has for the device that signed,
+/// and whether that is an Owner's. The screen may be shared with other members by the pavilion's word, which this computer
+/// can't check: their name is proved the same way, and `owner` false makes the caller ask the person here (screen_here.rs `asks`).
+pub fn check_own(policy: &Policy, st: &State, stream: &str, hello: &Value, only: bool, now_ms: u64) -> Result<(Option<String>, bool), String> {
+    if let Some(name) = check(policy, st, true, stream, hello, false, now_ms)? { return Ok((Some(name), true)); }
+    let fields = [("stream", stream.to_string()), ("pub", hello["pub"].as_str().unwrap_or_default().to_string())];
+    if let Some(name) = orders::check_from(policy, st, "watch-mac", "operator", &fields, &hello["proof"], now_ms, &mut |_, _| true)?.by() { return Ok((Some(name), false)); }
+    check(policy, st, true, stream, hello, only, now_ms).map(|n| (n, false))
+}
+/// `check_own` with what this machine holds now.
+pub fn check_own_now(stream: &str, hello: &Value) -> Result<(Option<String>, bool), String> {
+    let only = own_signed();
+    match crate::state::load() {
+        Ok(st) => check_own(&Policy::now(&st), &st, stream, hello, only, orders::now_ms()),
+        Err(_) if only => Err("this machine couldn't read its own state".into()),
+        Err(_) => Ok((None, false)),
+    }
+}
+
 /// `check` with what this machine holds now. Without its state nobody can be checked: refused only where a proof is needed.
 /// `emulator`: where simulator actions need a member's signature, so does watching an emulator.
 pub fn check_now(own_screen: bool, emulator: bool, stream: &str, hello: &Value) -> Result<Option<String>, String> {
@@ -121,6 +140,13 @@ mod tests {
             assert_eq!(go(&h, true, false), Ok(None), "{h}");
             assert!(go(&h, true, true).unwrap_err().contains("signed device"), "{h}");
         }
+        // Its own screen shared with an Operator: known by name, never as an Owner; a stranger is still refused.
+        let own = |h: &Value, only: bool| check_own(&p, &s, STREAM, h, only, NOW);
+        assert!(matches!(own(&hello(&owner, "watch-mac", "mch_one", STREAM, "K", "K"), true), Ok((Some(_), true))));
+        assert!(matches!(own(&hello(&op, "watch-mac", "mch_one", STREAM, "K", "K"), true), Ok((Some(_), false))));
+        assert!(own(&hello(&stranger, "watch-mac", "mch_one", STREAM, "K", "K"), true).is_err());
+        assert!(own(&hello(&op, "watch-mac", "mch_one", STREAM, "K", "EVIL"), false).is_err());
+        assert_eq!(own(&json!({ "t": "hello", "pub": "K" }), false), Ok((None, false)));
         // A damaged key file believes nobody.
         let d = Policy { damaged: Some("x".into()), ..Default::default() };
         assert!(check(&d, &s, true, STREAM, &hello(&owner, "watch-mac", "mch_one", STREAM, "K", "K"), true, NOW).is_err());

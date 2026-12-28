@@ -341,6 +341,8 @@ fn turn_script(harness: &str) -> Result<String> {
 /// What a tool's JSON lines said.
 #[derive(Default, Debug)]
 pub struct Heard { pub text: String, pub failed: bool, pub limited: Option<Option<u64>>, pub signed_out: bool, pub foreign: Option<String>, pub reading: Option<crate::plan_usage::Reading>, calls: HashMap<String, u64>, counted: u64,
+    /// The same tokens by kind, a call at a time, or the whole turn's when the tool says it (spent.rs); and the model.
+    parts: HashMap<String, crate::spent::Parts>, model: String,
     /// Codex says what a turn used only when it ends. Until then a guess, for the budgets: each step sends all there is so far again.
     pub guess: u64, context: u64 }
 impl Heard {
@@ -358,7 +360,10 @@ impl Heard {
             }
             "assistant" => {
                 match v["error"].as_str() { Some("authentication_failed") => self.signed_out = true, Some("rate_limit") => { self.limited.get_or_insert(None); } _ => {} }
-                let n = ["input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"].iter().map(|k| v["message"]["usage"][*k].as_u64().unwrap_or(0)).sum();
+                let p = claude_parts(&v["message"]["usage"]);
+                let n = p.iter().sum();
+                self.parts.insert(v["message"]["id"].as_str().unwrap_or("").into(), p);
+                if let Some(m) = v["message"]["model"].as_str().filter(|m| m.len() <= 80 && !m.starts_with('<')) { self.model = m.into(); }
                 let was = self.calls.insert(v["message"]["id"].as_str().unwrap_or("").into(), n).unwrap_or(0);
                 let more = n.saturating_sub(was);
                 self.counted += more;
@@ -374,10 +379,10 @@ impl Heard {
                 self.text = v["result"].as_str().unwrap_or("").into();
                 self.failed = v["is_error"] == true;
                 // The whole turn's count, when it is more than the calls said (each call's output is counted as it starts).
-                let u = &v["usage"];
-                let n: u64 = ["input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"].iter().map(|k| u[*k].as_u64().unwrap_or(0)).sum();
-                let more = n.saturating_sub(self.counted);
+                let p = claude_parts(&v["usage"]);
+                let more = p.iter().sum::<u64>().saturating_sub(self.counted);
                 self.counted += more;
+                if more > 0 { self.parts = HashMap::from([(String::new(), p)]); }
                 more
             }
             _ => 0,
@@ -390,7 +395,7 @@ impl Heard {
         }
         match v["type"].as_str().unwrap_or("") {
             "item.completed" if v["item"]["type"] == "agent_message" => { self.text = v["item"]["text"].as_str().unwrap_or("").into(); 0 }
-            "turn.completed" => { self.guess = 0; ["input_tokens", "output_tokens"].iter().map(|k| v["usage"][*k].as_u64().unwrap_or(0)).sum() }
+            "turn.completed" => { self.guess = 0; self.codex_parts(&v["usage"]); ["input_tokens", "output_tokens"].iter().map(|k| v["usage"][*k].as_u64().unwrap_or(0)).sum() }
             t @ ("turn.failed" | "error") => {
                 let why = v["error"]["message"].as_str().or(v["message"].as_str()).unwrap_or("");
                 let low = why.to_lowercase();
@@ -402,7 +407,15 @@ impl Heard {
             _ => 0,
         }
     }
+    /// Codex's input count already holds what its cache did.
+    fn codex_parts(&mut self, u: &Value) {
+        let n = |k: &str| u[k].as_u64().unwrap_or(0); let c = n("cached_input_tokens").min(n("input_tokens"));
+        self.parts.insert(self.parts.len().to_string(), [n("input_tokens") - c, n("output_tokens"), 0, c]);
+    }
+    /// What the turn used, by kind. A guess is for the budgets only: it is never said to anyone as a count.
+    pub fn used(&self) -> (crate::spent::Parts, &str) { (self.parts.values().fold([0; 4], |mut a, p| { for (x, y) in a.iter_mut().zip(p) { *x += y; } a }), &self.model) }
 }
+fn claude_parts(u: &Value) -> crate::spent::Parts { ["input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"].map(|k| u[k].as_u64().unwrap_or(0)) }
 
 struct Ending(String);
 impl Drop for Ending { fn drop(&mut self) { with(&ENDS, |m| m.remove(&self.0)); } }
@@ -445,6 +458,7 @@ pub async fn turn(t: Turn<'_>) -> Result<(i32, String)> {
         r = tokio::time::timeout(Duration::from_secs(t.timeout_s), read) => match r { Ok(r) => r, Err(_) => Ok(124) },
         _ = stop.notified() => Ok(143),
     };
+    { let (parts, model) = h.used(); crate::spent::add(t.job, parts, model); }
     // A turn cut short never said what it used: the guess counts.
     if h.guess > 0 { for r in crate::accounts::count(t.door, h.guess) { crate::live::report(t.job, r); } }
     if harness == "codex" && !matches!(ended, Err(_) | Ok(143)) {
@@ -641,6 +655,7 @@ mod tests {
         assert_eq!((line(&mut h, call.clone()), line(&mut h, call)), (16, 0));
         assert_eq!(line(&mut h, json!({ "type": "result", "result": "done", "is_error": false, "usage": { "input_tokens": 10, "output_tokens": 9, "cache_read_input_tokens": 5 } })), 8);
         assert_eq!((h.text.as_str(), h.failed, h.signed_out, h.limited), ("done", false, false, None));
+        assert_eq!(h.used().0, [10, 9, 0, 5], "the turn's own count takes the place of its calls'");
         // Any tool or server that isn't the turn's own stops it, and so does no list at all.
         for init in [json!({ "tools": ["mcp__work__bash", "Bash"] }), json!({ "tools": ["mcp__workx__bash"] }), json!({ "tools": [], "mcp_servers": [{ "name": "gmail" }] }), json!({})] {
             let (mut h, mut v) = (Heard::default(), init); v["type"] = json!("system"); v["subtype"] = json!("init");
@@ -659,7 +674,9 @@ mod tests {
         let item = json!({ "type": "item.completed", "item": { "type": "mcp_tool_call", "result": "x".repeat(4000) } }).to_string();
         assert_eq!((h.line("codex", "work", item.as_bytes(), 0), h.line("codex", "work", item.as_bytes(), 0)), (0, 0));
         assert!((5000..5200).contains(&h.guess), "{}", h.guess);
-        assert_eq!(h.line("codex", "work", br#"{"type":"turn.completed","usage":{"input_tokens":4000,"output_tokens":50}}"#, 0), 4050);
+        assert_eq!(h.used().0, [0; 4], "a guess is never said as a count");
+        assert_eq!(h.line("codex", "work", br#"{"type":"turn.completed","usage":{"input_tokens":4000,"cached_input_tokens":3000,"output_tokens":50}}"#, 0), 4050);
+        assert_eq!(h.used().0, [1000, 50, 0, 3000]);
         assert_eq!(h.guess, 0);
     }
 

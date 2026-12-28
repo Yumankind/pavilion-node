@@ -201,7 +201,7 @@ fn original_path(app: &Path) -> Option<PathBuf> {
 /* ================================================================ what is true now */
 
 /// The pavilion this computer is in, unless that pavilion removed it.
-fn joined() -> Option<crate::state::State> { crate::state::load().ok().filter(|s| !s.pavilion.is_empty() && crate::state::removed().is_none()) }
+fn joined() -> Option<crate::state::State> { crate::pavilions::list().into_iter().find(|p| p.removed.is_none()).map(|p| p.st) }
 
 /// The firewall rule, from the two root-owned files its installer leaves: `ok`, `old` (another version's), or `missing`.
 pub fn firewall() -> &'static str {
@@ -214,7 +214,7 @@ fn firewall_at(anchor: &Path, daemon: &Path) -> &'static str {
 
 /// Jobs the running node says it runs now (live.json, the Monitor's own source).
 fn jobs() -> usize {
-    crate::state::run_holder().and_then(|p| crate::monitor::read_live(Some(p))).and_then(|v| v["work"]["running"].as_array().map(|a| a.len())).unwrap_or(0)
+    crate::pavilions::view().iter().map(|v| v["running"].as_u64().unwrap_or(0) as usize).sum()
 }
 
 /// The volume of the disk image this app was opened from, when it is at the top of one that can't be written to.
@@ -442,8 +442,10 @@ fn line() -> Result<zeroize::Zeroizing<String>> {
 
 /// The same join as `pavilion-node join`, with its words as JSON. A Gate other than cloudpavilion.net is asked about
 /// before anything is sent to it.
-async fn join() -> Result<()> {
-    if let Some(s) = joined() { bail!("This computer is already in {}.", s.pavilion); }
+///
+/// `add`: another pavilion beside the ones this computer is in (the Monitor's "Add a pavilion…").
+async fn join(add: bool) -> Result<()> {
+    if let Some(s) = joined().filter(|_| !add) { bail!("This computer is already in {}.", s.pavilion); }
     let raw = line()?;
     let Ok(target) = crate::onboard::join_target(&raw) else { bail!("That isn't a code from Add a machine. It has 8 letters and digits, like K7QM-2XPA.") };
     let gate = match &target { crate::onboard::JoinWith::Link { gate, .. } => gate.clone(), crate::onboard::JoinWith::Code(_) => crate::onboard::gate_for(&[], crate::onboard::unwrap_paste(&raw)) };
@@ -478,7 +480,7 @@ pub async fn cli(args: &[String]) -> Result<()> {
         Some("settle") => settle(now),
         Some("terminal") => crate::terminal::cli(args.get(1).map(String::as_str) == Some("add")).map(say),
         Some("eject") => eject(Path::new(args.get(1).map(String::as_str).unwrap_or_default())),
-        Some("join") => join().await.map_err(|e| format!("{e:#}")),
+        Some("join") => join(args.get(1).map(String::as_str) == Some("add")).await.map_err(|e| format!("{e:#}")),
         Some(x) => bail!("unknown: setup {x}"),
     };
     if let Err(e) = r { let mut c = e.chars(); say(json!({ "error": c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()) })); std::process::exit(1); }

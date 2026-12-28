@@ -49,7 +49,15 @@ pub fn line(s: &crate::guard::Sample, l: &crate::guard::Limits, level: crate::gu
         // Paused at the machine by the person there (access.rs): the router sends it no agent job and the person's
         // Steward shows it as not ready (docs/MACHINE-ACCESS.md §7b).
         "paused_here": crate::access::paused_here().is_some(),
+        // Its own screen, for the console and the phones to say before anyone tries (docs/MACHINE-ACCESS.md §7c).
+        "screen": screen_word(),
     })
+}
+
+/// `off` (its limits), `closed` (by the person there), `ask` (they say yes each time), `watch` or `control`: what an owner could do with its screen now.
+fn screen_word() -> &'static str {
+    let (sc, _) = crate::ceiling::load_screen();
+    if !sc.watch || !cfg!(target_os = "macos") { "off" } else if crate::screen_here::who() == crate::screen_here::Who::Nobody { "closed" } else if crate::screen_here::who() == crate::screen_here::Who::Ask { "ask" } else if sc.control { "control" } else { "watch" }
 }
 
 /// macOS VMs running now (sandbox/macos_vm.rs): the router counts them against Apple's 2 per Mac.
@@ -69,7 +77,7 @@ pub fn due(prev: Option<&(u64, Value)>, line: &Value, now: u64) -> bool {
     // A slot signed in, taken, limited or freed is news at once: the router leases slots on what this says. Its token
     // count (WORK-ROUTING §12) is not: it rides on the next line, so a running turn doesn't send one every 5 seconds.
     let slots = |v: &Value| -> Value { v["accounts"].as_array().map(|a| a.iter().map(|s| { let mut s = s.clone(); if let Some(o) = s.as_object_mut() { o.remove("used_today"); o.remove("used_day"); } s }).collect()).unwrap_or(Value::Null) };
-    ["level", "small_now", "large_now", "running", "jobs", "macos_vms", "loaded_model", "warm", "credits", "paused_here"].iter().any(|k| was[*k] != line[*k]) || slots(was) != slots(line)
+    ["level", "small_now", "large_now", "running", "jobs", "macos_vms", "loaded_model", "warm", "credits", "paused_here", "screen"].iter().any(|k| was[*k] != line[*k]) || slots(was) != slots(line)
         || moved("vm_free_mib", MEM_STEP_MIB) || moved("disk_free_mib", DISK_STEP_MIB)
 }
 
@@ -133,7 +141,7 @@ pub fn send(m: Value) { if let Some(tx) = SOCKET.lock().unwrap().as_ref() { let 
 mod tests {
     use super::*;
     fn sample() -> crate::guard::Sample {
-        crate::guard::Sample { at_ms: 0, mem_total_mib: 16384, mem_free_pct: 60, pressure: 1, swap_total_mib: 0, swap_used_mib: 0, disk_free_mib: 100_000, disk_total_mib: 500_000,
+        crate::guard::Sample { at_ms: 0, mem_total_mib: 16384, mem_free_pct: 60, pressure: 1, swap_total_mib: 0, swap_used_mib: 0, swap_room_mib: 0, disk_free_mib: 100_000, disk_total_mib: 500_000,
             storage_missing: false, storage: "/".into() }
     }
 

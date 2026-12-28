@@ -119,7 +119,7 @@ mod tests {
     /// X25519 still works, on X25519 (rustls sends that share too, so no extra round trip).
     #[tokio::test]
     async fn reqwest_and_rustls_negotiate_the_hybrid() {
-        use aws_lc_rs::kx_group::{X25519, X25519MLKEM768};
+        use super::aws_lc_rs::kx_group::{X25519, X25519MLKEM768};
         for (offer, want) in [(X25519MLKEM768, NamedGroup::X25519MLKEM768), (X25519, NamedGroup::X25519)] {
             let (port, der, mut groups) = serve(vec![offer]).await;
             let mut roots = rustls::RootCertStore::empty();

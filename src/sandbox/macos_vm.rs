@@ -58,7 +58,7 @@ pub struct Settings { pub store: PathBuf, pub max: usize, pub memory_mib: u64, p
 /// and images made with it are not offered.
 pub fn settings_from(cfg: &Value, mem_total_mib: u64) -> Settings {
     let c = &cfg["macos_vm"];
-    let store = c["store"].as_str().filter(|s| s.starts_with('/')).map(PathBuf::from).unwrap_or_else(|| crate::state::dir().join("macos-vm"));
+    let store = c["store"].as_str().filter(|s| s.starts_with('/')).map(PathBuf::from).unwrap_or_else(|| crate::state::root().join("macos-vm"));
     let default_max = if mem_total_mib >= 24 * 1024 { 2 } else { 1 };
     let max = c["max"].as_u64().map(|m| m as usize).unwrap_or(default_max).clamp(0, LICENCE_MAX);
     Settings { store, max, memory_mib: c["memory_mib"].as_u64().unwrap_or(MEMORY_MIB).clamp(4096, 32768), cpus: c["cpus"].as_u64().unwrap_or(4).clamp(2, 16) as u32,
@@ -129,9 +129,9 @@ pub fn host_xcode() -> Option<(PathBuf, String)> {
 /// Where a shared Xcode appears inside the VM, and the DEVELOPER_DIR jobs use with it.
 pub const SHARED_XCODE: &str = "/Volumes/My Shared Files/Xcode.app";
 
-/// The helper: `PAVILION_VMHOST`, else beside this program (Contents/MacOS in Pavilion Node.app).
+/// The helper: `PAVILION_VMHOST` (a development build only), else beside this program (Contents/MacOS in Pavilion Node.app).
 pub fn helper() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("PAVILION_VMHOST") { let p = PathBuf::from(p); return p.is_file().then_some(p); }
+    if let Some(p) = crate::dev_env("PAVILION_VMHOST") { let p = PathBuf::from(p); return p.is_file().then_some(p); }
     let p = std::env::current_exe().ok()?.parent()?.join("pavilion-vmhost");
     p.is_file().then_some(p)
 }
@@ -208,16 +208,34 @@ pub fn exec_fed(job: &str, argv: &[String], input: &[u8], timeout_s: u64, keep: 
 #[cfg(test)]
 pub static TEST_PLACES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// macOS VMs this node runs now (the live line's `macos_vms`).
-pub fn running() -> usize { RUNNING.load(Ordering::SeqCst) }
+pub fn running() -> usize { RUNNING.load(Ordering::SeqCst).max(taken_here()) }
+/// The places of this Mac are its own, not a pavilion's: Apple's licence and the memory count them all. Each is a lock on a
+/// file, let go by the system when its holder ends (docs/MACHINES.md, "One machine, several pavilions").
+fn place_file(n: usize) -> PathBuf { crate::state::root().join("machine").join(format!("macos-vm-{n}.lock")) }
+fn lock_place(max: usize) -> Option<std::fs::File> {
+    crate::state::private_dir(place_file(0).parent()?).ok()?;
+    (0..max).find_map(|n| crate::state::file_lock_within(&place_file(n), Duration::from_millis(100)))
+}
+fn taken_here() -> usize {
+    if cfg!(test) { return 0; }
+    (0..LICENCE_MAX).filter(|n| place_file(*n).exists() && crate::state::file_lock_within(&place_file(*n), Duration::ZERO).is_none()).count()
+}
+/// Where kept builds live in the store: a pavilion after the first has a folder of its own, or two pavilions with a
+/// project of the same name would meet there.
+pub fn builds_dir(store: &Path) -> PathBuf { store.join(crate::state::chosen().map_or("builds".to_string(), |id| format!("builds-{id}"))) }
 /// One of the (at most two) macOS VM places, held for a job's whole life and given back when dropped.
-pub struct Place(());
+pub struct Place(#[allow(dead_code)] Option<std::fs::File>);
 impl Drop for Place { fn drop(&mut self) { RUNNING.fetch_sub(1, Ordering::SeqCst); } }
 pub fn take_place(max: usize) -> Result<Place, String> {
     let max = max.min(LICENCE_MAX);
     let mut n = RUNNING.load(Ordering::SeqCst);
     loop {
         if n >= max { return Err(if max >= 2 { "both macOS VMs on this Mac are busy".into() } else { "this Mac's macOS VM is busy".into() }); }
-        match RUNNING.compare_exchange(n, n + 1, Ordering::SeqCst, Ordering::SeqCst) { Ok(_) => return Ok(Place(())), Err(now) => n = now }
+        match RUNNING.compare_exchange(n, n + 1, Ordering::SeqCst, Ordering::SeqCst) { Ok(_) => {
+            if cfg!(test) { return Ok(Place(None)); }
+            let p = Place(lock_place(max));
+            return if p.0.is_some() { Ok(p) } else { Err(if max >= 2 { "both macOS VMs on this Mac are busy".into() } else { "this Mac's macOS VM is busy".into() }) };
+        } Err(now) => n = now }
     }
 }
 
@@ -516,7 +534,7 @@ pub fn sweep() -> Vec<String> {
     let mut gone = vec![];
     let me = format!("{}-", super::node_id());
     // A release that crashed mid-way may have left its signing folder (a throwaway keychain, at worst the .p12): gone.
-    if let Ok(projects) = std::fs::read_dir(st.store.join("builds")) {
+    if let Ok(projects) = std::fs::read_dir(builds_dir(&st.store)) {
         for p in projects.flatten() { if let Ok(bs) = std::fs::read_dir(p.path()) { for b in bs.flatten() {
             let sign = b.path().join("sign");
             if sign.exists() { let _ = std::process::Command::new("/usr/bin/security").arg("delete-keychain").arg(sign.join("signing.keychain-db")).output(); let _ = std::fs::remove_dir_all(&sign); }

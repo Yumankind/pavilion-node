@@ -84,7 +84,7 @@ mod tests {
         let part = |t: &str, from: &str, to: &str| -> String { let a = t.split_once(from).unwrap_or_else(|| panic!("no {from}")).1; a.split_once(to).unwrap_or_else(|| panic!("no {to}")).0.to_string() };
         assert!(include_str!("awake.rs").contains("#[cfg(not(target_os = \"macos\"))]\nfn start() -> Option<std::process::Child> { None }"), "keep-awake outside a Mac: change keep_awake()");
         assert!(include_str!("../media/mod.rs").contains("#[cfg(not(target_os = \"macos\"))]\npub fn group_footprint_mib(_pgid: i32) -> u64 { 0 }"), "peak memory outside a Mac: change peak()");
-        assert!(include_str!("../devices/mod.rs").contains("#[cfg(not(any(target_os = \"macos\", windows)))]\nasync fn platform_ask(_a: &Ask) -> Result<Decision, String> { Err("), "asking on Linux: change asking()");
+        assert!(include_str!("../devices/mod.rs").contains("#[cfg(not(any(target_os = \"macos\", windows)))]\npub(crate) async fn platform_ask(_a: &Ask) -> Result<Decision, String> { Err("), "asking on Linux: change asking()");
         let hw = part(include_str!("../hardware.rs"), "/// An AVD's", "#[cfg(test)]");
         assert!(!hw.contains("windows"), "hardware.rs reads something on Windows: change hardware()");
     }

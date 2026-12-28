@@ -148,7 +148,10 @@ pub fn started(job: &str) { with(|o| o.started(job, now_ms())); }
 /// A job ended (any way it ended): kept, and sent now if the link is up.
 pub fn end(msg: Value) { let job = msg["job"].as_str().unwrap_or_default().to_string(); end_keeping(msg); crate::cut::ended(&job); }
 /// The same for a job cut short whose work is still only in its sandbox: cut.rs goes on knowing where.
-pub fn end_keeping(msg: Value) { let msg = told(msg, &mut STOPPED.lock().unwrap_or_else(|p| p.into_inner())); if let Some(m) = with(|o| o.end(msg, now_ms())) { send(m); } }
+pub fn end_keeping(mut msg: Value) {
+    // What it used of a plan or key on this machine, once (spent.rs): an older Gate leaves it unread.
+    if msg["usage"].is_null() { if let Some(u) = msg["job"].as_str().and_then(crate::spent::take) { msg["usage"] = u; } }
+    let msg = told(msg, &mut STOPPED.lock().unwrap_or_else(|p| p.into_inner())); if let Some(m) = with(|o| o.end(msg, now_ms())) { send(m); } }
 /// Whether this job's end waits here for the pavilion.
 pub fn has_end(job: &str) -> bool { with(|o| o.book.ends.contains_key(job)) }
 pub fn connected() -> bool { SOCKET.lock().unwrap_or_else(|p| p.into_inner()).is_some() }

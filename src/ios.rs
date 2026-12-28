@@ -303,7 +303,7 @@ fn dir_size(p: &Path) -> u64 {
 pub fn build_dir(project: &str, build: &str) -> Result<PathBuf> {
     let p: String = project.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').take(80).collect();
     if p.is_empty() || !build_id_ok(build) { return Err(anyhow!("bad project or build id")); }
-    Ok(mvm::settings().store.join("builds").join(p).join(build))
+    Ok(mvm::builds_dir(&mvm::settings().store).join(p).join(build))
 }
 
 fn mkdir_private(p: &Path) -> Result<()> {

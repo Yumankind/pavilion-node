@@ -406,7 +406,7 @@ fn real_check(t: &Trial, name: &str, staged: &Path) -> Result<(), String> {
 /// At the start of `pavilion-node run` (after its lock): counts a start of a version on trial, rolls it back when it
 /// has stopped too often, and otherwise watches it for [`TRIAL_S`] seconds.
 pub fn boot() {
-    let base = crate::state::dir();
+    let base = crate::state::root();
     let cur = crate::selfupdate::current();
     match on_start(&base, cur) {
         Start::Normal => {}
@@ -426,7 +426,7 @@ pub fn healthy() {
     let _g = DECIDE.lock().unwrap_or_else(|p| p.into_inner());
     if !ON_TRIAL.swap(false, Ordering::SeqCst) { return; }
     HEALTHY.store(true, Ordering::SeqCst);
-    if pass(&crate::state::dir(), crate::selfupdate::current()) { eprintln!("update: {} reached the Gate and completed a heartbeat; the update stays", version_text(crate::selfupdate::current())); }
+    if pass(&crate::state::root(), crate::selfupdate::current()) { eprintln!("update: {} reached the Gate and completed a heartbeat; the update stays", version_text(crate::selfupdate::current())); }
 }
 
 fn watch() {
@@ -445,7 +445,7 @@ fn watch() {
         let _g = DECIDE.lock().unwrap_or_else(|p| p.into_inner());
         if !ON_TRIAL.swap(false, Ordering::SeqCst) { return; }
         match step {
-            Watch::Passed => { pass(&crate::state::dir(), crate::selfupdate::current()); eprintln!("update: ran {} minutes without stopping (this machine hasn't joined a pavilion); the update stays", TRIAL_S / 60); }
+            Watch::Passed => { pass(&crate::state::root(), crate::selfupdate::current()); eprintln!("update: ran {} minutes without stopping (this machine hasn't joined a pavilion); the update stays", TRIAL_S / 60); }
             Watch::RollBack(why) => act(&why),
             Watch::Wait => {}
         }
@@ -457,7 +457,7 @@ fn watch() {
 fn act(why: &str) {
     let cur = crate::selfupdate::current();
     eprintln!("update: {} failed its trial ({why}); rolling back", version_text(cur));
-    match roll_back(&crate::state::dir(), cur, why, &real_check) {
+    match roll_back(&crate::state::root(), cur, why, &real_check) {
         Outcome::RolledBack(bin) => {
             eprintln!("update: the previous version is back; {} won't be installed again until a newer release appears", version_text(cur));
             crate::media::kill_running(); // sandboxes left behind are swept when the previous version starts
@@ -503,7 +503,7 @@ fn answered(exit: Option<i32>, http: &str) -> Reach {
 /// The inventory's `update_rolled_back`: `{from, to, why, at}` (from the bad version to the one put back) after a
 /// rollback, until a later update passes its trial; null otherwise.
 pub fn report() -> Value {
-    match read(&record_path(&crate::state::dir())) {
+    match read(&record_path(&crate::state::root())) {
         Some(r) if r["done"] == true => json!({ "from": r["from"], "to": r["to"], "why": r["why"], "at": r["at"] }),
         _ => Value::Null,
     }
@@ -512,7 +512,7 @@ pub fn report() -> Value {
 /// For selfupdate::status (the inventory's `self_update`): the trial running now, the release held back, and the last
 /// rollback, done or refused.
 pub fn status_fields(s: &mut Value) {
-    let base = crate::state::dir();
+    let base = crate::state::root();
     if let Some(t) = load_trial(&base) { s["trial"] = json!({ "from": version_text(t.from), "to": version_text(t.to), "starts": t.starts, "max_starts": MAX_STARTS, "seconds": TRIAL_S }); }
     if let Some((v, why)) = bad(&base) { s["held_back"] = json!({ "version": version_text(v), "why": why }); }
     if let Some(r) = read(&record_path(&base)) { s["rollback"] = r; }

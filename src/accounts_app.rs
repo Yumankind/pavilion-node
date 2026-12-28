@@ -497,10 +497,13 @@ struct Person { v: u32, gate: String, pavilion: String, key: String, public: Str
 impl Drop for Person { fn drop(&mut self) { use zeroize::Zeroize; self.secret.zeroize(); } }
 
 fn person_path() -> std::path::PathBuf { crate::state::dir().join(PERSON_FILE) }
-fn person_load() -> Option<Person> {
-    let b = Zeroizing::new(std::fs::read(person_path()).ok()?);
+fn person_load() -> Option<Person> { person_at(&person_path()) }
+fn person_at(p: &std::path::Path) -> Option<Person> {
+    let b = Zeroizing::new(std::fs::read(p).ok()?);
     serde_json::from_slice::<Person>(&b).ok()
 }
+/// The same for another folder of this computer (pavilions.rs).
+pub fn person_key_in(d: &std::path::Path) -> Option<String> { person_at(&d.join(PERSON_FILE)).map(|p| p.key.clone()) }
 /// The key id of the person signed in to the accounts app here, if one is (accounts.rs binds new slots to it too).
 pub fn person_key() -> Option<String> { person_load().map(|p| p.key.clone()) }
 /// The member name of the person signed in to the accounts app here, if one is: whose a plan added now becomes.

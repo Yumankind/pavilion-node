@@ -212,6 +212,7 @@ pavilion-node status --json      # the same as JSON; --follow prints one line ev
 pavilion-node inventory          # what this machine reports
 pavilion-node exposure           # can a sandbox reach this machine's services?
 pavilion-node storage /Volumes/VMs/pavilion   # keep VM data on an external APFS drive (macOS)
+pavilion-node pavilions          # the pavilions this computer works for; `join` again adds one, `leave <pavilion>` takes it out
 pavilion-node pause              # take no pavilion work at all (and stop running sandboxes) until…
 pavilion-node resume             # …you say so, here; nothing the pavilion sends can undo a pause
 pavilion-node version

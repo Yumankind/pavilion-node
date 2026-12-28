@@ -233,23 +233,71 @@ fn dir() -> std::path::PathBuf {
     if let Some(d) = TEST_DIR.lock().unwrap_or_else(|e| e.into_inner()).clone() { return d; }
     crate::state::dir()
 }
+/// The computer's first folder: the sign-ins another pavilion may be lent are there, and the locks that say one is in use
+/// are one for all, or two pavilions could use a subscription at once.
+fn root() -> std::path::PathBuf {
+    #[cfg(test)]
+    if let Some(d) = TEST_DIR.lock().unwrap_or_else(|e| e.into_inner()).clone() { return d; }
+    crate::state::root()
+}
 fn path() -> std::path::PathBuf { dir().join(FILE) }
 /// A Codex or Gemini slot's own folder.
 pub fn home_of(slot: &str) -> std::path::PathBuf { crate::slot_auth::home(&dir(), slot) }
 /// The file whose lock says a subscription is in use (plan_box.rs `hold`).
 pub fn plan_lock(slot: &str) -> Result<std::path::PathBuf> {
     if !slot_id_ok(slot) { bail!("not a subscription of this computer"); }
-    let d = dir().join("plan-locks");
+    let d = root().join("plan-locks");
     std::fs::create_dir_all(&d)?;
     Ok(d.join(slot))
 }
-fn keys_path() -> std::path::PathBuf { dir().join(KEYS_FILE) }
 /// Whether a slot is kept in `service-keys.json`: its key is another service's, not the harness's own provider's.
 fn apart(s: &Slot) -> bool { !s.provider.is_empty() || is_service(s) }
 fn read_slots(p: &std::path::Path) -> Vec<Slot> { std::fs::read(p).ok().and_then(|b| serde_json::from_slice::<Vec<Slot>>(&b).ok()).unwrap_or_default() }
-/// The slots on this machine, from both files. Missing or damaged reads as none.
+/// The slots this process's pavilion may use: its own, and the subscriptions of the first pavilion's that the person at
+/// this computer lends it (pavilions.rs `plans`, off until they say so). Each pavilion after the first has files of its own.
 pub fn load() -> Vec<Slot> {
-    let (mut all, keys) = (read_slots(&path()), read_slots(&keys_path()));
+    let mut all = own();
+    let lent = lent();
+    if !lent.is_empty() { all = with_lent(all, lent, &confirming_owner()); }
+    all
+}
+/// A pavilion's own slots, which only it may add to, turn off or remove.
+fn own() -> Vec<Slot> { load_in(&dir()) }
+fn lent() -> Vec<Slot> {
+    if crate::state::first() || !crate::pavilions::allows("plans") { return vec![]; }
+    lendable(load_in(&root()), &crate::pavilions::lenders())
+}
+/// Of the first pavilion's slots, those that may be lent: a subscription of one of `whose` (the people who were at this
+/// computer when they said yes). Never a key: a key goes into a pavilion's own hands as the person adds it there.
+fn lendable(slots: Vec<Slot>, whose: &[String]) -> Vec<Slot> {
+    slots.into_iter().filter(|s| is_plan(s) && s.boxed && !s.disabled && (s.people.is_empty() || s.people.iter().any(|p| whose.contains(p)))).collect()
+}
+/// Lent ones after the pavilion's own, for the owner who confirmed this computer there and nobody else, with a name of
+/// their own when it is taken.
+fn with_lent(mut all: Vec<Slot>, lent: Vec<Slot>, owner: &str) -> Vec<Slot> {
+    for mut s in lent {
+        if owner.is_empty() || all.iter().any(|o| o.id == s.id) { continue; }
+        s.people = vec![owner.to_string()];
+        if let Some(l) = (1..).map(|n| if n == 1 { s.label.clone() } else { format!("{}-{n}", &s.label[..s.label.len().min(27)]) }).find(|l| !all.iter().any(|o| o.harness == s.harness && o.label == *l)) { s.label = l; }
+        all.push(s);
+    }
+    all
+}
+/// Where a slot is kept: a lent one's times and usage are written down where it lives, so everyone who uses it sees them.
+fn keeper(slot: &str) -> std::path::PathBuf {
+    let d = dir();
+    if d != root() && !own().iter().any(|s| s.id == slot) && lent().iter().any(|s| s.id == slot) { root() } else { d }
+}
+/// The first pavilion is left (pavilions.rs): its slots stay the person's. One that named nobody was the confirming
+/// owner's, and would be nobody's without the pavilion's file: it names them from now on.
+pub fn name_owner() -> Result<()> {
+    let owner = confirming_owner();
+    if owner.is_empty() || own().iter().all(|s| !s.people.is_empty()) { return Ok(()); }
+    change(|v| { for s in v.iter_mut().filter(|s| s.people.is_empty()) { s.people = vec![owner.clone()]; } Ok(()) })
+}
+/// The slots in one folder, from both files. Missing or damaged reads as none.
+fn load_in(d: &std::path::Path) -> Vec<Slot> {
+    let (mut all, keys) = (read_slots(&d.join(FILE)), read_slots(&d.join(KEYS_FILE)));
     all.retain(|s| !keys.iter().any(|k| k.id == s.id));
     for mut k in keys {
         // An older node, put back here for a while, may have given the same name to another account: that one keeps it.
@@ -259,29 +307,33 @@ pub fn load() -> Vec<Slot> {
     all
 }
 /// Each file is written only when its own slots changed.
-fn save(slots: Vec<Slot>) -> Result<()> {
-    std::fs::create_dir_all(dir())?;
+fn save_in(d: &std::path::Path, slots: Vec<Slot>) -> Result<()> {
+    std::fs::create_dir_all(d)?;
+    let (path, keys_path) = (d.join(FILE), d.join(KEYS_FILE));
     let (keys, own): (Vec<Slot>, Vec<Slot>) = slots.into_iter().partition(apart);
     // A slot that moves to the other file is written there first: a crash between the two leaves it in both, never in none.
-    let was = read_slots(&keys_path());
-    let mut files = [(keys_path(), keys), (path(), own)];
+    let was = read_slots(&keys_path);
+    let mut files = [(keys_path, keys), (path, own)];
     if files[1].1.iter().any(|s| was.iter().any(|k| k.id == s.id)) { files.reverse(); }
     for (p, v) in files {
         if v != read_slots(&p) { crate::state::write_private(&p, &Zeroizing::new(serde_json::to_vec_pretty(&v)?))?; }
     }
     Ok(())
 }
-fn change(f: impl FnOnce(&mut Vec<Slot>) -> Result<()>) -> Result<()> {
+fn change(f: impl FnOnce(&mut Vec<Slot>) -> Result<()>) -> Result<()> { change_in(&dir(), f) }
+/// One slot's own times and counts, wherever it is kept.
+fn note(slot: &str, f: impl FnOnce(&mut Slot)) { let _ = change_in(&keeper(slot), |v| { if let Some(s) = v.iter_mut().find(|s| s.id == slot) { f(s); } Ok(()) }); }
+fn change_in(d: &std::path::Path, f: impl FnOnce(&mut Vec<Slot>) -> Result<()>) -> Result<()> {
     let _w = WRITE.lock().unwrap_or_else(|e| e.into_inner());
-    let _ = std::fs::create_dir_all(dir());
-    let _other = crate::state::file_lock(&dir().join("accounts.lock")); // the running node and a command typed beside it
+    let _ = std::fs::create_dir_all(d);
+    let _other = crate::state::file_lock(&d.join("accounts.lock")); // the running node and a command typed beside it
     // Damaged (a disk that filled up): said, never written over, or every sign-in in it would be gone.
-    for p in [path(), keys_path()] {
+    for p in [d.join(FILE), d.join(KEYS_FILE)] {
         if let Ok(b) = std::fs::read(&p) { if serde_json::from_slice::<Vec<Slot>>(&b).is_err() { bail!("{} can't be read as it is; move it away and sign in again", p.display()); } }
     }
-    let mut slots = load();
+    let mut slots = load_in(d);
     f(&mut slots)?;
-    save(slots)
+    save_in(d, slots)
 }
 /// Held by a job here, or by another process on this computer (a sign-in beside the running node).
 fn in_use(slots: &[Slot]) -> HashMap<String, String> {
@@ -404,7 +456,7 @@ pub fn door_for(slot: &str, job: &str) -> Option<SlotDoor> { door(slot).map(|d| 
 /// usage, then message_delta's running output count; Codex's `response.completed`; Gemini's `usageMetadata`) or one
 /// JSON body. Input, output and both cache counts.
 #[derive(Default)]
-pub struct TokenTap { line: String, whole: Vec<u8>, seen: [u64; 4] }
+pub struct TokenTap { line: String, whole: Vec<u8>, seen: [u64; 4], cached: u64, model: String }
 impl TokenTap {
     pub fn feed(&mut self, b: &[u8]) {
         if self.whole.len() < 1 << 20 { self.whole.extend_from_slice(&b[..b.len().min((1 << 20) - self.whole.len())]); }
@@ -416,6 +468,11 @@ impl TokenTap {
         if self.line.len() > 1 << 20 { self.line.clear(); }
     }
     fn read(&mut self, v: &Value) {
+        for m in [&v["model"], &v["message"]["model"], &v["response"]["model"], &v["modelVersion"], &v["response"]["modelVersion"]] { if let Some(m) = m.as_str().filter(|m| m.len() <= 80) { self.model = m.into(); } }
+        // What the cache already held, said inside the input count: Codex, Chat Completions, Gemini.
+        for n in [&v["response"]["usage"]["input_tokens_details"]["cached_tokens"], &v["usage"]["input_tokens_details"]["cached_tokens"], &v["usage"]["prompt_tokens_details"]["cached_tokens"], &v["usageMetadata"]["cachedContentTokenCount"], &v["response"]["usageMetadata"]["cachedContentTokenCount"]] {
+            if let Some(n) = n.as_u64() { self.cached = self.cached.max(n); }
+        }
         // Anthropic: `usage` (or message_start's `message.usage`). Codex: `response.completed`'s `response.usage`, whose
         // input count already holds its cached tokens.
         for u in [&v["usage"], &v["message"]["usage"], &v["response"]["usage"]] {
@@ -438,19 +495,21 @@ impl TokenTap {
         if let Ok(v) = serde_json::from_slice::<Value>(&self.whole) { self.read(&v); }
         self.seen.iter().sum()
     }
+    /// The same by kind (spent.rs), and the model that answered. After `total`.
+    pub fn parts(&self) -> (crate::spent::Parts, &str) {
+        let [i, o, w, r] = self.seen; let c = self.cached.min(i);
+        ([i - c, o, w, r + c], &self.model)
+    }
 }
 
 /// Adds a call's tokens to the slot's day (a new UTC day starts at 0). Returns today's count.
 pub fn add_tokens(slot: &str, n: u64) -> u64 {
     let today = day_of(now_ms());
     let mut total = n;
-    let _ = change(|v| {
-        if let Some(s) = v.iter_mut().find(|s| s.id == slot) {
-            if s.tokens_day != today { s.tokens_day = today.clone(); s.tokens_today = 0; }
-            s.tokens_today = s.tokens_today.saturating_add(n);
-            total = s.tokens_today;
-        }
-        Ok(())
+    note(slot, |s| {
+        if s.tokens_day != today { s.tokens_day = today.clone(); s.tokens_today = 0; }
+        s.tokens_today = s.tokens_today.saturating_add(n);
+        total = s.tokens_today;
     });
     total
 }
@@ -495,14 +554,11 @@ pub fn count(d: &SlotDoor, n: u64) -> Vec<Value> {
 pub fn limited(slot: &str, until_ms: Option<u64>) -> Option<u64> {
     let now = now_ms();
     let mut from_meters = None;
-    let _ = change(|v| {
-        if let Some(s) = v.iter_mut().find(|s| s.id == slot) {
-            let stated = until_ms.filter(|u| *u > now);
-            if stated.is_none() { from_meters = s.plan.as_ref().and_then(|p| full_window_reset(p, now)); }
-            s.limited_until = Some(stated.or(from_meters).unwrap_or(now + UNKNOWN_RESET_MS));
-            s.last_limited_at = Some(now);
-        }
-        Ok(())
+    note(slot, |s| {
+        let stated = until_ms.filter(|u| *u > now);
+        if stated.is_none() { from_meters = s.plan.as_ref().and_then(|p| full_window_reset(p, now)); }
+        s.limited_until = Some(stated.or(from_meters).unwrap_or(now + UNKNOWN_RESET_MS));
+        s.last_limited_at = Some(now);
     });
     from_meters
 }
@@ -528,15 +584,15 @@ pub fn set_credits(on: bool) -> Result<()> {
 /// A call went through: used now, and no longer limited.
 pub fn used(slot: &str) {
     let now = now_ms();
-    let _ = change(|v| { if let Some(s) = v.iter_mut().find(|s| s.id == slot) { s.last_used_at = Some(now); if s.limited_until.is_some_and(|u| u <= now) { s.limited_until = None; } } Ok(()) });
+    note(slot, |s| { s.last_used_at = Some(now); if s.limited_until.is_some_and(|u| u <= now) { s.limited_until = None; } });
 }
 /// The provider's answer said how much of the plan is used (plan_usage.rs): kept as the slot's latest reading.
 pub fn plan_read(slot: &str, r: crate::plan_usage::Reading) {
-    let _ = change(|v| { if let Some(s) = v.iter_mut().find(|s| s.id == slot) { s.plan = Some(crate::plan_usage::merge(s.plan.as_ref(), r)); } Ok(()) });
+    note(slot, |s| s.plan = Some(crate::plan_usage::merge(s.plan.as_ref(), r)));
 }
 /// The provider refused the token (401): signed out until the person signs in again here.
 pub fn signed_out(slot: &str) {
-    let _ = change(|v| { if let Some(s) = v.iter_mut().find(|s| s.id == slot) { s.signed_out = true; } Ok(()) });
+    note(slot, |s| s.signed_out = true);
 }
 
 fn new_id() -> String { format!("slt_{}", crate::signing::random_b64(9).to_ascii_lowercase().chars().filter(|c| c.is_ascii_alphanumeric()).take(10).collect::<String>()) }
@@ -544,8 +600,9 @@ fn new_id() -> String { format!("slt_{}", crate::signing::random_b64(9).to_ascii
 /// A login to delete: written down before its record goes (or before a new sign-in starts), so it is deleted however that ends.
 fn erase_mark(id: &str) -> std::path::PathBuf { dir().join("to-erase").join(id) }
 fn mark(id: &str) -> Result<()> { std::fs::create_dir_all(dir().join("to-erase"))?; crate::state::write_private(&erase_mark(id), b"") }
-pub fn unmark(id: &str) { let _ = std::fs::remove_file(erase_mark(id)); }
-pub fn to_erase(id: &str) -> bool { erase_mark(id).exists() && !load().iter().any(|s| s.id == id) }
+pub fn unmark(id: &str) { let _ = std::fs::remove_file(erase_mark(id)); if root() != dir() { let _ = std::fs::remove_file(root().join("to-erase").join(id)); } }
+/// In the folder it is kept in: one that was lent and is removed meanwhile goes when its last turn ends.
+pub fn to_erase(id: &str) -> bool { [dir(), root()].iter().any(|d| d.join("to-erase").join(id).exists() && !load_in(d).iter().any(|s| s.id == id)) }
 /// Deletes a login that has no slot any more, its VM and volume with it.
 async fn forget_login(id: &str) -> Result<()> {
     if !cfg!(test) { crate::plan_box::erase(id).await?; }
@@ -562,13 +619,13 @@ pub async fn erase_left() {
 /// Before a sign-in in the slot's VM: a new one is deleted again unless `put_plan` keeps it.
 pub async fn before_sign_in(id: &str) -> Result<()> {
     erase_left().await;
-    if load().iter().any(|s| s.id == id) { Ok(()) } else { mark(id) }
+    if own().iter().any(|s| s.id == id) { Ok(()) } else { mark(id) }
 }
 
 /// The id a plan sign-in is made for: the slot with this label, or a new one that `put_plan` keeps once it is signed in.
 pub fn plan_id(harness: &str, label: &str) -> Result<String> {
     if !label_ok(label) { bail!("a label is a short lower-case name like work or personal"); }
-    let v = load();
+    let v = own();
     match v.iter().find(|s| s.harness == harness && s.label == label) {
         Some(s) if is_key(s) => bail!("\"{label}\" is an API key here; remove it first or use another label"),
         Some(s) if !adders_own(s, &adders(), &confirming_owner()) => bail!("{NOT_YOURS}"),
@@ -580,7 +637,7 @@ pub fn plan_id(harness: &str, label: &str) -> Result<String> {
 /// The label a sign-in from the checkboxes gets: a signed-out slot of this provider that is the adder's own, else a free
 /// name (never someone else's signed-out slot: review of 9 Dec 2026, H1).
 pub fn label_for(harness: &str) -> String {
-    let v = load();
+    let v = own();
     let (who, owner) = (adders(), confirming_owner());
     if let Some(s) = v.iter().find(|s| s.harness == harness && is_plan(s) && (s.signed_out || !has_credential(s)) && adders_own(s, &who, &owner)) { return s.label.clone(); }
     (1..).map(|n| if n == 1 { "personal".to_string() } else { format!("personal-{n}") }).find(|l| !v.iter().any(|s| s.harness == harness && &s.label == l)).expect("there is always a next one")
@@ -614,7 +671,7 @@ pub fn put_plan(id: &str, harness: &str, label: &str) -> Result<()> {
 pub fn drop_old_logins() -> Result<usize> {
     if read_slots(&path()).iter().any(apart) { change(|_| Ok(()))?; } // kept in accounts.json by a build of 2 Dec 2026: moved
     let old = |s: &Slot| is_plan(s) && (!s.token.is_empty() || s.folder || s.harness == "gemini-cli");
-    let n = load().iter().filter(|s| old(s)).count();
+    let n = own().iter().filter(|s| old(s)).count();
     // Every folder there, also one whose slot is gone.
     let left = std::fs::read_dir(dir().join("slots")).into_iter().flatten().flatten().filter(|e| !scrubbed(&e.path())).count();
     if n > 0 {
@@ -709,7 +766,7 @@ pub fn put_service(service: &str, label: &str, key: &str) -> Result<String> {
 /// Removes the slots `hit` picks, each with its login: the VM and volume, and what 0.4.0 kept. Returns how many. A login that
 /// can't be deleted now (a job is using it) is an error in words, and is deleted when that ends or when the node next starts.
 fn remove_where(hit: impl Fn(&Slot) -> bool) -> Result<usize> {
-    let gone: Vec<Slot> = load().into_iter().filter(|s| hit(s)).collect();
+    let gone: Vec<Slot> = own().into_iter().filter(|s| hit(s)).collect();
     for s in gone.iter().filter(|s| is_plan(s)) { mark(&s.id)?; }
     change(|v| { v.retain(|s| !gone.iter().any(|g| g.id == s.id)); Ok(()) })?;
     let mut why = None;
@@ -894,7 +951,8 @@ pub async fn cli(args: &[String]) -> Result<()> {
             // `<label>`, or `<provider> <label>` when the same label is on two providers.
             let (only, label) = match (args.get(1).and_then(|h| kind_of(h)), args.get(2)) { (Some(h), Some(_)) => (Some(h), label_arg(2)?), _ => (None, label_arg(1)?) };
             let hit = |s: &Slot| s.label == label && only.map_or(true, |h| s.harness == h);
-            let n = load().iter().filter(|s| hit(s)).count();
+            let n = own().iter().filter(|s| hit(s)).count();
+            if n == 0 && lent().iter().any(|s| hit(s)) { bail!("{label} is lent to this pavilion by the first one here: change it there, or stop lending it (pavilion-node pavilions deny <pavilion> plans)"); }
             if n == 0 { bail!("no slot called {label} on this machine"); }
             if n > 1 { bail!("{label} is a slot on {n} providers here: name one, e.g. pavilion-node accounts {op} codex {label}"); }
             if op == "remove" {
@@ -924,6 +982,20 @@ pub(crate) fn iso(ms: u64) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    #[test]
+    fn only_a_plan_of_the_one_who_said_yes_is_lent_and_only_to_the_owner_there() {
+        let s = |id: &str, f: &dyn Fn(&mut Slot)| { let mut s = Slot { id: id.into(), harness: "claude-code".into(), label: "work".into(), boxed: true, people: vec!["key-bruno".into()], ..Default::default() }; f(&mut s); s };
+        let all = vec![s("mine", &|_| {}), s("unnamed", &|s| s.people.clear()), s("anas", &|s| s.people = vec!["key-ana".into()]), s("off", &|s| s.disabled = true), s("old", &|s| s.boxed = false),
+            s("key", &|s| { s.auth = "api-key".into(); s.token = "sk-ant-x".into(); }), s("service", &|s| { s.auth = "service-key".into(); s.provider = "prson".into(); s.token = "x".into(); })];
+        let lent = lendable(all.clone(), &["key-bruno".to_string()]);
+        assert_eq!(lent.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["mine", "unnamed"], "never a key, never somebody else's, never one turned off");
+        // In the other pavilion it is the one's who confirmed this computer there, and nobody else's.
+        let there = with_lent(vec![s("theirs", &|s| s.people = vec!["key-b".into()])], lent.clone(), "key-b");
+        assert!(there[1..].iter().all(|s| s.people == ["key-b"]), "{there:?}");
+        assert_eq!(there.iter().map(|s| s.label.as_str()).collect::<Vec<_>>(), ["work", "work-2", "work-3"], "each with a name of its own");
+        // Nobody confirmed it yet: nothing is lent.
+        assert!(with_lent(vec![], lent, "").is_empty());
+    }
     /// Tests that touch accounts.json share one folder of their own and take turns.
     pub static HOME: Mutex<()> = Mutex::new(());
     pub fn with_home<T>(f: impl FnOnce() -> T) -> T {
@@ -1104,6 +1176,11 @@ pub(crate) mod tests {
             t.feed(b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":900,\"output_tokens\":1}}}\n\nevent: message_delta\nda");
             t.feed(b"ta: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":250}}\n\n");
             assert_eq!(t.total(), 1250);
+            assert_eq!(t.parts().0, [100, 250, 0, 900]);
+            // Codex's input already holds what its cache did: said apart, the same total.
+            let mut t = TokenTap::default();
+            t.feed(b"data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-5.2-codex\",\"usage\":{\"input_tokens\":1000,\"input_tokens_details\":{\"cached_tokens\":800},\"output_tokens\":30}}}\n\n");
+            assert_eq!((t.total(), t.parts()), (1030, ([200, 30, 0, 800], "gpt-5.2-codex")));
             let mut t = TokenTap::default();
             t.feed(br#"{"type":"message","usage":{"input_tokens":40,"output_tokens":2,"cache_creation_input_tokens":8}}"#);
             assert_eq!(t.total(), 50);
@@ -1306,13 +1383,13 @@ pub(crate) mod tests {
             let label = |id: &str| after.iter().find(|s| s.id == id).unwrap().label.clone();
             assert_eq!((label("slt_old1"), label(&g)), ("router".into(), "router-2".into()));
             // One a build of 2 Dec 2026 kept in accounts.json is moved out of it.
-            std::fs::remove_file(keys_path()).unwrap();
+            std::fs::remove_file(dir().join(KEYS_FILE)).unwrap();
             std::fs::write(path(), serde_json::to_vec(&before).unwrap()).unwrap();
             drop_old_logins().unwrap();
             assert!(!std::fs::read_to_string(path()).unwrap().contains("sk-or-") && load().len() == before.len());
             // A damaged file is said, never written over.
-            std::fs::write(keys_path(), "{").unwrap();
-            assert!(put_key("codex", "x", "sk-proj-abcdefghijklmnopqrstuvwxyz").is_err() && std::fs::read_to_string(keys_path()).unwrap() == "{");
+            std::fs::write(dir().join(KEYS_FILE), "{").unwrap();
+            assert!(put_key("codex", "x", "sk-proj-abcdefghijklmnopqrstuvwxyz").is_err() && std::fs::read_to_string(dir().join(KEYS_FILE)).unwrap() == "{");
         });
     }
 

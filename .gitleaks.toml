@@ -8,10 +8,12 @@
 # and the LiveKit key APItest / a-test-secret, so its tokens and signatures protect nothing.
 # And the signed-egress fixture: headers signed by the test key of 32 bytes 42 (src/signing.rs); x-pavilion-key is its
 # public half.
+# And one public key by its exact text (28 Dec 2026): `pavilion_key` in testdata/machine-update.json, the public half of a
+# throwaway test pavilion's key (gate/test/e2e/machine-updates-e2e.mjs), which src/machine_update.rs checks a signature with.
 [extend]
 useDefault = true
 
 [allowlist]
 description = "test fixtures"
 paths = ['''src/devices/standards/testdata/cast-key\.pem''', '''test/iot-vectors\.json''', '''test/live-room-vectors\.json''', '''test/machine-egress-signed\.json''']
-regexes = ['''^lv_0123456789abcdef0123$''', '''sk-proj-SECRETSECRETSECRET123''', '''eyJhbGciOiJIUzI1NiJ9\.eyJ2aWRlbyI6e319\.c2ln''']
+regexes = ['''^lv_0123456789abcdef0123$''', '''sk-proj-SECRETSECRETSECRET123''', '''eyJhbGciOiJIUzI1NiJ9\.eyJ2aWRlbyI6e319\.c2ln''', '''^xbhVyGaDQ-KoeGb2GpdJWcIlcJSibycYjozFV18RvxU$''']

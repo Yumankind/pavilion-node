@@ -86,13 +86,17 @@ pub fn loaded_model() -> Option<String> { LOADED.lock().unwrap().clone() }
 fn level_of(n: u8) -> Level { match n { 0 => Level::Green, 1 => Level::Amber, 2 => Level::Red, _ => Level::Critical } }
 /// The link's guard tells the runner its level (it has the swap history).
 pub fn set_level(l: Level) {
+    *LEVEL_AT.lock().unwrap_or_else(|p| p.into_inner()) = Some(std::time::Instant::now());
     let was = level_of(LEVEL.swap(l as u8, Ordering::Relaxed));
     if was >= Level::Red && l < Level::Red { wake(); } // what was said meanwhile, or to another machine
 }
-/// The worse of the link's level and a fresh sample (the runner keeps going while the link reconnects).
+static LEVEL_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+/// The worse of the link's level and a fresh sample (the runner keeps going while the link reconnects). Whether danger from
+/// swap lasted (guard.rs `Watch`) only the link's guard knows; while it isn't watching, one sample is enough, as ever.
 pub(crate) fn level_now() -> (Level, String) {
     let s = guard::sample();
-    let (own, why) = guard::level(&s, &guard::Limits::defaults(&s), 0.0);
+    let watched = LEVEL_AT.lock().unwrap_or_else(|p| p.into_inner()).is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(10));
+    let (own, why) = guard::judge(&s, &guard::Limits::defaults(&s), 0.0, !watched);
     let shared = level_of(LEVEL.load(Ordering::Relaxed));
     if shared > own { (shared, "the guard's last reading".into()) } else { (own, why) }
 }

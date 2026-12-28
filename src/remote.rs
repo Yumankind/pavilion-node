@@ -481,7 +481,7 @@ fn exec_args(name: &str, script: &str, root: bool, extra: &SandboxEnv) -> Vec<St
 /// it); the result is what step 4 said came back.
 pub async fn run(j: RemoteJob, image: &str, gate: &str, pavilion: &str, key: ed25519_dalek::SigningKey) -> anyhow::Result<(sandbox::Outcome, Value)> {
     let rt = sandbox::detect()?;
-    let name = format!("pav-{}", j.job);
+    let name = crate::sandbox::box_of(&j.job);
     let (gw, sub) = sandbox::make_network(&rt, &name, &format!("pavilion.job={}", j.job)).await?;
     let token: String = (0..32).map(|_| format!("{:02x}", rand::random::<u8>())).collect();
     let door = Arc::new(WorkDoor { phase: std::sync::atomic::AtomicU8::new(WORK_IN), out_token: token.clone() });

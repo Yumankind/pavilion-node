@@ -75,7 +75,7 @@ pub fn state_word(missing: Option<&str>, off: bool) -> &'static str {
 }
 
 /// Ollama's own list of what it has (`/api/tags` on this computer), when it runs.
-async fn ollama_models() -> Option<Vec<Value>> {
+pub async fn ollama_models() -> Option<Vec<Value>> {
     let c = crate::tls::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(std::time::Duration::from_millis(1500)).build().ok()?;
     let v: Value = c.get("http://127.0.0.1:11434/api/tags").send().await.ok()?.json().await.ok()?;
     Some(v["models"].as_array().cloned().unwrap_or_default().iter().filter_map(|m| {

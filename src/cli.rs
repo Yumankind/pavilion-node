@@ -297,7 +297,7 @@ async fn run_in(j: &CliJob, work: &Path, gate: &str, pavilion: &str, key: ed2551
     let g = Gate::new(gate, pavilion, key)?;
     let mut total = 0u64;
     for f in &j.files { g.fetch(&j.job, f, &work.join(&f.path)).await?; total += f.size; if total > j.max_in_mb << 20 { return Err(format!("the files are over the in folder's {} MB", j.max_in_mb)); } }
-    let name = format!("pav-{}", j.job);
+    let name = sandbox::box_of(&j.job);
     // No route out: on macOS an internal network with no broker on it (the packet filter lets sandboxes reach brokers
     // only, and none answers this subnet); Podman's `--network none`.
     let net = if rt == Runtime::Apple { Some(sandbox::make_network(&rt, &name, &format!("pavilion.job={}", j.job)).await.map_err(|e| e.to_string())?) } else { None };

@@ -172,6 +172,9 @@ pub fn brew_packages(prefixes: &[PathBuf]) -> Vec<String> {
     out
 }
 
+/// A program's own word for its version (machine_update.rs).
+pub fn tool_version(id: &str) -> Option<String> { on_path(id)?; run(id, &["--version"], 8, 4000).and_then(|s| s.lines().next().and_then(version_in)) }
+
 /* ---------------------------------------------------------------- programs and apps */
 
 fn tool_items(out: &mut Vec<Value>) {

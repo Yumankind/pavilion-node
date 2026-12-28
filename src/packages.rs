@@ -29,7 +29,7 @@ const LATE_DAYS: u64 = 3;
 /// Packages are being installed now (the Linux script's result): no new work starts here (guard.rs `admit`, link.rs).
 pub fn busy() -> bool { cfg!(target_os = "linux") && root_json(Path::new(RESULT_AT)).is_some_and(|r| installing(&r, now_s())) }
 fn installing(r: &Value, now: u64) -> bool { r["state"] == "running" && r["at"].as_u64().is_some_and(|t| t <= now + 60 && now.saturating_sub(t) < RUNNING_MAX) }
-fn file() -> PathBuf { crate::state::dir().join("packages.json") }
+fn file() -> PathBuf { crate::state::root().join("packages.json") }
 fn now_s() -> u64 { crate::orders::now_ms() / 1000 }
 
 /* ================================================================ what is said about it */

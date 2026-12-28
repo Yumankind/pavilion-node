@@ -351,15 +351,21 @@ pub async fn collect() -> Value {
         // used when it can't, and whether the console may switch it on here (the ceiling's `h264:` line).
         "h264": crate::openh264::state(),
     });
+    v["space"] = crate::space::summary(); // sizes only (space.rs); set apart, the macro above is at its limit
     // Stills and the window list sealed to the viewer (one_shot.rs), and who this computer shows its screens to (viewer.rs).
     v["sealed_stills"] = json!(1);
+    v["stream_pq"] = json!(1); // a viewer may send both keys, P-256 and ML-KEM-768 (stream.rs `agree_keys`, STREAMS.md §2h)
     v["screens"] = json!(crate::viewer::rule().word());
+    v["screen_people"] = json!(1); // several people on this computer's own screen, each let in by itself (crowd.rs, STREAMS.md §4h)
     if let Ok(st) = crate::state::load() {
         v["link"] = crate::link_sign::describe(&st); // whether the pavilion signs its other messages to this machine (link_sign.rs)
         v["key_moves"] = json!(crate::key_moves::list(&st)); // each past key's word for the next (key_moves.rs)
     }
+    v["machine_updates"] = crate::machine_update::report(); // which updates an Owner may send here, and whether someone here is asked first
     // Whether it was installed supervised (ceiling.rs, MACHINE-ACCESS.md §14). The Gate keeps what was said at the join.
     v["supervised"] = json!(crate::ceiling::supervised());
+    // Why the ceiling refuses media jobs, or null: a model ready here is not one that will run (gate/src/media-asks.ts).
+    v["media_refused"] = json!(crate::ceiling::load_jobs().and_then(|j| j.allows_kind("media")).err());
     // Private destinations (private_net.rs, docs/PRIVATE-NETWORKS.md): the host:port pairs this computer's ceiling lists
     // (names and ports only), whether each answered a TCP connect (checked on change and hourly), the relay switch, and
     // how this node reaches the pavilion (direct or through a proxy; never a password). Set after the macro, which is at

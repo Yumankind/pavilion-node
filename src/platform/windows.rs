@@ -432,7 +432,7 @@ mod tests {
         // Committed beyond RAM is counted as page file use.
         assert_eq!(mem_from(90, 16 * gib, gib, 24 * gib, 4 * gib).swap_used_mib, 4096);
         assert_eq!(mem_from(0, 0, 0, 0, 0), Mem::default());
-        let s = crate::guard::Sample { mem_total_mib: m.total_mib, mem_free_pct: m.free_pct, pressure: m.pressure, swap_total_mib: m.swap_total_mib, swap_used_mib: m.swap_used_mib,
+        let s = crate::guard::Sample { mem_total_mib: m.total_mib, mem_free_pct: m.free_pct, pressure: m.pressure, swap_total_mib: m.swap_total_mib, swap_used_mib: m.swap_used_mib, swap_room_mib: 0,
             disk_free_mib: 200_000, disk_total_mib: 500_000, ..Default::default() };
         assert_eq!(crate::guard::level(&s, &crate::guard::Limits::defaults(&s), 0.0).0, crate::guard::Level::Green);
     }

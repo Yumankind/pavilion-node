@@ -1,7 +1,7 @@
 #!/bin/sh
 # Builds pavilion-screen for Linux (arm64 and x86_64), static with musl, linked by Rust's own rust-lld: no C toolchain.
 # Needs `rustup target add aarch64-unknown-linux-musl x86_64-unknown-linux-musl`. The node looks for the results next
-# to its own executable (pavilion-screen-linux-<arch>), or in PAVILION_SCREEN_GUEST_DIR.
+# to its own executable (pavilion-screen-linux-<arch>), or, for a development build only, in PAVILION_SCREEN_GUEST_DIR.
 #
 # Beside it, pavilion-h264-linux-<arch> (../screen-h264, docs/STREAMS.md step 7): the small program that loads Cisco's
 # openh264 inside a sandbox. It is dynamically linked against the sandbox's glibc, still with rust-lld alone: against

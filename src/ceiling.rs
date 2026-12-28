@@ -82,8 +82,11 @@ fn decode(b: Vec<u8>) -> std::io::Result<String> {
     }
 }
 
-/// The ceiling as it is on disk now. Never fails: anything wrong reads as `devices: none`, with the reason.
+/// The ceiling as it is on disk now. Never fails: anything wrong reads as `devices: none`, with the reason. It is one
+/// file for the whole computer, over every pavilion here; one after the first gets less of it until the person at the
+/// computer says otherwise (pavilions.rs): no device here, no private address in `load_network`.
 pub fn load() -> Ceiling {
+    if !crate::pavilions::allows("devices") { return Ceiling { devices: Devices::default(), source: "this computer's devices aren't shared with this pavilion (pavilion-node pavilions allow <pavilion> devices)".into(), problem: None }; }
     let p = path();
     let none = |problem: Option<String>| Ceiling { devices: Devices::default(), source: p.display().to_string(), problem };
     let text = match read(&p) {
@@ -348,7 +351,8 @@ pub fn parse_jobs(text: &str) -> Result<Option<Jobs>, String> {
 /// The job limits on disk now. No file, or a file without a `jobs:` section: every kind, but only the images this node
 /// itself uses (`Jobs::node_default`), since the pavilion names the image of a command job or a hosted role. Err, with
 /// the reason, when the node can't use what someone wrote, or the owner paused it: every job is then refused.
-pub fn load_jobs() -> Result<Jobs, String> {
+pub fn load_jobs() -> Result<Jobs, String> { load_jobs_all().map(|j| if crate::state::first() { j } else { j.beside() }) }
+fn load_jobs_all() -> Result<Jobs, String> {
     if crate::state::paused() { return Err("this computer's owner paused pavilion-node (pavilion-node resume, on the machine, starts it again)".into()); }
     let p = path();
     let signed = crate::orders::mode() == crate::orders::Mode::Signed;
@@ -377,7 +381,16 @@ fn jobs_from(p: &std::path::Path, text: &str, trust: Result<(), String>) -> Resu
 /// owner set for each tool. Anything else needs the owner to list it in the ceiling file.
 pub const NODE_IMAGES: &[&str] = &["docker.io/library/alpine:3.22", "docker.io/library/node:24-bookworm-slim", "pavilion-dev:5", "pavilion-dev:4", "pavilion-dev:3", "pavilion-dev:2", "pavilion-dev:1"];
 
+/// What only the first pavilion of a computer runs: media runs its models on the host itself, one at a time, and a live
+/// session a server and firewall rules of the whole computer (docs/MACHINES.md, "One machine, several pavilions").
+pub const FIRST_ONLY: [&str; 2] = ["media", "live"];
 impl Jobs {
+    /// The same limits for a pavilion after the first one.
+    pub fn beside(mut self) -> Jobs {
+        let all = || JOB_KINDS.iter().map(|k| k.to_string()).collect::<BTreeSet<_>>();
+        self.kinds = Some(self.kinds.take().unwrap_or_else(all).into_iter().filter(|k| !FIRST_ONLY.contains(&k.as_str())).collect());
+        self
+    }
     /// No `jobs:` section: every kind, the node's own images (and those this machine's owner configured) only.
     pub fn node_default() -> Jobs {
         let mut images: BTreeSet<String> = NODE_IMAGES.iter().map(|s| s.to_string()).collect();
@@ -485,6 +498,11 @@ pub fn parse_screen(text: &str) -> Result<Screen, String> {
 
 /// This computer's screen switches now, or why they're off when the file couldn't be used.
 pub fn load_screen() -> (Screen, Option<String>) {
+    let (s, why) = load_screen_all();
+    // `control: without-asking` was written for the pavilion this computer was installed for: another one always asks.
+    (Screen { without_asking: s.without_asking && crate::state::first(), ..s }, why)
+}
+fn load_screen_all() -> (Screen, Option<String>) {
     let p = path();
     let Ok(text) = read(&p) else { return (Screen::default(), None) };
     let parsed = parse_screen(&text);
@@ -560,6 +578,8 @@ pub fn parse_remote(text: &str) -> Result<Remote, String> {
 }
 /// This computer's `remote:` settings now: all off when there's no file, no section, a file the node can't trust, or a mistake.
 pub fn load_remote() -> (Remote, Option<String>) {
+    // "Nobody operates this computer" was said for the pavilion it was installed for.
+    if !crate::state::first() { return (Remote::default(), None); }
     let p = path();
     let Ok(text) = read(&p) else { return (Remote::default(), None) };
     let parsed = parse_remote(&text);
@@ -628,6 +648,7 @@ pub fn h264_local_only() -> (bool, Option<String>) {
 pub fn parse_supervised(text: &str) -> bool { crate::orders::ceiling_line(text, "supervised").as_deref() != Some("no") }
 /// This computer's choice. `no` opens the machine, so it counts only from a file nobody but root could have written.
 pub fn supervised() -> bool {
+    if !crate::state::first() { return true; } // said at the installation, for the pavilion it was installed for
     let p = path();
     if trusted(&p).is_err() { return true; }
     read(&p).map(|t| parse_supervised(&t)).unwrap_or(true)
@@ -730,7 +751,9 @@ pub fn parse_network(text: &str) -> Result<Network, String> {
 pub fn load_network() -> (Network, Option<String>) {
     let p = path();
     let Ok(text) = read(&p) else { return (Network::default(), None) };
-    network_from(&p, &text, || trusted(&p))
+    let (n, problem) = network_from(&p, &text, || trusted(&p));
+    // How this node itself gets out (the proxy, its certificate) is the computer's; what jobs may reach inside isn't.
+    if crate::pavilions::allows("network") { (n, problem) } else { (Network { private: vec![], relay_from_cloud: false, ..n }, problem) }
 }
 fn network_from(p: &std::path::Path, text: &str, trust: impl FnOnce() -> Result<(), String>) -> (Network, Option<String>) {
     let parsed = parse_network(text);
@@ -1116,6 +1139,19 @@ pub fn local_tz() -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_pavilion_after_the_first_gets_less_of_the_same_limits_never_more() {
+        // Nothing written: every kind but the two that are the whole computer's.
+        let j = Jobs::node_default().beside();
+        for k in JOB_KINDS { assert_eq!(j.allows_kind(k).is_ok(), !FIRST_ONLY.contains(k), "{k}"); }
+        assert_eq!(j.images, Jobs::node_default().images);
+        // What the owner wrote holds for it too.
+        let j = parse_jobs("jobs:\n  kinds: [command, media]\n").unwrap().unwrap().beside();
+        assert!(j.allows_kind("command").is_ok());
+        for k in ["agent", "media", "live"] { assert!(j.allows_kind(k).is_err(), "{k}"); }
+        let j = parse_jobs("jobs: none\n").unwrap().unwrap().beside();
+        for k in JOB_KINDS { assert!(j.allows_kind(k).is_err(), "{k}"); }
+    }
     #[test]
     fn the_limits_bytes_are_what_macos_base64_reads() {
         assert_eq!(padded(b"jobs: none\n"), "am9iczogbm9uZQo=");

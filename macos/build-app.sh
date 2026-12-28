@@ -63,7 +63,7 @@ fi
 MON_ARCHS=$([ "${UNIVERSAL:-0}" = 1 ] && echo "arm64 x86_64" || uname -m)
 for arch in $MON_ARCHS; do
   CLANG_MODULE_CACHE_PATH="$CACHE" swiftc -O -parse-as-library -swift-version 5 -target "$arch-apple-macos14" -module-cache-path "$CACHE" \
-    "$NODE_DIR/macos/monitor/MonitorApp.swift" "$NODE_DIR/macos/shared/AdminStep.swift" -o "$OUT/pavilion-monitor-$arch"
+    "$NODE_DIR/macos/monitor/MonitorApp.swift" "$NODE_DIR/macos/monitor/StorageView.swift" "$NODE_DIR/macos/shared/AdminStep.swift" -o "$OUT/pavilion-monitor-$arch"
 done
 lipo -create -output "$OUT/pavilion-monitor" $(for a in $MON_ARCHS; do echo "$OUT/pavilion-monitor-$a"; done)
 for a in $MON_ARCHS; do rm -f "$OUT/pavilion-monitor-$a"; done

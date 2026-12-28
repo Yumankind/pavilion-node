@@ -12,6 +12,8 @@
 //!   pavilion-node run         stay connected; run jobs in fresh sandboxes; guard memory and disk; host the Steward and orchestrators (roles.rs)
 //!   pavilion-node inventory [software|lan]   print exactly what this machine reports (its software list and LAN devices go separately)
 //!   pavilion-node guard       memory, disk, level and slots right now
+//!   pavilion-node pavilions   the pavilions this computer works for; `join` adds one, `leave <pavilion>` takes it out of
+//!                             one, `--pavilion <pavilion>` says which one a command is about (pavilions.rs)
 //!   pavilion-node status      which pavilion this machine belongs to
 //!   pavilion-node status --json [--follow]   everything this computer does for the pavilion, as JSON, read only:
 //!                             VMs, work, guard, CPU, memory, drives, network, Gate link (monitor.rs, MACHINES.md §5d)
@@ -19,6 +21,8 @@
 //!   pavilion-node monitor     macOS: the same in a window and the menu bar (Pavilion Monitor.app, inside Pavilion Node.app),
 //!                             with Start, Pause, Resume and Restart, which run these same commands
 //!   pavilion-node storage [folder]   where VM images and disks live, e.g. a folder on an external drive
+//!   pavilion-node space [--json] | free <id>… --yes | grow <GiB> --yes | connect <disk>   macOS: what fills that storage,
+//!                             removing what nothing uses, making it bigger, and this computer's disks (space.rs)
 //!   pavilion-node models …    the media model catalog, where models live, add and verify one (media/store.rs)
 //!   pavilion-node wsl …       Windows: install, check or remove the WSL distro jobs run in (sandbox/wsl.rs)
 //!   pavilion-node service install|uninstall|status   start `run` by itself at login: a LaunchAgent on macOS, a systemd
@@ -48,6 +52,7 @@ mod agent;
 mod broker;
 mod bzip2;
 mod ceiling;
+mod crowd;
 mod cut;
 mod cli;
 mod devices;
@@ -80,6 +85,7 @@ mod openh264;
 mod orders;
 mod outbox;
 mod packages;
+mod pavilions;
 mod plan_box;
 mod agent_image;
 mod job_sources;
@@ -95,7 +101,9 @@ mod rollback;
 mod rtc;
 mod sandbox;
 mod show;
+mod spent;
 mod screen;
+mod screen_here;
 mod selfupdate;
 mod stream;
 mod signing;
@@ -109,16 +117,23 @@ mod viewer;
 mod keychain;
 mod sims;
 mod slot_auth;
+mod space;
 mod state;
 mod task_door;
 mod tls;
+mod turns;
 mod proxy;
+mod machine_update;
 mod private_net;
 
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 use signing::{b64, commit_to, join_code, key_id, random_b64, sha256, signed_headers, verify_member};
 use std::time::Duration;
+
+/// A path set in the environment, for a development build only: in a release any program of the same user could set it
+/// (`launchctl setenv`) and put its own helper in the place of the one that asks the person (audit, 27 Dec 2026).
+fn dev_env(name: &str) -> Option<String> { if cfg!(debug_assertions) { std::env::var(name).ok().filter(|v| !v.is_empty()) } else { None } }
 
 /// `pavilion-node link [accept-unsigned]` (link_sign.rs, docs/STREAMS.md §2d): whether the pavilion signs its stream, media,
 /// role and stop messages; `accept-unsigned` takes them unsigned again, after a pavilion went back to an older version.
@@ -156,74 +171,81 @@ fn owner_key(args: &[String]) -> Result<()> {
 async fn main() {
     // Every TLS connection after this one uses aws-lc-rs with hybrid post-quantum key exchange first (tls.rs).
     tls::install();
-    let cmd = std::env::args().nth(1).unwrap_or_default();
+    // `--pavilion <name>`: which one a command is about, when this computer works for several (pavilions.rs).
+    let mut args = match pavilions::choose_from(std::env::args().skip(1).collect()) { Ok(a) => a, Err(e) => { eprintln!("error: {e:#}"); std::process::exit(1) } };
+    let cmd = if args.is_empty() { String::new() } else { args.remove(0) };
     let r = match cmd.as_str() {
         #[cfg(target_os = "macos")]
         "" if setup::opened_as_app() => setup::opened(),
         #[cfg(target_os = "macos")]
-        "setup" => setup::cli(&std::env::args().skip(2).collect::<Vec<_>>()).await,
+        "setup" => setup::cli(&args).await,
         "version" | "--version" | "-V" => { println!("pavilion-node {}", env!("CARGO_PKG_VERSION")); Ok(()) }
         "pause" => pause(true).await,
-        "link" => link_cmd(&std::env::args().skip(2).collect::<Vec<_>>()),
-        "owner-key" => owner_key(&std::env::args().skip(2).collect::<Vec<_>>()),
+        "link" => link_cmd(&args),
+        "owner-key" => owner_key(&args),
         "resume" => pause(false).await,
-        "access" => access::cli(&std::env::args().skip(2).collect::<Vec<_>>()),
-        "join" => onboard::join(&std::env::args().skip(2).collect::<Vec<_>>()).await,
-        "add" => add_ssh::cli(&std::env::args().skip(2).collect::<Vec<_>>()).await,
-        "login" => onboard::login(&std::env::args().skip(2).collect::<Vec<_>>()).await,
-        "accounts" => accounts::cli(&std::env::args().skip(2).collect::<Vec<_>>()).await,
+        "access" => access::cli(&args),
+        "screen" => screen_here::cli(&args),
+        "pavilions" => pavilions::cli(&args).await,
+        "leave" => pavilions::leave_cli(&args).await,
+        "join" => onboard::join(&args).await,
+        "add" => add_ssh::cli(&args).await,
+        "login" => onboard::login(&args).await,
+        "accounts" => accounts::cli(&args).await,
         "agent-image" => agent_image::cli().await,
         "run" => run().await,
-        "inventory" => inventory::cli(std::env::args().nth(2).as_deref()).await,
+        "inventory" => inventory::cli(args.first().map(String::as_str)).await,
         "guard" => { guard_now(); Ok(()) }
-        "storage" => storage(std::env::args().nth(2)).await,
+        "storage" => storage(args.first().cloned()).await,
+        "space" => space::cli(&args).await,
         #[cfg(unix)]
-        "macos-image" => sandbox::macos_image::cli(&std::env::args().skip(2).collect::<Vec<_>>()).await,
+        "macos-image" => sandbox::macos_image::cli(&args).await,
         "exposure" => exposure().await,
-        "live" => live_agent::cli(&std::env::args().skip(2).collect::<Vec<_>>()),
-        "models" => media::store::cli(&std::env::args().skip(2).collect::<Vec<_>>()).await,
-        "project" => project::cli(&std::env::args().skip(2).collect::<Vec<_>>()).await,
-        "devices" => devices::cli(&std::env::args().skip(2).collect::<Vec<_>>()).await,
-        "bridge" => bridge::cli(&std::env::args().skip(2).collect::<Vec<_>>()).await,
-        "cli-tools" => cli::cli(&std::env::args().skip(2).collect::<Vec<_>>()),
-        "h264" => openh264::cli(&std::env::args().skip(2).collect::<Vec<_>>()).await,
-        "sims" => sims::cli(&std::env::args().skip(2).collect::<Vec<_>>()),
-        "ceiling" if std::env::args().nth(2).as_deref() == Some("remote") => match ceiling::remote_lines(&std::env::args().skip(3).collect::<Vec<_>>()) {
+        "live" => live_agent::cli(&args),
+        "models" => media::store::cli(&args).await,
+        "project" => project::cli(&args).await,
+        "devices" => devices::cli(&args).await,
+        "bridge" => bridge::cli(&args).await,
+        "cli-tools" => cli::cli(&args),
+        "h264" => openh264::cli(&args).await,
+        "sims" => sims::cli(&args),
+        "ceiling" if args.first().map(String::as_str) == Some("remote") => match ceiling::remote_lines(&args[1..]) {
             Ok(s) => { println!("Add this to {} (root's file; this command never writes it):\n\n{s}", ceiling::path().display()); Ok(()) }
             Err(e) => Err(anyhow!(e)),
         },
-        "ceiling" if std::env::args().nth(2).as_deref() == Some("network") => match ceiling::network_lines(&std::env::args().skip(3).collect::<Vec<_>>()) {
+        "ceiling" if args.first().map(String::as_str) == Some("network") => match ceiling::network_lines(&args[1..]) {
             Ok(s) => { println!("Put this in {} in place of any network: section there (root's file; this command never writes it, e.g. sudo nano it), then pavilion-node status shows what it reaches:\n\n{s}", ceiling::path().display()); Ok(()) }
             Err(e) => Err(anyhow!(e)),
         },
-        "ceiling" if std::env::args().nth(2).as_deref() == Some("jobs") => match ceiling::jobs_lines(&std::env::args().skip(3).collect::<Vec<_>>()) {
+        "ceiling" if args.first().map(String::as_str) == Some("jobs") => match ceiling::jobs_lines(&args[1..]) {
             Ok(s) => { println!("Put this in {} in place of any jobs: section there (root's file; this command never writes it, e.g. sudo nano it), then pavilion-node status shows it:\n\n{s}\nKinds: {}\nImages: only this node's own, unless the section lists others (images: name, name) or says images: any", ceiling::path().display(), ceiling::JOB_KINDS.join(", ")); Ok(()) }
             Err(e) => Err(anyhow!(e)),
         },
-        "ceiling" if std::env::args().nth(2).as_deref() == Some("unsupervised") => {
+        "ceiling" if args.first().map(String::as_str) == Some("unsupervised") => {
             println!("Before this computer joins, add this line to {} (root's file; this command never writes it):\n\nsupervised: no\n\nIt then shares everything it can do with everyone in the pavilion, and only installing and joining it again changes that.", ceiling::path().display());
             Ok(())
         }
-        "ceiling" => ceiling::cli(&std::env::args().skip(2).collect::<Vec<_>>()),
-        "status" if std::env::args().skip(2).any(|a| a == "--json") => monitor::status_json(std::env::args().skip(2).any(|a| a == "--follow")).await,
+        "ceiling" => ceiling::cli(&args),
+        "status" if args.iter().any(|a| a == "--json") => monitor::status_json(args.iter().any(|a| a == "--follow")).await,
         "top" => monitor::top().await,
         "monitor" => open_monitor(),
-        "keep-awake" => platform::awake::cli(&std::env::args().skip(2).collect::<Vec<_>>()),
-        "settings" => monitor::settings_cli(&std::env::args().skip(2).collect::<Vec<_>>()),
-        "update" => selfupdate::cli(&std::env::args().skip(2).collect::<Vec<_>>()).await,
+        "keep-awake" => platform::awake::cli(&args),
+        "settings" => monitor::settings_cli(&args),
+        "update" => selfupdate::cli(&args).await,
         "status" => state::load().map(|s| println!("{}{}{} · pavilion {} · machine {} · last event {}\nkey: {}\n{}\n{}",
                 state::removed().map(|w| format!("REMOVED: {w}\n")).unwrap_or_default(), if state::paused() { "PAUSED (pavilion-node resume starts it again)\n" } else { "" },
                 s.name, s.pavilion, s.machine, s.last_seq, state::key_place(), guard::SwapRule::configured().describe(), ceiling::status_line()))
-            .map(|()| println!("{}\n{}\nupdates: {}", orders::status_line(), access::status_line(), selfupdate::status())),
+            .map(|()| println!("{}\n{}\nupdates: {}", orders::status_line(), access::status_line(), selfupdate::status()))
+            .map(|()| if pavilions::list().len() > 1 { println!("\nThis computer works for {} pavilions:", pavilions::list().len()); for v in pavilions::view() { println!("  {}", pavilions::line(&v)); } }),
         #[cfg(windows)]
-        "wsl" => sandbox::wsl::cli(&std::env::args().skip(2).collect::<Vec<_>>()).await,
+        "wsl" => sandbox::wsl::cli(&args).await,
         #[cfg(windows)]
-        "service" => platform::windows::service(&std::env::args().skip(2).collect::<Vec<_>>()),
+        "service" => platform::windows::service(&args),
         #[cfg(unix)]
-        "service" => platform::service::cli(&std::env::args().skip(2).collect::<Vec<_>>()),
+        "service" => platform::service::cli(&args),
         #[cfg(not(windows))]
         "wsl" => Err(anyhow!("`{cmd}` is for Windows")),
-        _ => { eprintln!("usage: pavilion-node version | pause | resume | access [--json|pause [<why>]|resume] | join [<CODE> [--gate <url>] | <link>] | link [accept-unsigned] | owner-key <key id> <public key> | add ssh [user@]host [--port N] | login claude|codex | accounts [add claude <label>|disable|enable|remove <label>] | run | inventory [software|lan] | guard | status [--json [--follow]] | top | monitor | settings [--json] | keep-awake [off|working|always] | storage [folder] | macos-image [create|prepare|finish|remove <name>] | exposure | models [storage|add|verify] | project push|pull|sync <project> <folder> | devices status|history|scan … | bridge add <broker>|code|status|run|remove | cli-tools [list|add|remove] | h264 [on|off|status|license] | sims [on|off|status|urls public|local] | ceiling show|draft|jobs [kinds]|unsupervised|remote …|network host:port… | update [--check|helper] | service [install|uninstall|status|start|stop|restart]{}",
+        _ => { eprintln!("usage: pavilion-node version | pause [--pavilion <pavilion>] | resume [--pavilion <pavilion>] | pavilions [--json | allow|deny <pavilion> plans|devices|network] | leave <pavilion> [--yes] | access [--json|pause [<why>]|resume] | screen [nobody|ask|let] | join [<CODE> [--gate <url>] | <link>] | link [accept-unsigned] | owner-key <key id> <public key> | add ssh [user@]host [--port N] | login claude|codex | accounts [add claude <label>|disable|enable|remove <label>] | run | inventory [software|lan] | guard | status [--json [--follow]] | top | monitor | settings [--json] | keep-awake [off|working|always] | storage [folder] | macos-image [create|prepare|finish|remove <name>] | exposure | models [storage|add|verify] | project push|pull|sync <project> <folder> | devices status|history|scan … | bridge add <broker>|code|status|run|remove | cli-tools [list|add|remove] | h264 [on|off|status|license] | sims [on|off|status|urls public|local] | ceiling show|draft|jobs [kinds]|unsupervised|remote …|network host:port… | update [--check|helper] | service [install|uninstall|status|start|stop|restart]{}",
             if cfg!(windows) { " | wsl [install <rootfs.tar>|status|remove]" } else { "" }); std::process::exit(2) }
     };
     if let Err(e) = r { eprintln!("error: {e:#}"); std::process::exit(1); }
@@ -234,10 +256,13 @@ async fn main() {
 /// media work on the host and model calls, ends every stream, and reads nothing from the pavilion but what shows it
 /// paused and ends work (link.rs `while_paused`); the pavilion sees it as unable to take work. Sandboxes are removed here
 /// too, in case no node runs. Only `pavilion-node resume`, here, undoes it.
+///
+/// With `--pavilion` it is one pavilion's: what runs for it stops, and the others go on.
 async fn pause(on: bool) -> Result<()> {
+    if pavilions::named() { return pause_one(on).await; }
     let f = state::pause_file();
     if on {
-        std::fs::create_dir_all(state::dir())?;
+        std::fs::create_dir_all(state::root())?;
         state::write_private(&f, b"paused by this computer's owner\n")?;
         // Every sandbox a node starts is named pav-… (jobs, roles, probes, any node's on this computer): all stopped, as
         // before; then this node's own are removed, VMs included (sandbox::sweep). Apple's `container ls -q` prints names.
@@ -250,6 +275,19 @@ async fn pause(on: bool) -> Result<()> {
         println!("Paused: this computer takes no pavilion work until you run `pavilion-node resume` here. A running node stops all it runs for the pavilion within a few seconds.{}", if stopped.is_empty() { String::new() } else { format!(" Stopped {} sandbox(es).", stopped.len()) });
     } else {
         match std::fs::remove_file(&f) { Ok(()) => println!("Resumed: this computer takes pavilion work again."), Err(_) => println!("It wasn't paused.") }
+    }
+    Ok(())
+}
+
+async fn pause_one(on: bool) -> Result<()> {
+    let (f, name) = (state::pause_here_file(), state::load()?.pavilion);
+    if on {
+        state::write_private(&f, b"paused by this computer's owner\n")?;
+        let n = sandbox::sweep().await.len();
+        println!("Paused for {name}: this computer takes no work of it until you run `pavilion-node resume --pavilion {name}` here. Its other pavilions go on.{}", if n > 0 { format!(" Stopped {n} sandbox(es).") } else { String::new() });
+    } else {
+        match std::fs::remove_file(&f) { Ok(()) => println!("Resumed for {name}."), Err(_) => println!("It wasn't paused for {name}.") }
+        if state::pause_file().exists() { println!("This computer is still paused for every pavilion: pavilion-node resume"); }
     }
     Ok(())
 }
@@ -268,7 +306,7 @@ fn open_monitor() -> Result<()> {
 fn guard_now() {
     let s = guard::sample();
     let l = guard::Limits::configured(&s);
-    let (lvl, why) = guard::level(&s, &l, 0.0);
+    let (lvl, why) = guard::judge(&s, &l, 0.0, false);
     println!("{}", serde_json::to_string_pretty(&json!({ "level": lvl, "why": why, "sample": s, "limits": l,
         "vm_budget_mib": l.vm_budget_mib(&s), "slots_1gib": guard::slots(&s, &l, 1024), "slots_3gib": guard::slots(&s, &l, 3072) })).unwrap());
 }
@@ -338,6 +376,10 @@ async fn join_with(gate: &str, pavilion: &str, token: &str, name: &str, on: onbo
     if gate != onboard::DEFAULT_GATE { eprintln!("\n  Joining the pavilion {pavilion} at {gate} — not cloudpavilion.net. Go on only if that is the address your console shows.\n"); }
     let http = crate::tls::client();
 
+    // One more pavilion gets a folder of its own beside the first one's (pavilions.rs), and nothing of the first is touched.
+    let joining = pavilions::begin_join(&gate, &pavilion)?;
+    if joining.beside { eprintln!("  This computer goes on working for the pavilions it is in. {pavilion} sees nothing of them.\n"); }
+
     // A join left half way (closed, or nobody confirmed it) leaves a key that no pavilion knows: it would stop this one.
     // Never while a joined node runs here, and never a joined machine's key (state.rs).
     state::forget_unfinished_join()?;
@@ -402,10 +444,10 @@ async fn join_with(gate: &str, pavilion: &str, token: &str, name: &str, on: onbo
                 }
                 // Start it now and at every login (said to the window once it is done), so a restart or a power cut doesn't leave the machine offline.
                 #[cfg(unix)]
-                let started = match platform::service::install_after_join() {
+                let started = if joining.taken_up() { eprintln!("The node that runs here connects to {pavilion} within a few seconds."); true } else { match platform::service::install_after_join() {
                     Ok(said) => { eprintln!("{said} `pavilion-node service uninstall` stops that."); true }
                     Err(e) => { eprintln!("Couldn't set it to start by itself ({e:#}). Run `pavilion-node run` to stay connected."); false }
-                };
+                } };
                 #[cfg(windows)]
                 let started = false;
                 on(json!({ "step": "joined", "pavilion": pavilion, "name": name, "by": c["name"], "started": started, "approval": v["approval"].as_str() == Some("waiting") }));
@@ -484,8 +526,8 @@ fn start_container_at(root: &std::path::Path) -> Result<()> {
     }
     let plist = root.join("apiserver/apiserver.plist");
     if !plist.exists() { bail!("container system start --app-root {} failed, and it wrote no launchd file to load instead", root.display()); }
-    std::fs::create_dir_all(state::dir())?;
-    let local = state::dir().join("container-apiserver.plist");
+    std::fs::create_dir_all(state::root())?;
+    let local = state::root().join("container-apiserver.plist");
     std::fs::copy(&plist, &local)?;
     let uid = String::from_utf8_lossy(&Command::new("id").arg("-u").output()?.stdout).trim().to_string();
     let _ = Command::new("launchctl").args(["bootout", &format!("gui/{uid}/com.apple.container.apiserver")]).status();
@@ -510,18 +552,26 @@ fn start_container_at(_root: &std::path::Path) -> Result<()> { Ok(()) }
 /// service started at login while someone has one open in a terminal, says so and exits cleanly, which also tells
 /// launchd and systemd not to start it again.
 async fn run() -> Result<()> {
+    // Another pavilion's process (pavilions.rs): started and looked after by the first one's.
+    if !state::first() && state::run_holder_in(&state::root()).is_none() { bail!("run `pavilion-node run` without --pavilion: it works for every pavilion this computer is in"); }
     if !state::run_lock()? {
         eprintln!("pavilion-node run is already running on this computer{}; this one stops.",
             state::run_holder().map(|p| format!(" (pid {p})")).unwrap_or_default());
         return Ok(());
     }
+    if !state::first() { return link::run_forever().await; }
+    pavilions::finish_leaving();
     // A new version on trial after a self-update: counts this start, rolls it back if it keeps stopping, and watches it
     // until it reaches the Gate (rollback.rs). First, before anything else that could fail.
     rollback::boot();
     for (_, line) in platform::gaps::all(platform::gaps::HERE, platform::awake::mode() != platform::awake::Mode::Off) { eprintln!("On this computer: {line}."); }
     #[cfg(target_os = "macos")]
     std::thread::spawn(vm_storage_watch);
-    link::run_forever().await
+    if pavilions::only_beside() { return pavilions::look_after().await; }
+    link::run_forever().await?;
+    // The first pavilion removed this computer, and there are others: this process goes on for them.
+    if pavilions::only_beside() { pavilions::again(); }
+    Ok(())
 }
 
 /// Keeps Apple container on the VM storage the owner chose (`vm_storage`). After a restart the service isn't running at
@@ -587,13 +637,7 @@ fn vm_storage_step(base: &std::path::Path, first: bool, silent: &mut Option<std:
 #[cfg(target_os = "macos")]
 fn image_backing(mount: &std::path::Path) -> Option<String> {
     let plist = std::process::Command::new("hdiutil").args(["info", "-plist"]).output().ok()?.stdout;
-    let mut c = std::process::Command::new("plutil");
-    c.args(["-convert", "json", "-o", "-", "-"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped());
-    let mut child = c.spawn().ok()?;
-    std::io::Write::write_all(child.stdin.as_mut()?, &plist).ok()?;
-    drop(child.stdin.take());
-    let info: Value = serde_json::from_slice(&child.wait_with_output().ok()?.stdout).ok()?;
-    image_for_mount(&info, mount)
+    image_for_mount(&space::plist_json(&plist)?, mount)
 }
 
 /// From `hdiutil info` as JSON: the image whose volume is mounted at `mount`.

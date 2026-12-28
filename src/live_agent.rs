@@ -408,7 +408,7 @@ pub async fn start(v: Value, cx: Ctx) {
     if let Err(why) = limits.and_then(|j| j.allows_kind("live").and_then(|_| j.allows_image(&s.image))) { say(&start.session, "refused", &why); return; }
     if start.pipeline.is_some() && s.pipeline.is_none() { say(&start.session, "refused", "this machine has no local speech runners set up (live.pipeline in config.json)"); return; }
     let sample = crate::guard::sample();
-    let used = crate::sandbox::running_memory_mib().await.max(memory_mib());
+    let used = crate::sandbox::running_memory_mib().await.max(memory_mib() + crate::turns::others_mib());
     let need = MEMORY_MIB + if start.pipeline.is_some() { PIPELINE_MIB } else { 0 };
     if let Err(why) = crate::guard::admit(&sample, &crate::guard::Limits::defaults(&sample), cx.level, used, need, 1024) { say(&start.session, "refused", &why); return; }
     let key = match crate::state::key() { Ok(k) => k, Err(e) => { say(&start.session, "failed", &e.to_string()); return } };

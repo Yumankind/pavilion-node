@@ -219,7 +219,7 @@ pub fn recover(cuts: Vec<Cut>) {
 async fn room(c: &Cut) -> Result<(), String> {
     if !sandbox::contained() { return Err("sandboxes here can reach this computer's own services, or that isn't checked yet".into()); }
     let s = guard::sample();
-    guard::admit(&s, &guard::Limits::defaults(&s), crate::media::level_now().0, sandbox::others_memory_mib(&c.sandbox).await, c.memory_mib, 0)
+    guard::admit(&s, &guard::Limits::defaults(&s), crate::media::level_now().0, sandbox::others_memory_mib(&c.sandbox).await.max(crate::turns::others_mib()), c.memory_mib, 0)
 }
 /// Ends a save when the owner pauses the node, the node stops, or memory or disk runs out: it is tried again later.
 async fn trouble() -> String {

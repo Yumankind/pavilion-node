@@ -30,7 +30,7 @@ pub fn app_path() -> Option<PathBuf> {
     [PathBuf::from(&home).join("Applications").join(APP_NAME), PathBuf::from("/Applications").join(APP_NAME)].into_iter().find(|p| p.join("Contents/MacOS").join(HELPER).exists())
 }
 pub fn helper_path() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("PAVILION_DEVICES_HELPER") { return Some(PathBuf::from(p)); }
+    if let Some(p) = crate::dev_env("PAVILION_DEVICES_HELPER") { return Some(PathBuf::from(p)); }
     app_path().map(|a| a.join("Contents/MacOS").join(HELPER)).filter(|p| p.exists())
 }
 pub fn app_label() -> String { app_path().map(|p| p.display().to_string()).unwrap_or_else(|| "Pavilion Node (not installed)".into()) }

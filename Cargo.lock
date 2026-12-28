@@ -1755,9 +1755,10 @@ dependencies = [
 
 [[package]]
 name = "pavilion-node"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
  "base64 0.22.1",
  "btleplug",
  "bytes",

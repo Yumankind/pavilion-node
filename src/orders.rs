@@ -50,6 +50,8 @@ pub const KINDS: &[(&str, &[&str])] = &[
     ("sim", &["action", "device", "url", "asset", "app", "sha256", "launch"]),
     ("stop", &["job"]),
     ("update", &["version"]),
+    // Updates an Owner sends to one machine (machine_update.rs): always signed, never for any machine.
+    ("machine-update", &["items"]),
     // A person's Steward turn on a machine (docs/MACHINE-ACCESS.md §4c): checked by access.rs against the machine's
     // allow list, never required by a key list, and never for any machine.
     ("steward", &["prompt"]),
@@ -78,7 +80,7 @@ pub const ROLES: &[&str] = &["viewer", "operator", "approver", "owner"];
 pub const ANY_MACHINE: &[&str] = &["sim", "update", "stop"];
 /// The least role a member needs for each kind (the Gate asks the same of the request).
 pub fn min_role(kind: &str) -> &'static str {
-    match kind { "command" | "update" | "watch-mac" => "owner", "watch" => "viewer", "agent" => "approver", "steward" => "operator", _ => "operator" }
+    match kind { "command" | "update" | "machine-update" | "watch-mac" => "owner", "watch" => "viewer", "agent" => "approver", "steward" => "operator", _ => "operator" }
 }
 pub(crate) fn rank(role: &str) -> usize { ROLES.iter().position(|r| *r == role).unwrap_or(0) }
 
@@ -384,8 +386,13 @@ impl Verdict {
 /// order from a key this machine knows has a signature that doesn't match (someone changed what was signed).
 /// `seen(nonce, until_ms)`: true the first time a nonce is used, so an order works once on this machine.
 pub fn check(policy: &Policy, st: &State, kind: &str, fields: &[(&str, String)], order: &Value, now_ms: u64, seen: &mut dyn FnMut(&str, u64) -> bool) -> Result<Verdict, String> {
+    check_from(policy, st, kind, min_role(kind), fields, order, now_ms, seen)
+}
+/// `check` with the least role named: only for a caller that then gives less to a member below the kind's own (viewer.rs).
+#[allow(clippy::too_many_arguments)]
+pub fn check_from(policy: &Policy, st: &State, kind: &str, least: &str, fields: &[(&str, String)], order: &Value, now_ms: u64, seen: &mut dyn FnMut(&str, u64) -> bool) -> Result<Verdict, String> {
     let required = policy.required(kind);
-    let what = match kind { "command" => "command jobs", "agent" => "agent jobs", "cli" => "command-line connector jobs", "sim" => "simulator actions", "update" => "updates", "stop" => "stops", "steward" => "Steward turns", "watch" | "watch-mac" => "viewers", _ => "this" };
+    let what = match kind { "command" => "command jobs", "agent" => "agent jobs", "cli" => "command-line connector jobs", "sim" => "simulator actions", "update" | "machine-update" => "updates", "stop" => "stops", "steward" => "Steward turns", "watch" | "watch-mac" => "viewers", _ => "this" };
     let need = |why: &str| -> Result<Verdict, String> {
         if !required { return Ok(Verdict::Unsigned); }
         let fix = policy.damaged.as_ref().map(|d| format!(" ({d}: until it is fixed this machine believes no key; pavilion-node status says how)")).unwrap_or_default();
@@ -403,7 +410,7 @@ pub fn check(policy: &Policy, st: &State, kind: &str, fields: &[(&str, String)],
     // A known key whose signature doesn't match: what was signed was changed on the way. Refused whatever the rule.
     if !verify_member(&k.alg, &k.public, &msg, sig) { return Err(format!("the signature by {} doesn't match this {}: it was changed after it was signed", if k.name.is_empty() { &k.id } else { &k.name }, kind)); }
     // Too low a role is no better than no order: refused only where one is required (the Gate drops it the same way).
-    if rank(&k.role) < rank(min_role(kind)) { return need(&format!("{} is {} here; {what} need {}", if k.name.is_empty() { &k.id } else { &k.name }, k.role, min_role(kind))); }
+    if rank(&k.role) < rank(least) { return need(&format!("{} is {} here; {what} need {}", if k.name.is_empty() { &k.id } else { &k.name }, k.role, least)); }
     if at > now_ms + FUTURE_MS { return need("it was signed in the future (check this computer's clock)"); }
     if now_ms > at + MAX_AGE_MS { return need("it was signed more than a day ago"); }
     if !seen(&format!("{kid}:{nonce}"), at + MAX_AGE_MS) { return need("it was used once already"); }

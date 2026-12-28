@@ -120,7 +120,7 @@ pub fn firewall_hint() -> String {
         }
         return "sudo node/pf/install.sh (in a checkout of github.com/Yumankind/pavilion-node: pf/install.sh)".into();
     }
-    let shipped = crate::state::dir().join("firewall/firewall.sh");
+    let shipped = crate::state::root().join("firewall/firewall.sh");
     if shipped.is_file() { return format!("sudo {}", shipped.display()); }
     "sudo linux/firewall.sh (in a checkout of github.com/Yumankind/pavilion-node)".into()
 }

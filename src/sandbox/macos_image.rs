@@ -109,7 +109,7 @@ async fn create(args: &[String]) -> Result<()> {
     if !cfg!(all(target_os = "macos", target_arch = "aarch64")) { return Err(anyhow!("macOS VMs need a Mac with Apple silicon")); }
     let name = name_arg(args)?;
     let st = mvm::settings();
-    let helper = mvm::helper().ok_or_else(|| anyhow!("no pavilion-vmhost beside this node (install Pavilion Node.app, or set PAVILION_VMHOST)"))?;
+    let helper = mvm::helper().ok_or_else(|| anyhow!("no pavilion-vmhost beside this node (install Pavilion Node.app)"))?;
     let dir = st.store.join("images").join(&name);
     if dir.exists() { return Err(anyhow!("{} already exists", dir.display())); }
     if !is_apfs(on_disk(&st.store)) { return Err(anyhow!("{} isn't on APFS: an image's clones need APFS. Set macos_vm.store in config.json to a folder on an APFS drive.", st.store.display())); }

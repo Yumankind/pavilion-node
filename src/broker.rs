@@ -98,6 +98,8 @@ impl Drop for Meter {
     fn drop(&mut self) {
         let n = self.tap.total();
         if n == 0 { return; }
+        let (parts, model) = self.tap.parts();
+        crate::spent::add(&self.job, parts, model);
         for m in crate::accounts::count(&self.door, n) { crate::live::report(&self.job, m); }
     }
 }

@@ -74,6 +74,7 @@ pub fn refused_removed(status: u16, body: &str) -> Option<String> {
 async fn stop_everything(why: &str, running: &Arc<Mutex<HashMap<String, Running>>>) -> usize {
     crate::media::kill_running();
     crate::relay::cancel_all("machine_offline", why);
+    line_ends(why);
     let jobs: Vec<String> = running.lock().await.drain().map(|(k, _)| k).collect();
     for j in &jobs {
         crate::monitor::end("job", j, "failed", why);
@@ -89,6 +90,7 @@ fn removed_words(why: &str) -> String {
 }
 
 pub async fn run_forever() -> Result<()> {
+    let first = state::first(); // the others leave the computer's own upkeep to it (pavilions.rs)
     // Removed earlier (L3): say so and stop, cleanly, so the service isn't started again and again.
     if let Some(why) = state::removed() { eprintln!("{why}"); crate::monitor::link_down(&why); return Ok(()); }
     // A key move cut short with a new key waiting (rekey.rs): finished first, since the Gate may refuse the old key now.
@@ -106,8 +108,10 @@ pub async fn run_forever() -> Result<()> {
     crate::cut::recover(left);
     tokio::spawn(crate::accounts::erase_left()); // logins whose slot was removed while they were in use
     // Live sessions' packet-filter rules left by a node that stopped mid-session go with their sandboxes (live_agent.rs).
-    crate::live_agent::flush_stale();
-    crate::live_calls::global().restore(); // calls between people that were open: LiveKit kept them
+    if first {
+        crate::live_agent::flush_stale();
+        crate::live_calls::global().restore(); // calls between people that were open: LiveKit kept them
+    }
     // Stopping the node (Ctrl-C, or a service stop): its jobs save what they have, then its sandboxes go, warm ones included.
     // What this computer does, for the monitor on this computer (monitor.rs): an owner-only file, no port.
     crate::monitor::spawn_writer();
@@ -115,32 +119,45 @@ pub async fn run_forever() -> Result<()> {
         #[cfg(unix)]
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal handler");
         #[cfg(unix)]
-        tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {} }
+        tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {}, _ = crate::pavilions::parent_gone() => {} }
         #[cfg(windows)]
         crate::platform::windows::wait_for_stop().await;
+        crate::pavilions::stop_ask(); // the other pavilions' processes save and stop at the same time as this one
         crate::media::kill_running();
+        line_ends("this computer's node stopped");
         crate::cut::save_before_stop().await;
         crate::monitor::clear();
         let n = sandbox::sweep().await.len();
+        crate::pavilions::stop_wait(Duration::from_secs(4));
         eprintln!("stopping: removed {n} sandbox(es)");
         std::process::exit(0);
     });
-    // Media jobs come over HTTP, alongside the socket (docs/MEDIA.md): one at a time, while the guard allows.
-    if let Err(e) = crate::media::store::ensure_attached() { eprintln!("models: {e}"); }
-    tokio::spawn(crate::media::run_loop());
+    // Media jobs come over HTTP, alongside the socket (docs/MEDIA.md): one at a time, while the guard allows. Their models
+    // run on the host itself and one at a time, so they are the first pavilion's only.
+    if first {
+        if let Err(e) = crate::media::store::ensure_attached() { eprintln!("models: {e}"); }
+        tokio::spawn(crate::media::run_loop());
+    }
     // The host role (roles.rs): the Steward and project orchestrators in long-lived sandboxes, when an owner chose this machine.
     tokio::spawn(crate::roles::run_loop());
     // Device actions (docs/DEVICES.md): the inbox is polled as a fallback for socket messages, and the ceiling mirrored.
     tokio::spawn(crate::devices::run_loop());
     // A LAN broker's plugs and sensors as connected devices, this machine their gateway (bridge.rs, IOT.md step 6).
     tokio::spawn(crate::bridge::run_loop());
-    // Signed self-update (selfupdate.rs): a daily look; it replaces itself only when the ceiling says updates: node-only.
-    tokio::spawn(crate::selfupdate::run_loop());
-    // Counts what Homebrew has out of date, on a Mac whose ceiling says updates: all (packages.rs).
-    tokio::spawn(crate::packages::run_loop());
+    if first {
+        // Signed self-update (selfupdate.rs): a daily look; it replaces itself only when the ceiling says updates: node-only.
+        tokio::spawn(crate::selfupdate::run_loop());
+        // Counts what Homebrew has out of date, on a Mac whose ceiling says updates: all (packages.rs).
+        tokio::spawn(crate::packages::run_loop());
+        // A process for each other pavilion this computer is in (pavilions.rs).
+        tokio::spawn(crate::pavilions::supervise());
+    }
     // macOS's "about to sleep" notice becomes `machine.sleep` on the link (platform/sleep.rs, docs/MODEL-ACCOUNTS.md §7.3).
     crate::platform::sleep::watch();
     let running: Arc<Mutex<HashMap<String, Running>>> = Arc::default();
+    // The person at this computer takes this pavilion off it (`pavilion-node leave`).
+    let r = running.clone();
+    crate::pavilions::watch_leaving(async move { stop_everything("this computer left the pavilion", &r).await });
     let mut backoff = 0u64;
     loop {
         let began = std::time::Instant::now();
@@ -243,6 +260,7 @@ async fn session(running: Arc<Mutex<HashMap<String, Running>>>) -> Result<End> {
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     let mut watch = guard::Watch::default();
     let mut last_level = Level::Green;
+    let mut last_reason = String::new(); // the kind of reason said last: the same level can go on for another one (memory, then disk)
     let mut level_said = false; // said once on every connection: the Gate may still hold what was true before a crash
     // The software list (software.rs, docs/MACHINES.md §4b): on connect, whenever a package database changes (checked
     // every 15 minutes), and at least daily. Devices on the network (lan.rs): only when switched on here, every 15 minutes.
@@ -299,7 +317,7 @@ async fn session(running: Arc<Mutex<HashMap<String, Running>>>) -> Result<End> {
                     // trial after a self-update has proved itself (rollback.rs).
                     if v["t"] == "ready" { got_ready = true; crate::media::link_up(&v) } else { got_pong = true }
                     if got_ready && got_pong && !proved {
-                        proved = true; crate::rollback::healthy();
+                        proved = true; crate::rollback::healthy(); crate::machine_update::again(&out_tx);
                         // Only now: going back to the version before this one would still need them.
                         match crate::accounts::drop_old_logins() { Ok(0) => {} Ok(n) => eprintln!("accounts: {n} sign-in(s) kept by an older version deleted; sign in again in the accounts app"), Err(e) => eprintln!("accounts: {e}") }
                         // A key moving into the Keychain gets a new key now (rekey.rs); the Gate then closes this link
@@ -312,9 +330,9 @@ async fn session(running: Arc<Mutex<HashMap<String, Running>>>) -> Result<End> {
                     // acknowledges what it sent. Said once per kind.
                     let t = v["t"].as_str().unwrap_or_default().chars().take(30).collect::<String>();
                     if dropped.insert(t.clone()) { eprintln!("paused: not taking {t} from the pavilion"); }
-                } else if crate::orders::incoming(&v, &out_tx) || crate::access::incoming(&v, &out_tx) || crate::selfupdate::signal(&v) {
+                } else if crate::orders::incoming(&v, &out_tx) || crate::access::incoming(&v, &out_tx) || crate::selfupdate::signal(&v) || crate::machine_update::incoming(&v, &out_tx) {
                     // the pavilion's key list, signed by an owner (orders.rs); this machine's allow list, signed by its owner
-                    // (access.rs, docs/MACHINE-ACCESS.md §4); "there's a new node" (selfupdate.rs)
+                    // (access.rs, docs/MACHINE-ACCESS.md §4); "there's a new node" (selfupdate.rs); updates an Owner signed (machine_update.rs)
                 } else if crate::openh264::incoming(&v, &out_tx) {
                     // the owner's H.264 switch from the console (openh264.rs, STREAMS.md step 7): exactly `h264 on|off`
                 } else if crate::sims::incoming(&v, || crate::sims::ctx_from_state(&out_tx)) {
@@ -331,7 +349,8 @@ async fn session(running: Arc<Mutex<HashMap<String, Running>>>) -> Result<End> {
                     // The pavilion paused or cancelled this job (a model limit, WORK-ROUTING §8): the machine is free at once.
                     // Only a job this node started, by its id; it then reports it like any stopped job.
                     if let Some(job) = v["job"].as_str().filter(|j| j.len() <= 40) {
-                        if crate::cut::stop(job) { eprintln!("{job} was stopped by the pavilion while its work was being saved"); }
+                        if leave_line(job, "the pavilion stopped it before it started") {}
+                        else if crate::cut::stop(job) { eprintln!("{job} was stopped by the pavilion while its work was being saved"); }
                         else if running.lock().await.contains_key(job) {
                             eprintln!("stopping {job}: {}", v["why"].as_str().unwrap_or("the pavilion asked").chars().take(120).collect::<String>());
                             // `save`: the pavilion ends it at a budget, with the job still open there: its work is pushed first.
@@ -343,7 +362,7 @@ async fn session(running: Arc<Mutex<HashMap<String, Running>>>) -> Result<End> {
                     // The Gate has a job's end (outbox.rs): it isn't sent again.
                     if let Some(job) = v["job"].as_str().filter(|j| j.len() <= 64) { crate::outbox::ack(job); }
                 } else if v["t"] == "host" {
-                    crate::roles::nudge(); // a role changed, or work is waiting for one this machine holds
+                    crate::roles::called(); // a role changed, or work is waiting for one this machine holds
                 } else if v["t"] == "media.wake" {
                     crate::media::wake(); // media work may wait for this machine: it asks now (media/mod.rs run_loop)
                 } else if v["t"] == "host.roles" {
@@ -437,6 +456,7 @@ async fn session(running: Arc<Mutex<HashMap<String, Running>>>) -> Result<End> {
             _ = tick.tick() => {
                 let s = guard::sample();
                 let growth = watch.push(s.clone());
+                let judged = watch.level(&s, &guard::Limits::configured(&s), growth);
                 // Paused (M6): the pavilion sees the machine as unable to take anything (critical, with why), and the
                 // first tick after `pavilion-node pause` stops everything still running.
                 if owe.elapsed() > Duration::from_secs(30) { owe = std::time::Instant::now(); state::owe_seq(&st); }
@@ -447,24 +467,35 @@ async fn session(running: Arc<Mutex<HashMap<String, Running>>>) -> Result<End> {
                     dropped.clear();
                 } else if paused && !now_paused { eprintln!("resumed by this computer's owner"); }
                 paused = now_paused;
-                let (lvl, why) = if paused { (Level::Critical, "paused by this computer's owner (pavilion-node resume, on it, starts it again)".to_string()) } else { guard::level(&s, &guard::Limits::configured(&s), growth) };
+                let (lvl, why) = if paused { (Level::Critical, "paused by this computer's owner (pavilion-node resume, on it, starts it again)".to_string()) } else { judged };
                 // Said as amber, so the pavilion places nothing here, idle warm sandboxes go and what runs goes on.
                 let (lvl, why) = if lvl == Level::Green && crate::packages::busy() { (Level::Amber, "this computer is installing its package updates: new jobs wait".to_string()) } else { (lvl, why) };
-                if lvl != last_level || !level_said {
+                let reason = guard::reason_kind(&why);
+                if lvl != last_level || !level_said || reason != last_reason {
                     if lvl != last_level { eprintln!("guard: {:?} → {:?} ({why})", last_level, lvl); }
                     level_said = true;
                     say(&mut tx, json!({ "t": "pressure", "level": lvl, "why": why, "sample": s }).to_string()).await?;
                     last_level = lvl;
+                    last_reason = reason;
                 }
                 crate::monitor::guard_level(lvl, &why, growth);
                 crate::media::set_level(lvl);
                 crate::relay::on_level(lvl);
                 shed(lvl, &why, &running).await;
+                if !paused { serve_line(&mut st, &running, &out_tx, last_level, &exposure).await; }
                 // The live line, when it is due (live.rs): what the router reads to place work here.
                 let (n, used, jobs) = { let r = running.lock().await; (r.len(), r.values().map(|x| x.memory_mib).sum::<u64>(), r.keys().cloned().collect::<Vec<_>>()) };
-                crate::selfupdate::set_jobs(n + crate::cut::saving().len()); // an update waits until nothing runs
-                let used = used + sandbox::warm_idle_memory_mib().await + crate::roles::memory_mib() + crate::live_agent::memory_mib();
-                let mut line = crate::live::line(&s, &guard::Limits::defaults(&s), lvl, n, used, crate::media::loaded_model(), sandbox::warm_keys().await, crate::accounts::current());
+                // An update waits until nothing runs, for any pavilion.
+                crate::selfupdate::set_jobs(n + crate::cut::saving().len() + in_line() + crate::turns::others_jobs());
+                let (fixed, warm) = (crate::roles::memory_mib() + crate::live_agent::memory_mib(), sandbox::warm_idle_memory_mib().await);
+                // The other pavilions of this computer (turns.rs): what they hold is in use here too.
+                let mine = ledger(&running, fixed, warm).await;
+                let others = crate::turns::beat(mine.clone());
+                if warm > 0 && others.iter().any(|o| o.waiting > 0) { sandbox::reap_warm(true).await; } // somebody waits for that memory
+                let used = used + fixed + warm + others.iter().map(crate::turns::Entry::held).sum::<u64>();
+                let limits = guard::Limits::defaults(&s);
+                let mut line = crate::live::line(&s, &limits, lvl, n, used, crate::media::loaded_model(), sandbox::warm_keys().await, crate::accounts::current());
+                if lvl == Level::Green && !others.is_empty() { crate::turns::shape(&mut line, &mine, &others.iter().collect::<Vec<_>>(), limits.vm_budget_mib(&s)); }
                 let jobs = listed(jobs);
                 line["jobs"] = json!(jobs); // which jobs run here: the Gate's reconcile (WORK-ROUTING §4)
                 line["live_agent"] = crate::live_agent::line_now(); // live sessions' lease: on, places free, the LiveKit server (LIVE.md §3)
@@ -548,7 +579,77 @@ async fn begin(running: &Arc<Mutex<HashMap<String, Running>>>, job: impl Into<St
 /// aren't listed, after a grace for their end to arrive (docs/WORK-ROUTING.md §4). An older Gate ignores the field.
 async fn job_list(running: &Arc<Mutex<HashMap<String, Running>>>) -> Vec<String> { listed(running.lock().await.keys().cloned().collect()) }
 /// With those cut short whose work is being saved (cut.rs): they have no end yet.
-fn listed(mut v: Vec<String>) -> Vec<String> { v.extend(crate::cut::saving()); v.sort(); v.dedup(); v }
+fn listed(mut v: Vec<String>) -> Vec<String> { v.extend(crate::cut::saving()); v.extend(line().iter().map(|h| h.job.clone())); v.sort(); v.dedup(); v }
+
+/* ---------------------------------------------------------------- waiting for a place on a shared computer (turns.rs) */
+
+/// A job taken and checked (its signature, its machine, its number, its order), that waits here for its turn. Only when
+/// this computer works for several pavilions: with one, a job without room is refused as ever and the pavilion places it.
+struct Held { job: String, kind: String, env: Value, signed: bool, since: u64, need: u64, said: bool }
+static LINE: std::sync::Mutex<std::collections::VecDeque<Held>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+fn line() -> std::sync::MutexGuard<'static, std::collections::VecDeque<Held>> { LINE.lock().unwrap_or_else(|p| p.into_inner()) }
+fn in_line() -> usize { line().len() }
+/// What the job that was just told to wait needs, in MiB (`admit_job` says it, `start_job` reads it: one task, one after the other).
+static NEEDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Whether the job being started waited already: it goes on waiting when the other pavilion left meanwhile.
+static WAITED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn wait_here(need: u64) { NEEDS.store(need.max(1), std::sync::atomic::Ordering::SeqCst); }
+/// The monitor's words for it. Never whose work it waits for: that is another pavilion's.
+const IN_LINE: &str = "Waiting for a free place on this computer";
+fn epoch_ms() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0) }
+
+/// Why a job that waited since `since` can't start any more; None while it can. Its keys end a minute after the time it
+/// was given, counted from when the pavilion sent it, so what it waited comes off its time: one that waited for more than
+/// half of it is given back instead, and so is one that expired.
+fn too_late(env: &Value, since: u64, now: u64) -> Option<&'static str> {
+    let half = env["timeoutS"].as_u64().unwrap_or(600) * 500;
+    (now > env["expiresAt"].as_u64().unwrap_or(0) || now.saturating_sub(since) > half).then_some("this computer was busy for too long: the job never got a free place")
+}
+/// Its time, less what it waited.
+fn less_wait(env: &mut Value, waited_ms: u64) { let t = env["timeoutS"].as_u64().unwrap_or(600); if waited_ms >= 1000 { env["timeoutS"] = json!(t.saturating_sub(waited_ms / 1000).max(60)); } }
+
+fn put_in_line(mut h: Held, front: bool) {
+    if !std::mem::replace(&mut h.said, true) {
+        crate::outbox::started(&h.job); // a restart says it was cut short, so the pavilion places it again
+        crate::monitor::waiting(&h.kind, &h.job, "", IN_LINE);
+    }
+    let mut l = line();
+    if front { l.push_front(h) } else { l.push_back(h) }
+}
+fn end_waiting(h: &Held, status: &str, why: &str) {
+    crate::monitor::end(&h.kind, &h.job, status, why);
+    crate::outbox::end(json!({ "t": "job", "job": h.job, "status": status, "note": why }));
+}
+/// One job leaves the line without having run. False: it isn't in it.
+fn leave_line(job: &str, why: &str) -> bool {
+    let h = { let mut l = line(); l.iter().position(|h| h.job == job).and_then(|i| l.remove(i)) };
+    if let Some(h) = &h { eprintln!("{job}: {why}"); end_waiting(h, "failed", why); }
+    h.is_some()
+}
+/// Nobody waits here any more: a pause, a removal, a stop of the node. Refused, not failed: nothing of it ran.
+fn line_ends(why: &str) { let all: Vec<Held> = line().drain(..).collect(); for h in &all { end_waiting(h, "refused", &format!("{why} before the job started")); } }
+
+/// The first in this pavilion's line, as long as there is room and it is this pavilion's turn (turns.rs `ask`).
+async fn serve_line(st: &mut State, running: &Arc<Mutex<HashMap<String, Running>>>, out: &mpsc::UnboundedSender<Value>, level: Level, exposure: &Exposure) {
+    let now = epoch_ms();
+    let late: Vec<Held> = { let mut l = line(); let (gone, stay) = std::mem::take(&mut *l).into_iter().partition(|h| too_late(&h.env, h.since, now).is_some()); *l = stay; gone.into() };
+    for h in &late { eprintln!("{}: it waited too long for a free place", h.job); end_waiting(h, "refused", too_late(&h.env, h.since, now).unwrap_or(IN_LINE)); }
+    while level == Level::Green && !crate::cut::stopping() {
+        let Some(need) = line().front().map(|h| h.need) else { return };
+        // Asked cheaply first: every check of a job again each two seconds would be work for nothing.
+        let s = guard::sample();
+        if need > 0 && !crate::turns::may_try(need, guard::Limits::defaults(&s).vm_budget_mib(&s)) { return; }
+        let Some(h) = line().pop_front() else { return };
+        if !start_job(st, h, running, out, level, exposure).await { return; }
+    }
+}
+/// What this pavilion holds of the computer now, for the others (turns.rs).
+async fn ledger(running: &Arc<Mutex<HashMap<String, Running>>>, fixed_mib: u64, warm_mib: u64) -> crate::turns::Entry {
+    let r = running.lock().await;
+    let (waiting, need_mib) = { let l = line(); (l.len() as u32, l.front().map_or(0, |h| h.need)) };
+    crate::turns::Entry { jobs: r.len() as u32, jobs_mib: r.values().map(|x| x.memory_mib).sum(), fixed_mib, warm_mib, newest_ms: r.values().map(|x| x.started_ms).max().unwrap_or(0),
+        stopping: r.keys().any(|j| crate::outbox::is_stopping(j)), waiting, need_mib, served_ms: 0 }
+}
 
 /// Red: stop the newest job (least work lost), one at a time. Critical: stop them all. Never anything the node didn't start.
 async fn shed(lvl: Level, why: &str, running: &Arc<Mutex<HashMap<String, Running>>>) {
@@ -566,6 +667,8 @@ async fn shed(lvl: Level, why: &str, running: &Arc<Mutex<HashMap<String, Running
     // Red: one at a time, so while one is saving its work no other is stopped.
     let saving: Vec<String> = running.lock().await.keys().filter(|j| crate::outbox::is_stopping(j)).cloned().collect();
     if lvl == Level::Red && !saving.is_empty() { return; }
+    // The computer's newest job, whichever pavilion's: the others stop theirs, or theirs is being saved now (turns.rs).
+    if lvl == Level::Red && !victims.is_empty() && crate::turns::shared() && !crate::turns::with(|b| crate::turns::stops_first(b, &crate::turns::me())).unwrap_or(true) { return; }
     for job in victims {
         if saving.contains(&job) { tokio::spawn(async move { sandbox::stop_within(&job, std::time::Duration::from_secs(5)).await }); continue; } // it got worse meanwhile: no more time
         eprintln!("guard: stopping {job} ({why})");
@@ -598,6 +701,7 @@ fn ev_kind(payload: &str) -> String {
     unb64(payload).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|e| e["kind"].as_str().filter(|k| k.len() <= 12).map(String::from)).unwrap_or_else(|| "job".into())
 }
 
+/// A job from the pavilion: checked once, then started, or kept in line for its turn when this computer is shared.
 async fn handle_job(st: &mut State, ev: &Value, running: &Arc<Mutex<HashMap<String, Running>>>, out: &mpsc::UnboundedSender<Value>, level: Level, exposure: &Exposure) {
     if crate::cut::stopping() { return; } // its number isn't taken: the pavilion sends it again at the next start
     let (payload, sig) = (ev["payload"].as_str().unwrap_or_default(), ev["sig"].as_str().unwrap_or_default());
@@ -634,6 +738,32 @@ async fn handle_job(st: &mut State, ev: &Value, running: &Arc<Mutex<HashMap<Stri
         Ok(Some(by)) => { eprintln!("job {job}: signed by {by}"); true }
         Ok(None) => false,
         Err(why) => { eprintln!("refused job {job}: {why}"); report(&job, "refused", json!({ "note": why })); return; }
+    };
+    let h = Held { job, kind, env, signed, since: now, need: 0, said: false };
+    // After those that came before it. A release takes no memory: nothing to wait for.
+    if in_line() > 0 && h.env["kind"] != "ios-release" { return put_in_line(h, false); }
+    start_job(st, h, running, out, level, exposure).await;
+}
+
+/// Starts a job that was checked, refuses it in words, or puts it (back) at the front of the line. False: it waits.
+async fn start_job(st: &mut State, h: Held, running: &Arc<Mutex<HashMap<String, Running>>>, out: &mpsc::UnboundedSender<Value>, level: Level, exposure: &Exposure) -> bool {
+    NEEDS.store(0, std::sync::atomic::Ordering::SeqCst);
+    WAITED.store(h.said, std::sync::atomic::Ordering::SeqCst);
+    let mut env = h.env.clone();
+    less_wait(&mut env, epoch_ms().saturating_sub(h.since));
+    run_job(st, env, h.job.clone(), h.kind.clone(), h.signed, running, out, level, exposure).await;
+    let need = NEEDS.swap(0, std::sync::atomic::Ordering::SeqCst);
+    if need > 0 { put_in_line(Held { need, ..h }, true); }
+    need == 0
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_job(st: &mut State, env: Value, job: String, kind: String, signed: bool, running: &Arc<Mutex<HashMap<String, Running>>>, out: &mpsc::UnboundedSender<Value>, level: Level, exposure: &Exposure) {
+    let now = epoch_ms();
+    let report = |job: &str, status: &str, extra: Value| {
+        if status == "running" { crate::monitor::begin(&kind, job, ""); } else { crate::monitor::end(&kind, job, status, extra["note"].as_str().unwrap_or("")); }
+        let mut m = json!({ "t": "job", "job": job, "status": status }); if let (Some(o), Some(e)) = (m.as_object_mut(), extra.as_object()) { o.extend(e.clone()); }
+        if status == "running" { let _ = out.send(m); } else { crate::outbox::end(m); } // an end, however it ended, through the outbox
     };
     // The local ceiling's `jobs:` section (ceiling.rs), read once for this job: the kind first, the image once it's known.
     // A section the node can't use refuses every job, with why.
@@ -712,7 +842,7 @@ async fn handle_job(st: &mut State, ev: &Value, running: &Arc<Mutex<HashMap<Stri
     // A first pull unpacks the image; count 3 GiB of disk for it (we saw 2.2 GB for a 5 MB image).
     let keep = match &agent { Some(a) => Some(crate::agent::warm_key(a)), None => env["warm"]["key"].as_str().map(String::from) };
     if let Err(why) = admit_job(running, level, memory_mib + login, 3 * 1024, keep.as_deref()).await {
-        report(&job, "refused", json!({ "note": why })); return;
+        if let Some(why) = why { report(&job, "refused", json!({ "note": why })); } return;
     }
     let grants = crate::agent::grants_of(&env);
     // The files of a job without a repository go back to the pavilion (keep.rs). A signed command runs as it was signed,
@@ -787,21 +917,39 @@ async fn handle_job(st: &mut State, ev: &Value, running: &Arc<Mutex<HashMap<Stri
 #[allow(clippy::too_many_arguments)]
 /// Whether a new job fits. When only memory is short, idle warm sandboxes (kept for another task's next step) give theirs
 /// back first and it's asked again: 11 Dec 2026, an idle 4 GiB sandbox of a failed task turned a new job away, since only
-/// memory pressure freed them. `keep` is the warm sandbox this job would carry on in.
-async fn admit_job(running: &Arc<Mutex<HashMap<String, Running>>>, level: Level, need_mib: u64, disk_mib: u64, keep: Option<&str>) -> Result<(), String> {
+/// memory pressure freed them. `keep` is the warm sandbox this job would carry on in. Err(None): it waits here for its
+/// turn, since other pavilions work on this computer too (turns.rs); its caller says nothing.
+async fn admit_job(running: &Arc<Mutex<HashMap<String, Running>>>, level: Level, need_mib: u64, disk_mib: u64, keep: Option<&str>) -> Result<(), Option<String>> {
     let mut freed = false;
     loop {
-        let s = guard::sample();
-        let used = (running.lock().await.values().map(|r| r.memory_mib).sum::<u64>() + sandbox::warm_idle_memory_mib().await + crate::roles::memory_mib()).max(sandbox::running_memory_mib().await);
-        match guard::admit(&s, &guard::Limits::defaults(&s), level, used, need_mib, disk_mib) {
-            Err(why) if !freed && why.starts_with("no memory") => {
-                let n = sandbox::reap_warm_for(keep).await;
-                if n == 0 { return Err(why); }
-                eprintln!("guard: removed {n} idle warm sandbox(es) to make room for a new job");
-                freed = true;
+        let (s, warm) = (guard::sample(), sandbox::warm_idle_memory_mib().await);
+        let limits = guard::Limits::defaults(&s);
+        let measured = sandbox::running_memory_mib().await;
+        let short = if crate::turns::shared() {
+            let (mine, id) = (ledger(running, crate::roles::memory_mib() + crate::live_agent::memory_mib(), warm).await, crate::turns::me());
+            let turn = crate::turns::with(|b| {
+                let served_ms = b.get(&id).map_or(0, |e| e.served_ms);
+                // This job waits too, until the answer: whoever asks after it sees that.
+                b.insert(id.clone(), crate::turns::Entry { served_ms, waiting: mine.waiting + 1, need_mib, ..mine });
+                crate::turns::ask(b, &id, need_mib, limits.vm_budget_mib(&s), measured, epoch_ms(), |used| guard::admit(&s, &limits, level, used, need_mib, disk_mib))
+            });
+            match turn {
+                Ok(crate::turns::Turn::Go) => return Ok(()),
+                Ok(crate::turns::Turn::No(why)) => return Err(Some(why)),
+                Ok(crate::turns::Turn::Wait) => None,
+                Err(e) => { eprintln!("{e}"); None }
             }
-            r => return r,
+        } else {
+            let used = (running.lock().await.values().map(|r| r.memory_mib).sum::<u64>() + warm + crate::roles::memory_mib()).max(measured);
+            match guard::admit(&s, &limits, level, used, need_mib, disk_mib) { Err(why) if why.starts_with("no memory") => Some(why), r => return r.map_err(Some) }
+        };
+        if !freed {
+            let n = sandbox::reap_warm_for(keep).await;
+            if n > 0 { eprintln!("guard: removed {n} idle warm sandbox(es) to make room for a new job"); freed = true; continue; }
         }
+        if short.is_some() && !WAITED.load(std::sync::atomic::Ordering::SeqCst) { return Err(short); }
+        wait_here(need_mib);
+        return Err(None);
     }
 }
 
@@ -825,8 +973,12 @@ async fn handle_ios(st: &State, env: Value, job: &str, kind: &str, now: u64, run
             let imgs = mvm::images_in(&ms.store);
             if let Some(why) = mvm::why_not(&ms, mvm::helper().as_deref(), &imgs) { report("refused", json!({ "note": why })); return; }
             if let Some(why) = mvm::image_refusal(&ms, &imgs, &b.image) { report("refused", json!({ "note": why })); return; }
-            if mvm::running() >= ms.max.min(mvm::LICENCE_MAX) { report("refused", json!({ "note": if ms.max >= 2 { "both macOS VMs on this Mac are busy" } else { "this Mac's macOS VM is busy" } })); return; }
-            if let Err(why) = admit_job(running, level, ms.memory_mib, 0, None).await { report("refused", json!({ "note": why })); return; }
+            if mvm::running() >= ms.max.min(mvm::LICENCE_MAX) {
+                // Another pavilion's, maybe: it waits for the place, as for memory.
+                if ms.max > 0 && crate::turns::shared() { return wait_here(ms.memory_mib); }
+                report("refused", json!({ "note": if ms.max >= 2 { "both macOS VMs on this Mac are busy" } else { "this Mac's macOS VM is busy" } })); return;
+            }
+            if let Err(why) = admit_job(running, level, ms.memory_mib, 0, None).await { if let Some(why) = why { report("refused", json!({ "note": why })); } return; }
             begin(running, job.to_string(), Running { started_ms: now, memory_mib: ms.memory_mib }).await;
             report("running", json!({}));
             let (running, job, kind) = (running.clone(), job.to_string(), kind.to_string());
@@ -897,10 +1049,14 @@ async fn handle_macos_command(st: &State, env: Value, agent: Option<crate::agent
             let agents = imgs.iter().find(|i| i.name == image).map(|i| i.agents.clone()).unwrap_or_default();
             if let Some(why) = crate::agent::macos_refusal(a, &agents) { report("refused", json!({ "note": why })); return; }
         }
-        if mvm::running() >= ms.max.min(mvm::LICENCE_MAX) { report("refused", json!({ "note": if ms.max >= 2 { "both macOS VMs on this Mac are busy" } else { "this Mac's macOS VM is busy" } })); return; }
+        if mvm::running() >= ms.max.min(mvm::LICENCE_MAX) {
+                // Another pavilion's, maybe: it waits for the place, as for memory.
+                if ms.max > 0 && crate::turns::shared() { return wait_here(ms.memory_mib); }
+                report("refused", json!({ "note": if ms.max >= 2 { "both macOS VMs on this Mac are busy" } else { "this Mac's macOS VM is busy" } })); return;
+            }
         let login = crate::plan_box::memory_mib(agent.as_ref().and_then(|a| a.slot.as_deref()));
         // The guard's large slot: the VM's whole memory, fixed when it starts. Disk is checked on the store's own drive.
-        if let Err(why) = admit_job(running, level, ms.memory_mib + login, 0, None).await { report("refused", json!({ "note": why })); return; }
+        if let Err(why) = admit_job(running, level, ms.memory_mib + login, 0, None).await { if let Some(why) = why { report("refused", json!({ "note": why })); } return; }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
         let spec = sandbox::JobSpec { job: job.to_string(), project: env["project"].as_str().unwrap_or("default").into(), image: image.clone(), cmd: env["cmd"].as_str().unwrap_or_default().into(),
             cpus: ms.cpus, memory_mib: ms.memory_mib, timeout_s: env["timeoutS"].as_u64().unwrap_or(1800).clamp(5, 4 * 3600), grants: crate::agent::grants_of(&env), env: vec![], warm: None, slot: None, packages: vec![], rosetta: false, private: vec![] };
@@ -951,7 +1107,7 @@ async fn handle_remote(st: &State, r: crate::remote::RemoteJob, askers: Vec<Stri
     if !exposure.open.is_empty() { report("refused", json!({ "note": format!("sandboxes on this machine can reach its own services ({}). Load the firewall rule: {}", exposure.open.join(", "), crate::platform::firewall_hint()) })); return; }
     if !exposure.checked { report("refused", json!({ "note": format!("couldn't check whether sandboxes can reach this machine's services: {}", exposure.error.clone().unwrap_or_else(|| "not checked yet".into())) })); return; }
     let login = crate::plan_box::memory_mib(r.slot.as_deref());
-    if let Err(why) = admit_job(running, level, r.memory_mib + login, 3 * 1024, None).await { report("refused", json!({ "note": why })); return; }
+    if let Err(why) = admit_job(running, level, r.memory_mib + login, 3 * 1024, None).await { if let Some(why) = why { report("refused", json!({ "note": why })); } return; }
     let slot = r.slot.clone();
     if let (Some(sl), Some(h)) = (&slot, harness) { if let Err(why) = crate::accounts::take(sl, job, h, &askers, &st.owner_key_id) { report("refused", json!({ "note": why })); return; } }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
@@ -976,6 +1132,16 @@ async fn handle_remote(st: &State, r: crate::remote::RemoteJob, askers: Vec<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_job_in_line_keeps_its_own_time() {
+        let env = json!({ "timeoutS": 600, "expiresAt": 1_000_000u64 });
+        assert!(too_late(&env, 0, 299_000).is_none() && too_late(&env, 0, 301_000).is_some(), "half its time at most");
+        assert!(too_late(&env, 990_000, 1_000_001).is_some(), "never past the time it was signed for");
+        assert!(too_late(&json!({ "timeoutS": 600 }), 0, 1).is_some(), "one that says no end isn't kept");
+        let mut e = env.clone(); less_wait(&mut e, 120_000); assert_eq!(e["timeoutS"], 480);
+        let mut e = env.clone(); less_wait(&mut e, 900); assert_eq!(e, env);
+        let mut e = env; less_wait(&mut e, 5_000_000); assert_eq!(e["timeoutS"], 60);
+    }
     #[test]
     fn a_gate_that_closes_at_once_is_asked_less_and_less_often() {
         let s = Duration::from_secs;

@@ -380,7 +380,7 @@ impl Entry { pub fn available(&self) -> bool { self.missing.is_none() } }
 pub fn ram_gb() -> u64 { let s = crate::guard::sample(); ((s.mem_total_mib as f64) / 1024.0).round() as u64 }
 
 /// Where the marker saying a model made something real on this machine lives.
-pub fn verified_marker(id: &str) -> PathBuf { crate::state::dir().join("models").join(format!(".verified-{id}")) }
+pub fn verified_marker(id: &str) -> PathBuf { crate::state::root().join("models").join(format!(".verified-{id}")) }
 /// Whether `models verify` passed for these weights (the same snapshot: a new revision has to be verified again).
 pub fn verified(id: &str, snapshot: &Path) -> bool {
     let rev = snapshot.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "none".into());

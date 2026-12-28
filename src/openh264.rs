@@ -45,7 +45,7 @@ pub static BUILDS: [Build; 2] = [
 const MAX_BZ2: usize = 4 << 20;
 const MAX_SO: usize = 8 << 20;
 
-fn dir() -> PathBuf { crate::state::dir().join("openh264") }
+fn dir() -> PathBuf { crate::state::root().join("openh264") }
 fn on_file_in(d: &Path) -> PathBuf { d.join("on") }
 /// Whether the owner switched it on.
 pub fn enabled() -> bool { on_file_in(&dir()).is_file() }
@@ -200,6 +200,7 @@ pub fn incoming(v: &Value, out: &tokio::sync::mpsc::UnboundedSender<Value>) -> b
     true
 }
 async fn remote_switch(on: bool) -> Result<(), String> {
+    if !crate::state::first() { return Err("this switch is the whole computer's: use it from the first pavilion it joined, or on the computer (pavilion-node h264 on)".into()); }
     use std::sync::atomic::Ordering;
     let (lo, why) = crate::ceiling::h264_local_only();
     remote_allowed(on, platform_why(), lo, why.as_deref())?;
