@@ -1259,7 +1259,8 @@ mod tests {
         for shell in ["/bin/sh", "/bin/dash"] {
             if !std::path::Path::new(shell).exists() { continue; }
             let t = std::env::temp_dir().join(format!("pav-cut-{}-{}", std::process::id(), rand::random::<u32>()));
-            let (origin, seed, bin, home, work) = (t.join("origin.git"), t.join("seed"), t.join("bin"), t.join("home"), t.join("work"));
+            // The script puts $HOME/.local/bin first on a Mac: anywhere else, an installed GNU `timeout` is found before the stand-in.
+            let (origin, seed, bin, home, work) = (t.join("origin.git"), t.join("seed"), t.join("home/.local/bin"), t.join("home"), t.join("work"));
             for d in [&seed, &bin, &home, &work] { std::fs::create_dir_all(d).unwrap(); }
             let git = |dir: &std::path::Path, args: &[&str]| {
                 let o = Command::new("git").current_dir(dir).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").output().unwrap();
@@ -1389,7 +1390,8 @@ mod tests {
         for shell in ["/bin/sh", "/bin/dash"] {
             if !std::path::Path::new(shell).exists() { continue; }
             let t = std::env::temp_dir().join(format!("pav-sources-{}-{}", std::process::id(), rand::random::<u32>()));
-            let (bin, home, work) = (t.join("bin"), t.join("home"), t.join("work"));
+            // The script puts $HOME/.local/bin first on a Mac: anywhere else, an installed GNU `timeout` is found before the stand-in.
+            let (bin, home, work) = (t.join("home/.local/bin"), t.join("home"), t.join("work"));
             for d in [&bin, &home, &work] { std::fs::create_dir_all(d).unwrap(); }
             let git = |dir: &std::path::Path, args: &[&str]| {
                 let o = Command::new("git").current_dir(dir).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").output().unwrap();

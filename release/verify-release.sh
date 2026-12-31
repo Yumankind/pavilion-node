@@ -3,10 +3,12 @@
 # signed by a key in release-keys.json, either as release.json.sig (the owner's YubiKey: ES256 or Ed25519 in a small
 # JSON envelope) or as release.json.minisig (the minisign release key, while it is still listed). Anyone can run it:
 #
+# Once release-keys.json lists an ML-DSA-65 key, release.json.pq.sig is needed as well, never instead.
+#
 #   release/verify-release.sh DIR/release.json             either signature beside it will do
 #   release/verify-release.sh --sig-only DIR/release.json  only the .sig envelope (yubikey-sign.sh checks its own)
 #
-# Needs python3, OpenSSL 3 for a .sig (macOS: brew install openssl@3) and minisign for a .minisig. RELEASE_KEYS names
+# Needs python3, OpenSSL 3 for a .sig (macOS: brew install openssl@3; 3.5 or later for a .pq.sig) and minisign for a .minisig. RELEASE_KEYS names
 # another key list (tests only: the node trusts only the list built into it).
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
@@ -23,17 +25,20 @@ openssl3() {
   echo "verify-release: needs OpenSSL 3 (brew install openssl@3)" >&2; return 1
 }
 
-check_sig() {
+# check_envelope FILE ALG...: FILE is a good envelope over release.json by a listed key of one of those kinds.
+check_envelope() {
+  env=$1; shift
   w=$(mktemp -d "${TMPDIR:-/tmp}/pavilion-verify.XXXXXX")
-  r=$(tool read-envelope "$f.sig" "$keys" "$w") || { rm -rf "$w"; return 1; }
+  r=$(tool read-envelope "$env" "$keys" "$w") || { rm -rf "$w"; return 1; }
+  case " $* " in *" ${r% *} "*) ;; *) rm -rf "$w"; echo "verify-release: $(basename "$env") is signed with ${r% *}, not $*" >&2; return 1 ;; esac
   set -- $r
   o=$(openssl3) || { rm -rf "$w"; return 1; }
   case $1 in
     ES256) "$o" dgst -sha256 -verify "$w/pub.pem" -signature "$w/sig" "$f" >/dev/null 2>&1 ;;
-    Ed25519) "$o" pkeyutl -verify -pubin -inkey "$w/pub.pem" -rawin -in "$f" -sigfile "$w/sig" >/dev/null 2>&1 ;;
+    Ed25519|ML-DSA-65) "$o" pkeyutl -verify -pubin -inkey "$w/pub.pem" -rawin -in "$f" -sigfile "$w/sig" >/dev/null 2>&1 ;;
   esac && ok=1 || ok=0
   rm -rf "$w"
-  [ "$ok" = 1 ] || { echo "verify-release: release.json.sig doesn't match release.json (key $2)" >&2; return 1; }
+  [ "$ok" = 1 ] || { echo "verify-release: $(basename "$env") doesn't match release.json (key $2)" >&2; return 1; }
   echo "verify-release: $(basename "$f") signed by release key $2 ($1)"
 }
 
@@ -45,8 +50,18 @@ check_minisig() {
   echo "verify-release: release.json.minisig isn't from a minisign key in $(basename "$keys")" >&2; return 1
 }
 
-if [ -f "$f.sig" ] && check_sig; then exit 0; fi
+check_sig() { check_envelope "$f.sig" ES256 Ed25519; }
+# The post-quantum half, when the list asks for it. Said last, so nothing before it reads as "fine".
+finish() {
+  p=$(tool wants-pq "$keys") || exit 1
+  [ "$p" = yes ] || exit 0
+  [ -f "$f.pq.sig" ] || { echo "verify-release: no release.json.pq.sig, and $(basename "$keys") asks for one" >&2; exit 1; }
+  check_envelope "$f.pq.sig" ML-DSA-65 || exit 1
+  exit 0
+}
+
+if [ -f "$f.sig" ] && check_sig; then [ "$only_sig" = 1 ] && exit 0; finish; fi
 [ "$only_sig" = 1 ] && exit 1
-if [ -f "$f.minisig" ] && check_minisig; then exit 0; fi
+if [ -f "$f.minisig" ] && check_minisig; then finish; fi
 [ -f "$f.sig" ] || [ -f "$f.minisig" ] || echo "verify-release: no release.json.sig or release.json.minisig beside $f" >&2
 exit 1

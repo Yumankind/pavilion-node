@@ -191,9 +191,12 @@ pub(crate) fn peer_allowed(ip: IpAddr, subnet: (u32, u32)) -> bool {
 
 /// A request a web browser made (a page on this computer reaching the broker by DNS rebinding or a blind cross-site
 /// POST): browsers add Origin or Sec-Fetch-*, and a rebinding page's Host is its own name. The sandbox's tools always
-/// address the broker by IP (PAVILION_BROKER=http://<gateway>:<port>) and send neither header.
+/// address the broker by IP (PAVILION_BROKER=http://<gateway>:<port>) and send neither, but for one: Node's own `fetch`
+/// (Wrangler's) marks every request `Sec-Fetch-Mode: cors` and adds nothing else. A page's cors request to another
+/// address always names its Origin too, so that one mark, by itself, is a program.
 pub fn from_a_browser(headers: &hyper::HeaderMap, connect: bool) -> bool {
-    if headers.contains_key("origin") || headers.keys().any(|k| k.as_str().starts_with("sec-fetch-")) { return true; }
+    if headers.contains_key("origin") || headers.keys().any(|k| k.as_str().starts_with("sec-fetch-") && k.as_str() != "sec-fetch-mode") { return true; }
+    if headers.get_all("sec-fetch-mode").iter().any(|v| v != "cors") { return true; }
     if connect { return false; } // a CONNECT's Host is the SSH target, not the broker
     let host = headers.get("host").and_then(|h| h.to_str().ok()).unwrap_or("");
     let bare = host.rsplit_once(':').map(|(h, p)| if p.chars().all(|c| c.is_ascii_digit()) { h } else { host }).unwrap_or(host);
@@ -723,7 +726,7 @@ impl Broker {
         if let Some((scope, used, limit)) = crate::accounts::over_budget(door) {
             let bit = if scope == "turn" { 2 } else { 8 };
             if door.told.fetch_or(bit, std::sync::atomic::Ordering::Relaxed) & bit == 0 {
-                if scope == "day" { crate::accounts::limited(&door.slot, Some(crate::accounts::next_day(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)))); }
+                if scope == "day" { crate::accounts::rested(&door.slot); }
                 crate::live::report(&self.job, serde_json::json!({ "t": "budget", "slot": door.slot, "scope": scope, "used": used, "limit": limit }));
             }
             return text(StatusCode::FORBIDDEN, format!("Blocked by the node: this slot's {} token budget is used ({used} of {limit}).\n", if scope == "turn" { "per-turn" } else { "daily" }));
@@ -1245,6 +1248,12 @@ mod tests {
         assert!(from_a_browser(&h(&[("host", "10.89.7.1:47100"), ("origin", "https://evil.example")]), false));
         assert!(from_a_browser(&h(&[("host", "10.89.7.1:47100"), ("sec-fetch-site", "cross-site")]), false));
         assert!(from_a_browser(&h(&[]), false));
+        // Node's fetch, as Wrangler sends it (undici, 30 Dec 2026): this one mark and no other.
+        let undici = [("host", "10.89.7.1:47100"), ("connection", "keep-alive"), ("accept", "*/*"), ("accept-language", "*"), ("sec-fetch-mode", "cors"), ("user-agent", "node"), ("accept-encoding", "gzip, deflate")];
+        assert!(!from_a_browser(&h(&undici), false));
+        for more in [("origin", "null"), ("sec-fetch-site", "cross-site"), ("sec-fetch-dest", "empty"), ("sec-fetch-user", "?1"), ("host", "evil.example:47100"), ("sec-fetch-mode", "no-cors"), ("sec-fetch-mode", "navigate")] {
+            let mut p = undici.to_vec(); p.push(more); assert!(from_a_browser(&h(&p), false), "{more:?}");
+        }
         // A CONNECT names the SSH target as its Host; only browser headers refuse it.
         assert!(!from_a_browser(&h(&[("host", "github.com:22")]), true));
         assert!(from_a_browser(&h(&[("host", "github.com:22"), ("origin", "https://evil.example")]), true));

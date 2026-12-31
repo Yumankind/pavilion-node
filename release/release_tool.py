@@ -9,6 +9,7 @@ src/selfupdate.rs), which is what counts.
   release_tool.py read-envelope SIG KEYS DIR       checks an envelope's shape and key; writes DIR/pub.pem, DIR/sig; prints "ALG ID"
   release_tool.py has-key KEYS ID ALG              fails unless release-keys.json lists that key
   release_tool.py minisign-keys KEYS               the transition keys' base64 lines, one per line
+  release_tool.py wants-pq KEYS                    "yes" when the list has an ML-DSA-65 key, so releases need .pq.sig too
   release_tool.py add-key KEYS ALG BASE64RAW NOTE  appends a YubiKey key to release-keys.json
   release_tool.py freshness RELEASE VERSION DAYS OUT   writes freshness.json for release.json (VERSION "-": any)
   release_tool.py check-freshness FRESH RELEASE    the node's checks on freshness.json, minus the signature
@@ -17,6 +18,9 @@ import base64, datetime, hashlib, json, sys
 
 P256_SPKI = bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d030107034200")
 ED25519_SPKI = bytes.fromhex("302a300506032b6570032100")
+MLDSA65_SPKI = bytes.fromhex("308207b2300b0609608648016503040312038207a100")
+SPKI = {"ES256": P256_SPKI, "Ed25519": ED25519_SPKI, "ML-DSA-65": MLDSA65_SPKI}
+ENVELOPE_MAX = 8192  # an ML-DSA-65 signature is 4412 characters in base64
 MAX_DAYS = 90
 
 
@@ -58,11 +62,13 @@ def raw_of(der):
         return "ES256", der[len(P256_SPKI):]
     if der.startswith(ED25519_SPKI) and len(der) == len(ED25519_SPKI) + 32:
         return "Ed25519", der[len(ED25519_SPKI):]
-    die("not a P-256 (uncompressed) or Ed25519 public key")
+    if der.startswith(MLDSA65_SPKI) and len(der) == len(MLDSA65_SPKI) + 1952:
+        return "ML-DSA-65", der[len(MLDSA65_SPKI):]
+    die("not a P-256 (uncompressed), Ed25519 or ML-DSA-65 public key")
 
 
 def pem_of(alg, raw):
-    der = (P256_SPKI if alg == "ES256" else ED25519_SPKI) + raw
+    der = SPKI[alg] + raw
     b = base64.b64encode(der).decode()
     return "-----BEGIN PUBLIC KEY-----\n" + "\n".join(b[i:i + 64] for i in range(0, len(b), 64)) + "\n-----END PUBLIC KEY-----\n"
 
@@ -72,8 +78,10 @@ def check_raw(alg, raw):
         die("an ES256 key is the 65-byte uncompressed point")
     if alg == "Ed25519" and len(raw) != 32:
         die("an Ed25519 key is 32 bytes")
-    if alg not in ("ES256", "Ed25519"):
-        die("alg is ES256 or Ed25519")
+    if alg == "ML-DSA-65" and len(raw) != 1952:
+        die("an ML-DSA-65 key is 1952 bytes")
+    if alg not in SPKI:
+        die("alg is ES256, Ed25519 or ML-DSA-65")
 
 
 def keys_of(path):
@@ -108,12 +116,14 @@ def main(a):
             die("an Ed25519 signature is 64 bytes")
         if alg == "ES256" and not (8 <= len(sig) <= 72 and sig[0] == 0x30):
             die("an ES256 signature is DER, at most 72 bytes")
+        if alg == "ML-DSA-65" and len(sig) != 3309:
+            die("an ML-DSA-65 signature is 3309 bytes")
         env = {"v": 1, "alg": alg, "key": kid, "sig": base64.b64encode(sig).decode()}
         with open(a[4], "w") as f:
             f.write(json.dumps(env) + "\n")
     elif cmd == "read-envelope" and len(a) == 4:
-        env = json.loads(read(a[1], 4096))
-        if not isinstance(env, dict) or set(env) != {"v", "alg", "key", "sig"} or type(env["v"]) is not int or env["v"] != 1 or env["alg"] not in ("ES256", "Ed25519"):
+        env = json.loads(read(a[1], ENVELOPE_MAX))
+        if not isinstance(env, dict) or set(env) != {"v", "alg", "key", "sig"} or type(env["v"]) is not int or env["v"] != 1 or env["alg"] not in SPKI:
             die("not a version 1 signature envelope")
         match = [k for k in keys_of(a[2]) if k.get("id") == env["key"]]
         if not match:
@@ -137,6 +147,8 @@ def main(a):
         for k in keys_of(a[1]):
             if k.get("alg") == "minisign":
                 print(k["public_key"])
+    elif cmd == "wants-pq" and len(a) == 2:
+        print("yes" if any(k.get("alg") == "ML-DSA-65" for k in keys_of(a[1])) else "no")
     elif cmd == "add-key" and len(a) == 5:
         alg, raw = a[2], base64.b64decode(a[3])
         check_raw(alg, raw)

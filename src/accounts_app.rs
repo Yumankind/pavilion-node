@@ -141,6 +141,16 @@ async fn run(args: &[String]) -> Result<()> {
             emit(&json!({ "t": "done", "ok": true }));
             Ok(())
         }
+        // A saved limit reset, spent on the person's own press (docs/SUBSCRIPTIONS.md S11).
+        ["reset", provider, label] if flag("--json") => {
+            let harness = crate::accounts::kind_of(provider).ok_or_else(|| anyhow!("the provider is codex"))?;
+            let label = label_of(label)?;
+            let outcome = crate::accounts::spend_reset(harness, &label).await?;
+            // Its own day's token budget still rests it: the person is told, or the reset would look as if it did nothing.
+            let rest = crate::accounts::own().into_iter().find(|s| s.harness == harness && s.label == label).and_then(|s| s.rest_until).filter(|u| *u > now_ms());
+            emit(&json!({ "t": "done", "outcome": outcome, "rests_until": iso(rest) }));
+            Ok(())
+        }
         ["credits"] => { emit(&json!({ "t": "credits", "on": crate::accounts::credits_on() })); Ok(()) }
         ["credits", on @ ("on" | "off")] => {
             crate::accounts::set_credits(*on == "on")?;
@@ -267,7 +277,9 @@ fn tool(cli: &str) -> Option<std::path::PathBuf> {
 pub fn list() -> Value {
     let now = now_ms();
     let held = crate::accounts::current();
-    let slots: Vec<Value> = crate::accounts::load().iter().map(|s| {
+    let (all, own) = (crate::accounts::load(), crate::accounts::own());
+    let slots: Vec<Value> = all.iter().map(|s| {
+        let same = crate::accounts::same_login(&all, &s.id);
         let rep = held.as_array().and_then(|a| a.iter().find(|r| r["slot"] == s.id.as_str())).cloned().unwrap_or(Value::Null);
         let p = crate::slot_auth::by_harness(&s.harness);
         let today = crate::accounts::day_of(now);
@@ -278,8 +290,12 @@ pub fn list() -> Value {
             "slot": s.id, "harness": s.harness, "provider": p.map(|p| p.name).or(service).unwrap_or(&s.harness), "vendor": service.unwrap_or(crate::slot_auth::vendor_name(&s.harness)),
             "service": s.provider, "model": s.model, "api": s.api, "host": base_host,
             "label": s.label, "auth": crate::accounts::auth_word(s), "state": if rep.is_null() { json!(crate::accounts::state_of(s, false, now)) } else { rep["state"].clone() },
-            "limited_until": iso(s.limited_until.filter(|u| *u > now)), "last_used_at": iso(s.last_used_at), "last_limited_at": iso(s.last_limited_at), "added_at": iso(Some(s.added_at).filter(|a| *a > 0)),
+            "limited_until": iso(s.out_until(now)), "last_used_at": iso(s.last_used_at), "last_limited_at": iso(s.last_limited_at), "added_at": iso(Some(s.added_at).filter(|a| *a > 0)),
             "used_today": if s.tokens_day == today { s.tokens_today } else { 0 }, "plan": s.plan.as_ref().map(crate::plan_usage::report),
+            // Another plan here that is the same account: for the person at this computer, never the pavilion.
+            "same_as": same.as_ref().map(|o| &o.label), "same_sure": same.as_ref().map(|o| o.sure),
+            // Its saved limit resets, the same: a press here spends one, nothing else does.
+            "resets": crate::accounts::resets_to_use(s, &own).map(|r| json!({ "left": r.left, "first_ends": iso(r.first_ends.filter(|t| *t > now)) })),
         })
     }).collect();
     let st = crate::state::load().ok();
@@ -386,10 +402,10 @@ fn add_app(harness: &'static str, label: &str) -> Result<()> {
     // The provider's own sign-in, in the slot's own VM, on a terminal the app shows.
     h.block_on(crate::accounts::before_sign_in(&id))?;
     let b = h.block_on(crate::plan_box::LoginBox::start(&id, harness, None, 1200))?;
-    let r = show_sign_in(harness, &b).and_then(|_| if h.block_on(b.signed_in(harness)) { crate::accounts::put_plan(&id, harness, label) } else { Err(anyhow!("the sign-in didn't finish; nothing was kept")) });
+    let r = show_sign_in(harness, &b).and_then(|_| h.block_on(crate::accounts::keep_plan(&b, &id, harness, label)));
     h.block_on(b.close()); // a new sign-in that wasn't kept is deleted here (`before_sign_in`)
-    r?;
-    emit(&json!({ "t": "done", "slot": id, "harness": harness, "label": label, "auth": "plan" }));
+    let same = r?;
+    emit(&json!({ "t": "done", "slot": id, "harness": harness, "label": label, "auth": "plan", "same_as": same.as_ref().map(|o| &o.label), "same_sure": same.as_ref().map(|o| o.sure) }));
     Ok(())
 }
 fn show_sign_in(harness: &str, b: &crate::plan_box::LoginBox) -> Result<()> {

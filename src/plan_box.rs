@@ -77,13 +77,45 @@ pub fn watch(job: &str) -> Arc<tokio::sync::Notify> { let n = Arc::new(tokio::sy
 pub async fn job_turn(job: &str, door: &SlotDoor, system: String, task: Option<TaskDoor>) -> Result<(i32, String)> {
     let a = with(&ASKS, |m| match m.get(job) { Some(a) if a.place.is_some() => m.remove(job), _ => None }).ok_or_else(|| anyhow!("this job has no turn to start, or it had it already"))?;
     if a.harness != door.harness { bail!("this job's subscription is for {}, not {}", door.harness, a.harness); }
-    let tools = Tools::Work(a.place.clone().expect("checked"), task);
+    let tools = Tools::Work(a.place.clone().expect("checked"), task, Trail::default());
     turn(Turn { job, door, model: a.model.as_deref(), system: &system, prompt: &a.prompt, timeout_s: a.timeout_s, tools }).await
+}
+
+/// What a turn said and did, for the turn that carries on when a limit ends this one (docs/WORK-ROUTING.md §9): each turn
+/// starts fresh, so the next one would know only the branch. The agent's own words, its commands with the end of what they
+/// printed, and the files it wrote; never its thinking, what a file held, or anything of the login. Kept in memory for the
+/// turn, sent only with its limit (`report_limit`), capped here and again by the Gate, which leaves out what looks like a key.
+#[derive(Clone, Default)]
+pub struct Trail(Arc<Mutex<Steps>>);
+#[derive(Default)]
+struct Steps { kept: std::collections::VecDeque<Value>, left_out: u64 }
+const STEPS_MAX: usize = 60;
+fn head(s: &str, max: usize) -> String { let s = s.trim(); if s.chars().count() <= max { s.into() } else { s.chars().take(max).chain(['…']).collect() } }
+fn tail(s: &str, max: usize) -> String { let s = s.trim(); let n = s.chars().count(); if n <= max { s.into() } else { std::iter::once('…').chain(s.chars().skip(n - max)).collect() } }
+impl Trail {
+    fn add(&self, v: Value) {
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        s.kept.push_back(v);
+        if s.kept.len() > STEPS_MAX { s.kept.pop_front(); s.left_out += 1; }
+    }
+    fn said(&self, text: &str) { if !text.trim().is_empty() { self.add(json!({ "k": "said", "text": head(text, 1500) })); } }
+    /// A work tool and how it went. Reading a file is no step: the next turn reads what it needs.
+    fn did(&self, name: &str, a: &Value, r: &Value) {
+        let s = |k: &str| a[k].as_str().unwrap_or("");
+        let text = match name { "bash" => head(s("command"), 300), "write" | "edit" => format!("{name} {}", head(s("path"), 280)), _ => return };
+        let bad = r["isError"] == true;
+        let out = if name == "bash" || bad { tail(r["content"][0]["text"].as_str().unwrap_or(""), 400) } else { String::new() };
+        self.add(json!({ "k": "did", "text": text, "out": out, "bad": bad }));
+    }
+    fn put(&self, l: &mut Value) {
+        let s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !s.kept.is_empty() { l["trail"] = json!(s.kept); l["trail_left_out"] = json!(s.left_out); }
+    }
 }
 
 /// What the agent in the login VM may use: a job's work VM and its own task (task_door.rs), or a hosted Steward's pavilion tools.
 #[derive(Clone)]
-pub enum Tools { Work(Place, Option<TaskDoor>), Role(Arc<crate::broker::Broker>) }
+pub enum Tools { Work(Place, Option<TaskDoor>, Trail), Role(Arc<crate::broker::Broker>) }
 impl Tools { fn server(&self) -> &'static str { match self { Tools::Work(..) => "work", Tools::Role(_) => "pavilion" } } }
 
 pub struct Turn<'a> { pub job: &'a str, pub door: &'a SlotDoor, pub model: Option<&'a str>, pub system: &'a str, pub prompt: &'a str, pub timeout_s: u64, pub tools: Tools }
@@ -131,7 +163,7 @@ impl Door {
         let keyed = req.headers().get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).is_some_and(|k| same(k, &self.key));
         if !keyed { return say(StatusCode::UNAUTHORIZED, "Blocked by the node: not this turn's key."); }
         if req.method() != Method::POST { return say(StatusCode::METHOD_NOT_ALLOWED, "POST JSON-RPC here."); }
-        let (place, task) = match tools { Tools::Role(b) => return b.role_mcp(req).await, Tools::Work(p, t) => (p.clone(), t.clone()) };
+        let (place, task, trail) = match tools { Tools::Role(b) => return b.role_mcp(req).await, Tools::Work(p, t, l) => (p.clone(), t.clone(), l.clone()) };
         let Ok(b) = Limited::new(req.into_body(), 2 * FILE_MAX).collect().await else { return say(StatusCode::PAYLOAD_TOO_LARGE, "Blocked by the node: too large.") };
         let Ok(m) = serde_json::from_slice::<Value>(&b.to_bytes()) else { return say(StatusCode::BAD_REQUEST, "Not JSON.") };
         let id = m["id"].clone();
@@ -148,6 +180,7 @@ impl Door {
                 let work = sandbox::AbortOnDrop(tokio::spawn(async move {
                     let mut w = std::pin::pin!(tool(&place, task.as_ref(), &name, &args));
                     let v = loop { match tokio::time::timeout(Duration::from_secs(15), &mut w).await { Ok(v) => break v, Err(_) => if tx.send(Bytes::from_static(b": working\n\n")).await.is_err() { return } } };
+                    trail.did(&name, &args, &v);
                     let _ = tx.send(Bytes::from(format!("event: message\ndata: {}\n\n", json!({ "jsonrpc": "2.0", "id": id, "result": v })))).await;
                 }));
                 Response::builder().header("content-type", "text/event-stream").header("cache-control", "no-store").body(BodyExt::boxed(StreamBody::new(Said { rx, _work: work }))).unwrap()
@@ -278,6 +311,15 @@ impl LoginBox {
     }
     /// Whether the tool in the VM says it is signed in.
     pub async fn signed_in(&self, harness: &str) -> bool { sandbox::exec_in(&self.vm.name, &self.env(), signed_in_script(harness), 60).await.0 == 0 }
+    /// Which account that is, in the tool's own words; accounts.rs keeps only a keyed digest of it.
+    pub async fn account(&self, harness: &str) -> Option<crate::accounts::Account> { account_in(harness, &sandbox::exec_in(&self.vm.name, &self.env(), account_script(harness)?, 20).await.1) }
+    /// One of the plan's saved resets spent, asked for by the person at this computer (docs/SUBSCRIPTIONS.md S11). `key`: a UUID, one per attempt.
+    pub async fn spend_reset(&self, key: &str) -> Option<&'static str> {
+        if key.len() != 36 || !key.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') { return None; }
+        reset_said(&sandbox::exec_in(&self.vm.name, &self.env(), &CODEX_RESET.replace("@KEY@", key), 40).await.1)
+    }
+    /// The plan's windows and saved resets now, by Codex itself.
+    pub async fn codex_limits(&self) -> Option<(crate::plan_usage::Reading, Option<crate::plan_usage::Resets>)> { codex_reading(&sandbox::exec_in(&self.vm.name, &self.env(), CODEX_LIMITS, 20).await.1) }
 }
 /// Deletes a subscription's login with its volume. Nothing else of it is kept on this computer.
 pub async fn erase(slot: &str) -> Result<()> {
@@ -307,6 +349,29 @@ fn signed_in_script(harness: &str) -> &'static str {
     }
 }
 
+fn account_script(harness: &str) -> Option<&'static str> {
+    match harness {
+        "claude-code" => Some("cd /tmp && claude auth status --json 2>/dev/null"),
+        "codex" => Some(r#"cd /tmp; { printf '%s\n' '{"id":1,"method":"initialize","params":{"clientInfo":{"name":"pavilion-node","version":"1"}}}' '{"method":"initialized"}' '{"id":2,"method":"account/read","params":{}}'; sleep 5; } | timeout 8 codex app-server -c 'cli_auth_credentials_store="file"' 2>/dev/null | grep -m1 '"id":2'"#),
+        _ => None,
+    }
+}
+/// The account in what the tool said. One email can have a plan of its own and a place in a company's, with limits of
+/// their own: Claude's organisation, or Codex's plan, tells them apart. Codex names no workspace, so somebody in two of the
+/// same kind (two companies' `business`) looks the same in both: only a personal plan is sure to be the one account.
+fn account_in(harness: &str, said: &str) -> Option<crate::accounts::Account> {
+    let v: Value = serde_json::from_str(said.trim()).ok()?;
+    let (email, part) = match harness {
+        "claude-code" if v["loggedIn"] == true => (&v["email"], &v["orgId"]),
+        "codex" if v["result"]["account"]["type"] == "chatgpt" => (&v["result"]["account"]["email"], &v["result"]["account"]["planType"]),
+        _ => return None,
+    };
+    let email = email.as_str().map(str::trim).filter(|e| !e.is_empty())?;
+    let part = part.as_str().unwrap_or("");
+    let sure = if harness == "codex" { ["free", "go", "plus", "pro", "prolite"].contains(&part) } else { !part.is_empty() };
+    Some(crate::accounts::Account { who: email.to_lowercase(), part: part.into(), sure })
+}
+
 /* ---------------------------------------------------------------- a turn */
 
 const SETUP: &str = r#"set -u; umask 077; T=/tmp/turn; mkdir -p $T /tmp/empty && cd /tmp/empty || exit 70
@@ -334,13 +399,31 @@ const CODEX_OFF: &str = "shell_tool unified_exec view_image apps plugins remote_
 /// What Codex itself says of the plan's windows, asked after the turn.
 const CODEX_LIMITS: &str = r#"cd /tmp; { printf '%s\n' '{"id":1,"method":"initialize","params":{"clientInfo":{"name":"pavilion-node","version":"1"}}}' '{"method":"initialized"}' '{"id":2,"method":"account/rateLimits/read"}'; sleep 8; } | timeout 10 codex app-server -c 'cli_auth_credentials_store="file"' 2>/dev/null | grep -m1 '"id":2'"#;
 
+/// The windows and the saved resets in Codex's answer.
+fn codex_reading(said: &str) -> Option<(crate::plan_usage::Reading, Option<crate::plan_usage::Resets>)> {
+    let v: Value = serde_json::from_str(said.lines().next()?).ok()?;
+    let r = crate::plan_usage::from_codex_limits(&v["result"]["rateLimits"], now_ms())?;
+    Some((r, crate::plan_usage::resets_in(&v["result"]["rateLimitResetCredits"], now_ms())))
+}
+/// Spends one saved reset, by Codex's own request; it picks which. `@KEY@` names this one attempt: asked again with the
+/// same key, it is never spent twice. The connection stays open until it answers, 20 s at most.
+const CODEX_RESET: &str = r#"cd /tmp; { printf '%s\n' '{"id":1,"method":"initialize","params":{"clientInfo":{"name":"pavilion-node","version":"1"}}}' '{"method":"initialized"}' '{"id":2,"method":"account/rateLimitResetCredit/consume","params":{"idempotencyKey":"@KEY@"}}'; sleep 20; } | timeout 22 codex app-server -c 'cli_auth_credentials_store="file"' 2>/dev/null | grep -m1 '"id":2'"#;
+/// How it went: `reset`, `nothingToReset`, `noCredit` or `alreadyRedeemed`. None: no answer, so it isn't known.
+fn reset_said(said: &str) -> Option<&'static str> {
+    let v: Value = serde_json::from_str(said.lines().next()?).ok()?;
+    let o = v["result"]["outcome"].as_str()?;
+    ["reset", "nothingToReset", "noCredit", "alreadyRedeemed"].into_iter().find(|x| *x == o)
+}
+
 fn turn_script(harness: &str) -> Result<String> {
     Ok(format!("{SETUP}{}", match harness { "claude-code" => CLAUDE.replace("Read(//**)", if unguarded() { "Nothing" } else { "Read(//**)" }), "codex" => CODEX.replace("@OFF@", CODEX_OFF), _ => bail!("{harness} can't take turns on a subscription yet") }))
 }
 
 /// What a tool's JSON lines said.
 #[derive(Default, Debug)]
-pub struct Heard { pub text: String, pub failed: bool, pub limited: Option<Option<u64>>, pub signed_out: bool, pub foreign: Option<String>, pub reading: Option<crate::plan_usage::Reading>, calls: HashMap<String, u64>, counted: u64,
+pub struct Heard { pub text: String, pub failed: bool, pub limited: Option<Option<u64>>, pub signed_out: bool, pub foreign: Option<String>, pub reading: Option<crate::plan_usage::Reading>,
+    /// What it said since the turn last looked, in its own words (never its thinking).
+    said: Vec<String>, calls: HashMap<String, u64>, counted: u64,
     /// The same tokens by kind, a call at a time, or the whole turn's when the tool says it (spent.rs); and the model.
     parts: HashMap<String, crate::spent::Parts>, model: String,
     /// Codex says what a turn used only when it ends. Until then a guess, for the budgets: each step sends all there is so far again.
@@ -360,6 +443,7 @@ impl Heard {
             }
             "assistant" => {
                 match v["error"].as_str() { Some("authentication_failed") => self.signed_out = true, Some("rate_limit") => { self.limited.get_or_insert(None); } _ => {} }
+                self.said.extend(v["message"]["content"].as_array().into_iter().flatten().filter(|c| c["type"] == "text").filter_map(|c| c["text"].as_str()).map(String::from));
                 let p = claude_parts(&v["message"]["usage"]);
                 let n = p.iter().sum();
                 self.parts.insert(v["message"]["id"].as_str().unwrap_or("").into(), p);
@@ -394,7 +478,7 @@ impl Heard {
             if v["item"]["type"] == "mcp_tool_call" { self.guess += self.context; }
         }
         match v["type"].as_str().unwrap_or("") {
-            "item.completed" if v["item"]["type"] == "agent_message" => { self.text = v["item"]["text"].as_str().unwrap_or("").into(); 0 }
+            "item.completed" if v["item"]["type"] == "agent_message" => { self.text = v["item"]["text"].as_str().unwrap_or("").into(); self.said.push(self.text.clone()); 0 }
             "turn.completed" => { self.guess = 0; self.codex_parts(&v["usage"]); ["input_tokens", "output_tokens"].iter().map(|k| v["usage"][*k].as_u64().unwrap_or(0)).sum() }
             t @ ("turn.failed" | "error") => {
                 let why = v["error"]["message"].as_str().or(v["message"].as_str()).unwrap_or("");
@@ -446,6 +530,7 @@ pub async fn turn(t: Turn<'_>) -> Result<(i32, String)> {
             if n == 0 { break; }
             if n == LINE_MAX { bail!("the provider's tool said too much at once"); }
             let more = h.line(&harness, server, &l, now_ms());
+            for w in h.said.drain(..) { if let Tools::Work(_, _, trail) = &t.tools { trail.said(&w); } }
             if let Some(x) = &h.foreign { bail!("the turn was stopped: the provider's tool came with something that isn't ours ({x})"); }
             if more > 0 {
                 for r in crate::accounts::count(t.door, more) { crate::live::report(t.job, r); }
@@ -463,19 +548,24 @@ pub async fn turn(t: Turn<'_>) -> Result<(i32, String)> {
     if h.guess > 0 { for r in crate::accounts::count(t.door, h.guess) { crate::live::report(t.job, r); } }
     if harness == "codex" && !matches!(ended, Err(_) | Ok(143)) {
         let (_, o, _) = sandbox::exec_in(&b.vm.name, &b.env(), CODEX_LIMITS, 20).await;
-        h.reading = serde_json::from_str::<Value>(o.lines().next().unwrap_or("")).ok().and_then(|v| crate::plan_usage::from_codex_limits(&v["result"]["rateLimits"], now_ms()));
+        if let Some((r, saved)) = codex_reading(&o) { h.reading = Some(r); crate::accounts::resets_read(&t.door.slot, saved); }
     }
+    // A plan signed in before the node asked which account it is: asked once, after a turn that worked.
+    if matches!(ended, Ok(0)) && !h.failed && crate::accounts::login_unknown(&t.door.slot) { crate::accounts::note_login(&t.door.slot, b.account(&harness).await.as_ref()); }
     // What the tool said on its error output, when it said nothing else.
     if h.text.is_empty() && !matches!(ended, Ok(0 | 124 | 143)) { h.text = sandbox::exec_in(&b.vm.name, &[], "tail -c 2000 /tmp/turn/err", 20).await.1; }
     // The tool loses its provider and its tools at once; then nothing it started is left running.
     b.door.take();
-    let left = async { match &t.tools { Tools::Work(p, _) => p.run(STOP, &[], vec![], 20, 200).await.map(|_| ()), Tools::Role(_) => Ok(()) } };
+    let left = async { match &t.tools { Tools::Work(p, ..) => p.run(STOP, &[], vec![], 20, 200).await.map(|_| ()), Tools::Role(_) => Ok(()) } };
     if let (Err(e), _) = tokio::join!(left, b.close()) { if ended.is_ok() { ended = Err(e.context("stopping what the turn left running")); } }
     let slot = &t.door.slot;
     if let Some(r) = h.reading.take() { crate::accounts::plan_read(slot, r); }
     if let Some(until) = h.limited {
         let until = until.or(crate::accounts::limited(slot, until));
-        crate::live::report_limit(t.job, hosts(&harness)[0], json!({ "status": 429, "rejected": true, "slot": slot, "until_ms": until, "reset_at_s": until.map(|u| u / 1000), "retry_after_s": null }));
+        let mut l = json!({ "status": 429, "rejected": true, "slot": slot, "until_ms": until, "reset_at_s": until.map(|u| u / 1000), "retry_after_s": null });
+        // With the limit, not after it: the Gate may start the next turn the moment it hears of this one's end.
+        if let Tools::Work(_, _, trail) = &t.tools { trail.put(&mut l); }
+        crate::live::report_limit(t.job, hosts(&harness)[0], l);
     } else if h.signed_out { crate::accounts::signed_out(slot); } else if matches!(ended, Ok(0)) { crate::accounts::used(slot); }
     let code = ended?;
     Ok((if code == 0 && h.failed { 1 } else { code }, h.text))
@@ -620,7 +710,7 @@ mod tests {
         assert_eq!(work_answer("plain 👨\u{200D}👩".into(), true)["content"][0]["text"], "plain 👨\u{200D}👩");
         let door = SlotDoor { slot: "slt_test1234".into(), harness: "claude-code".into(), ..crate::accounts::tests::door_of("slt_test1234") };
         let (p, sy) = (format!("Fix the bug{tag}"), format!("You work here.\u{200B}"));
-        let t = Turn { job: "job_x", door: &door, model: None, system: &sy, prompt: &p, timeout_s: 60, tools: Tools::Work(Place::Box { name: "pav-test".into(), user: None }, None) };
+        let t = Turn { job: "job_x", door: &door, model: None, system: &sy, prompt: &p, timeout_s: 60, tools: Tools::Work(Place::Box { name: "pav-test".into(), user: None }, None, Trail::default()) };
         assert_eq!(turn_words(&t), ("Fix the bug\n(8 hidden characters were removed from this text)".into(), "You work here.\n(1 hidden character was removed from this text)".into()));
         // Every work tool's words and both of the turn's go through them.
         let src = include_str!("plan_box.rs");
@@ -642,6 +732,33 @@ mod tests {
         for a in ["api.anthropic.com:80", "api.anthropic.com", "chatgpt.com:443", "api.anthropic.com.evil.test:443", "127.0.0.1:443", "api.anthropic.com@evil.test:443", ":443"] { assert_eq!(tunnel_target("claude-code", a), None, "{a}"); }
         assert_eq!(tunnel_target("codex", "chatgpt.com:443"), Some("chatgpt.com"));
         assert!(hosts("gemini-cli").is_empty() && turn_script("gemini-cli").is_err() && turn_script("grok").is_err());
+    }
+
+    #[test]
+    fn a_turn_leaves_its_words_and_commands_for_the_next() {
+        let mut h = Heard::default();
+        h.line("claude-code", "work", json!({ "type": "assistant", "message": { "id": "m1", "content": [{ "type": "thinking", "thinking": "private" }, { "type": "text", "text": "The cards are flat." }, { "type": "tool_use", "name": "x" }] } }).to_string().as_bytes(), 0);
+        h.line("codex", "work", json!({ "type": "item.completed", "item": { "type": "agent_message", "text": "Now the tables." } }).to_string().as_bytes(), 0);
+        assert_eq!(h.said, ["The cards are flat.", "Now the tables."]);
+        let t = Trail::default();
+        for w in &h.said { t.said(w); }
+        t.said("  ");
+        t.did("bash", &json!({ "command": "npm test" }), &work_answer(format!("{}\n2 failed\n[exit code 1]", "x".repeat(900)), true));
+        t.did("read", &json!({ "path": "a.ts" }), &work_answer("secret of the file".into(), false));
+        t.did("write", &json!({ "path": "b.ts", "content": "what it holds" }), &work_answer("b.ts written".into(), false));
+        t.did("task_result", &json!({}), &work_answer("kept".into(), false));
+        let mut l = json!({}); t.put(&mut l);
+        let k = l["trail"].as_array().unwrap();
+        assert_eq!(k.len(), 4, "{l}");
+        assert_eq!((k[2]["text"].as_str(), k[2]["bad"].as_bool()), (Some("npm test"), Some(true)));
+        assert!(k[2]["out"].as_str().unwrap().ends_with("[exit code 1]") && k[2]["out"].as_str().unwrap().chars().count() == 401);
+        assert_eq!((k[3]["text"].as_str(), k[3]["out"].as_str()), (Some("write b.ts"), Some("")));
+        assert!(!l.to_string().contains("private") && !l.to_string().contains("secret of") && !l.to_string().contains("what it holds"));
+        for i in 0..100 { t.said(&format!("é{i}")); }
+        let mut l = json!({}); t.put(&mut l);
+        assert_eq!((l["trail"].as_array().unwrap().len(), l["trail_left_out"].as_u64()), (60, Some(44)));
+        let mut none = json!({}); Trail::default().put(&mut none);
+        assert_eq!(none, json!({}), "nothing said, nothing sent");
     }
 
     #[test]
@@ -678,6 +795,35 @@ mod tests {
         assert_eq!(h.line("codex", "work", br#"{"type":"turn.completed","usage":{"input_tokens":4000,"cached_input_tokens":3000,"output_tokens":50}}"#, 0), 4050);
         assert_eq!(h.used().0, [1000, 50, 0, 3000]);
         assert_eq!(h.guess, 0);
+    }
+
+    #[test]
+    fn saved_resets_are_read_and_an_unknown_answer_is_never_a_success() {
+        let ends = now_ms() / 1000 + 86_400;
+        let r = codex_reading(&json!({ "id": 2, "result": { "rateLimits": { "primary": { "usedPercent": 100, "windowDurationMins": 300 } }, "rateLimitResetCredits": { "availableCount": 2, "credits": [
+            { "id": "a", "status": "available", "expiresAt": ends + 60 }, { "id": "b", "status": "available", "expiresAt": ends }, { "id": "c", "status": "redeemed", "expiresAt": ends - 60 }] } } }).to_string()).unwrap();
+        assert_eq!(r.1, Some(crate::plan_usage::Resets { left: 2, first_ends: Some(ends * 1000) }));
+        let none = codex_reading(&json!({ "result": { "rateLimits": { "primary": { "usedPercent": 1, "windowDurationMins": 300 } } } }).to_string()).unwrap();
+        assert_eq!(none.1, None);
+        for o in ["reset", "nothingToReset", "noCredit", "alreadyRedeemed"] { assert_eq!(reset_said(&json!({ "id": 2, "result": { "outcome": o } }).to_string()), Some(o)); }
+        for bad in ["", "no", r#"{"id":2,"error":{"message":"x"}}"#, r#"{"id":2,"result":{"outcome":"new word"}}"#] { assert_eq!(reset_said(bad), None, "{bad}"); }
+    }
+
+    #[test]
+    fn the_account_is_read_from_the_tools_own_words() {
+        let claude = |v: Value| account_in("claude-code", &format!("{v:#}\n"));
+        let a = claude(json!({ "loggedIn": true, "email": "Ana@Example.com", "orgId": "org-1", "subscriptionType": "max" }));
+        let is = |who: &str, part: &str, sure| Some(crate::accounts::Account { who: who.into(), part: part.into(), sure });
+        assert_eq!(a, is("ana@example.com", "org-1", true));
+        assert_ne!(a, claude(json!({ "loggedIn": true, "email": "ana@example.com", "orgId": "org-2" })), "their company's place is another plan");
+        assert_eq!(claude(json!({ "loggedIn": false, "email": "ana@example.com" })), None);
+        assert_eq!(claude(json!({ "loggedIn": true })), None, "no email, no guess");
+        let codex = |v: Value| account_in("codex", &json!({ "id": 2, "result": { "account": v } }).to_string());
+        assert_eq!(codex(json!({ "type": "chatgpt", "email": "ana@example.com", "planType": "pro" })), is("ana@example.com", "pro", true));
+        // A workspace isn't named, so two of a kind look the same: said as a maybe, never as shared limits.
+        for p in ["team", "business", "enterprise", "edu", "self_serve_business_usage_based", "unknown", "a new one"] { assert_eq!(codex(json!({ "type": "chatgpt", "email": "ana@example.com", "planType": p })), is("ana@example.com", p, false), "{p}"); }
+        assert_eq!(codex(json!({ "type": "apiKey" })), None);
+        assert!(account_in("codex", "").is_none() && account_in("claude-code", "not json").is_none() && account_script("grok").is_none());
     }
 
     #[test]
@@ -727,7 +873,7 @@ mod tests {
             println!("BUSY {:?}", LoginBox::start(slot, &harness, None, 300).await.err().map(|e| e.to_string()));
             b.close().await;
             let (system, prompt) = (v("PAV_TEST_SYSTEM"), v("PAV_TEST_PROMPT"));
-            let tools = || Tools::Work(Place::Box { name: work.clone(), user: None }, None);
+            let tools = || Tools::Work(Place::Box { name: work.clone(), user: None }, None, Trail::default());
             let t = || Turn { job: "job_real", door: &door, model: None, system: &system, prompt: &prompt, timeout_s: 240, tools: tools() };
             println!("TURN {:?}", turn(t()).await);
             // Ended by a person in the middle of a long command.

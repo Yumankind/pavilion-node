@@ -745,8 +745,7 @@ async fn fetch_identity(gate: &str, pavilion: &str, key: &ed25519_dalek::Signing
     let b = crate::devices::standards::net::body_capped(r, 4 << 20, "the pavilion's answer").await.map_err(|e| anyhow!(e))?;
     if !st.is_success() { return Err(anyhow!("the pavilion didn't give the signing identity: {}", serde_json::from_slice::<Value>(&b).ok().and_then(|v| v["error"].as_str().map(String::from)).unwrap_or_else(|| st.to_string()))); }
     let v: Value = serde_json::from_slice(&b)?;
-    let sealed = crate::signing::unb64(v["sealed"].as_str().ok_or_else(|| anyhow!("nothing sealed"))?).map_err(|_| anyhow!("the sealed identity isn't base64url"))?;
-    let mut plain = rx.open(format!("pavilion-signing-v1\n{job}").as_bytes(), &sealed).map_err(|e| anyhow!(e))?;
+    let mut plain = rx.open_sealed(format!("pavilion-signing-v1\n{job}").as_bytes(), &v).map_err(|e| anyhow!(e))?;
     let parsed: Result<Value, _> = serde_json::from_slice(&plain);
     plain.zeroize();
     let mut j = parsed.map_err(|_| anyhow!("the signing secret is JSON: {{\"p12\", \"password\", \"profile\"}}"))?;

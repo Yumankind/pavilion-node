@@ -8,7 +8,7 @@
 // fixtures (node/desktop/testdata).
 //
 // It lives inside Pavilion Node.app (Contents/Helpers/Pavilion Accounts.app) and finds the node two folders up.
-// `--snapshot <out.png> [--width 560] [--height 800] [--dark] [--from local.json] [--order order.json] [--sheet plan|key]`
+// `--snapshot <out.png> [--width 560] [--height 800] [--dark] [--from local.json] [--order order.json] [--sheet plan|same|key]`
 // draws the window from fixtures to a picture and quits (for docs and checks).
 import AppKit
 import SwiftUI
@@ -55,6 +55,13 @@ struct Row: Equatable {
     var unseen: Bool
     /// A general key's model (OpenRouter, Overblast, a custom service), shown beside the service.
     var model: String = ""
+    /// The label of another plan here that is signed in to the same account.
+    var sameAs: String? = nil
+    /// Whether that is sure: Codex doesn't name a workspace, so two of one person's look the same.
+    var sameSure = true
+    /// Limit resets the plan has saved (Codex), and when the first of them runs out.
+    var resets: Int = 0
+    var resetsEnd: Double? = nil
     var title: String { "\(provider) · \(label)" }
     var kindLine: String {
         let kind = auth == "api-key" ? "\(vendor) API key\(model.isEmpty ? "" : " · \(model)")" : "Plan"
@@ -114,6 +121,7 @@ enum Words {
     static func vendor(_ h: String) -> String { h == "codex" ? "OpenAI" : h == "gemini-cli" ? "Google" : h == "grok" ? "xAI" : h == "pi" ? "Your" : "Anthropic" }
     static func providerArg(_ h: String) -> String { h == "codex" ? "codex" : h == "gemini-cli" ? "gemini" : h == "grok" ? "grok" : h == "pi" ? "pi" : h == "prson" ? "prson" : "claude" }
     static func vendorArg(_ h: String) -> String { h == "codex" ? "openai" : h == "gemini-cli" ? "google" : "anthropic" }
+    static func site(_ h: String) -> String { h == "codex" ? "chatgpt.com" : h == "grok" ? "grok.com" : "claude.ai" }
     static func and(_ xs: [String]) -> String { xs.count < 2 ? (xs.first ?? "") : xs.dropLast().joined(separator: ", ") + " and " + xs.last! }
 
     /// Milliseconds since 1970 from ISO 8601 UTC (`…T14:00Z`, `…:05Z`, `…:05.123Z`), or a number of ms.
@@ -189,6 +197,12 @@ enum Words {
             return Meter(name: name, pct: p, tone: meterTone(p), resets: "resets in \(span(r - now))")
         }
     }
+    static func resets(_ n: Int, end: Double?, now: Double, tz: TimeZone) -> String {
+        let s = "\(n) saved limit reset\(n == 1 ? "" : "s")"
+        guard let end, end > now else { return s }
+        let f = DateFormatter(); f.locale = Locale(identifier: "en_GB"); f.timeZone = tz; f.dateFormat = "d MMM"
+        return "\(s) · \(n == 1 ? "ends" : "the first ends") \(f.string(from: Date(timeIntervalSince1970: end / 1000)))"
+    }
     static func detail(_ plan: J, used: Int, now: Double) -> String {
         var bits: [String] = []
         if used > 0 { bits.append("\(number(used)) tokens today through the pavilion") }
@@ -210,7 +224,8 @@ func buildView(local: J, order: J?, now: Double, tz: TimeZone) -> AView {
         let h = s["harness"].str ?? "claude-code", auth = s["auth"].str ?? "plan", st = s["state"].str ?? "signed-out"
         return Row(harness: h, label: s["label"].str ?? "", provider: Words.provider(h), vendor: s["vendor"].str ?? Words.vendor(h), auth: auth, state: st,
                    words: Words.state(st, until: Words.ms(s["limited_until"]), auth: auth, now: now, tz: tz), here: true, elsewhere: [], tone: Words.tone(st),
-                   meters: Words.meters(s["plan"], now: now, tz: tz), detail: Words.detail(s["plan"], used: Int(s["used_today"].num ?? 0), now: now), unseen: false, model: s["model"].str ?? "")
+                   meters: Words.meters(s["plan"], now: now, tz: tz), detail: Words.detail(s["plan"], used: Int(s["used_today"].num ?? 0), now: now), unseen: false, model: s["model"].str ?? "", sameAs: s["same_as"].str, sameSure: s["same_sure"].bool,
+                   resets: Int(s["resets"]["left"].num ?? 0), resetsEnd: Words.ms(s["resets"]["first_ends"]))
     }
     var places: [Place] = [], ordered = false, orderSet = false
     let o = order?["order"]
@@ -370,6 +385,8 @@ final class Store: ObservableObject {
     @Published var note: String?
     @Published var noteIsError = false
     @Published var saving = false
+    /// The label of the plan whose saved reset is being used now.
+    @Published var resetting: String?
     let fixed: (now: Double, tz: TimeZone)?
     private var timers: [Timer] = []
 
@@ -461,6 +478,25 @@ final class Store: ObservableObject {
     }
 
     // This computer's accounts
+    /// Spends one saved limit reset: only from the button on its row, after its question. It takes up to a minute.
+    func useReset(_ r: Row) {
+        guard resetting == nil else { return }
+        resetting = r.label
+        background(["reset", Words.providerArg(r.harness), r.label, "--json"]) { res in
+            self.resetting = nil
+            switch res {
+            case .failure(.said(let s)): self.say(s, error: true)
+            case .success(let v):
+                switch v["outcome"].str {
+                case "reset": self.say("Limits reset: \(r.title)" + (Words.ms(v["rests_until"]).map { ". Its own daily token budget is used, so it still rests until \(Words.clock($0, now: self.now, tz: self.tz))." } ?? ""))
+                case "alreadyRedeemed": self.say("An earlier reset had gone through, so none was used now. If the limit is still there, press again.", error: true)
+                case "nothingToReset": self.say("Nothing to reset now, so no reset was used.", error: true)
+                default: self.say("\(r.vendor) says this account has no saved reset left.", error: true)
+                }
+            }
+            self.refresh(); self.refreshOrder()
+        }
+    }
     func change(_ op: String, _ r: Row) {
         background([op, Words.providerArg(r.harness), r.label, "--json"]) { res in
             if case .failure(.said(let s)) = res { self.say(s, error: true) } else { self.say(op == "remove" ? "Signed out of \(r.title)" : op == "disable" ? "Turned off" : "Turned on") }
@@ -615,6 +651,7 @@ struct AccountRow: View {
     let narrow: Bool
     @ObservedObject var store: Store
     @State private var confirm = false
+    @State private var confirmReset = false
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
             if ordered {
@@ -637,6 +674,13 @@ struct AccountRow: View {
                 if !row.meters.isEmpty {
                     VStack(alignment: .leading, spacing: 5) { ForEach(Array(row.meters.enumerated()), id: \.offset) { _, m in MeterLine(m: m, narrow: narrow) } }
                 }
+                if let o = row.sameAs { Text(row.sameSure ? "Same account as \(row.provider) · \(o): together they have one plan's limits." : "Maybe the same account as \(row.provider) · \(o): \(row.provider) doesn't say which workspace each is in.").font(.system(size: 11)).foregroundStyle(Tone.warn.color).fixedSize(horizontal: false, vertical: true) }
+                if row.here, row.resets > 0 {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(Words.resets(row.resets, end: row.resetsEnd, now: store.now, tz: store.tz)).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        Button(store.resetting == row.label ? "Resetting…" : "Use a reset…") { confirmReset = true }.controlSize(.small).disabled(store.resetting != nil)
+                    }
+                }
                 if !row.detail.isEmpty { Text(row.detail).font(.system(size: 11)).foregroundStyle(.tertiary).lineLimit(2) }
             }
         }
@@ -644,8 +688,12 @@ struct AccountRow: View {
         .contentShape(Rectangle())
         .confirmationDialog("Sign out of \(row.title) on this computer?", isPresented: $confirm) {
             Button("Sign out", role: .destructive) { store.change("remove", row) }
-        } message: { Text(row.auth == "api-key" ? "The key is deleted from this computer." : "Its sign-in is deleted from this computer. You can sign in again any time.") }
+        } message: { Text(signOutWords) }
+        .confirmationDialog("Use one saved reset on \(row.title)?", isPresented: $confirmReset) {
+            Button("Use a reset") { store.useReset(row) }
+        } message: { Text("\(row.vendor) sets its limits back now. You have \(row.resets) saved, and a used one can't be given back.") }
     }
+    var signOutWords: String { row.auth == "api-key" ? "The key is deleted from this computer." : "Its sign-in is deleted from this computer. You can sign in again any time." }
     @Environment(\.snapshot) private var snapshot
     @ViewBuilder var menu: some View {
         if snapshot { Image(systemName: "ellipsis").font(.system(size: 12)).foregroundStyle(.secondary).frame(width: 22, height: 18) } else { realMenu }
@@ -955,7 +1003,16 @@ struct AddPlanSheet: View {
     @State var typed = ""
     @State var state: Phase = .ask
     @State var flow: Flow? = nil
+    /// The plan here that turned out to be the same account as the one just signed in.
+    @State var sameAs: String? = nil
+    @State var sameSure = true
+    @State private var copied = false
     enum Phase: Equatable { case ask, running, done(String), failed(String) }
+    /// Plans of this provider already signed in here: the browser most likely still is, to one of them.
+    var others: [String] { (store.view?.places ?? []).compactMap { if case .account(let r) = $0, r.here, r.auth == "plan", r.harness == harness, r.label != label, r.state != "signed-out" { return r.label }; return nil } }
+    var switchFirst: String? {
+        others.isEmpty ? nil : "You already have \(Words.provider(harness)) · \(Words.and(others)) here. To add a different account, first sign out at \(Words.site(harness)) in your browser, or copy the link into a private window."
+    }
     var more: Bool { at + 1 < queue.count }
     var hint: String { harness == "claude-code" ? "Open Claude’s sign-in page, then paste the code it shows back here." : "Open the sign-in page and type the code shown here." }
     var body: some View {
@@ -968,7 +1025,9 @@ struct AddPlanSheet: View {
                 TextField("Label, like work or personal", text: $label).textFieldStyle(.roundedBorder)
                     .onChange(of: label) { _, v in let l = v.lowercased(); if l != v { label = l } }
                 if !label.isEmpty && !labelOK(label) { Text("A label is a short lower-case name: letters, digits, - and _.").font(.system(size: 12)).foregroundStyle(Tone.bad.color) }
+                if let s = switchFirst { Text(s).font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
             } else {
+                if state == .running, let s = switchFirst { Text(s).font(.system(size: 12)).fixedSize(horizontal: false, vertical: true) }
                 if state == .running { Text(hint).font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
                 ScrollViewReader { sv in
                     ScrollView {
@@ -979,7 +1038,10 @@ struct AddPlanSheet: View {
                 }
                 if state == .running {
                     ForEach(links, id: \.self) { u in
-                        LinkButton(title: "Open the sign-in page", systemImage: "arrow.up.right.square") { if u.hasPrefix("https://"), let url = URL(string: u) { NSWorkspace.shared.open(url) } }
+                        HStack(spacing: 16) {
+                            LinkButton(title: "Open the sign-in page", systemImage: "arrow.up.right.square") { if u.hasPrefix("https://"), let url = URL(string: u) { NSWorkspace.shared.open(url) } }
+                            LinkButton(title: copied ? "Copied" : "Copy the link", systemImage: "doc.on.doc") { NSPasteboard.general.clearContents(); copied = NSPasteboard.general.setString(u, forType: .string) }
+                        }
                     }
                     if harness == "claude-code" {
                         HStack {
@@ -989,15 +1051,20 @@ struct AddPlanSheet: View {
                     }
                 }
                 if case .done(let s) = state { Label(s, systemImage: "checkmark.circle.fill").foregroundStyle(Tone.ok.color).font(.system(size: 13)) }
+                if case .done = state, let o = sameAs {
+                    Text("\(sameSure ? "This is the same account as \(Words.provider(harness)) · \(o), so together they have one plan's limits." : "This may be the same account as \(Words.provider(harness)) · \(o): \(Words.provider(harness)) doesn't say which workspace each is in.") To use another account, sign out at \(Words.site(harness)) in your browser first, or copy the link into a private window.")
+                        .font(.system(size: 12)).foregroundStyle(Tone.warn.color).fixedSize(horizontal: false, vertical: true)
+                }
                 if case .failed(let s) = state { Text(s).foregroundStyle(Tone.bad.color).font(.system(size: 12)).fixedSize(horizontal: false, vertical: true) }
             }
             Text("\(Words.vendor(harness))’s own sign-in, in a sandbox of its own on this computer. \(store.view?.terms ?? "Use your own accounts, within each plan's terms.")").font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             HStack {
                 Spacer()
                 switch state {
-                case .ask: Button("Cancel", action: close).keyboardShortcut(.cancelAction); Button("Sign in", action: start).keyboardShortcut(.defaultAction).disabled(!labelOK(label))
+                case .ask: Button("Cancel", action: close).keyboardShortcut(.cancelAction); Button("Sign in") { start() }.keyboardShortcut(.defaultAction).disabled(!labelOK(label))
                 case .running: Button("Cancel") { flow?.cancel(); flow = nil; close() }.keyboardShortcut(.cancelAction)
                 case .done:
+                    if sameAs != nil { Button("Use another account") { start(again: true) } }
                     if more { Button("Stop here", action: close).keyboardShortcut(.cancelAction); Button("Next: \(Words.provider(queue[at + 1]))", action: next).keyboardShortcut(.defaultAction) }
                     else { Button("Done", action: close).keyboardShortcut(.defaultAction) }
                 case .failed:
@@ -1011,15 +1078,16 @@ struct AddPlanSheet: View {
     }
     func next() { at += 1; harness = queue[at]; start() }
     func send() { guard !typed.isEmpty else { return }; flow?.send(typed); typed = "" }
-    func start() {
-        guard let f = Flow(["add", Words.providerArg(harness)] + (queue.isEmpty ? [label] : []) + ["--app"]) else { state = .failed("Couldn't start the node."); return }
-        lines = []; links = []; state = .running
+    /// `again`: into the slot just made, by its label, with another account.
+    func start(again: Bool = false) {
+        guard let f = Flow(["add", Words.providerArg(harness)] + (queue.isEmpty || again ? [label] : []) + ["--app"]) else { state = .failed("Couldn't start the node."); return }
+        lines = []; links = []; typed = ""; sameAs = nil; copied = false; state = .running
         f.onEvent = { e in
             switch e["t"].str {
             case "started": if let l = e["label"].str { label = l }
             case "text": if let t = e["text"].str { lines.append(t) }
             case "url": if let u = e["url"].str, !links.contains(u) { links.append(u) }
-            case "done": state = .done("Signed in: \(Words.provider(harness)) · \(label)"); flow = nil; store.refresh(); store.refreshOrder(); store.look()
+            case "done": sameAs = e["same_as"].str; sameSure = e["same_sure"].bool; state = .done("Signed in: \(Words.provider(harness)) · \(label)"); flow = nil; store.refresh(); store.refreshOrder(); store.look()
             case "failed": state = .failed(e["error"].str ?? "The sign-in stopped."); flow = nil
             case "ended": if state == .running { state = .failed("The sign-in stopped.") }
             default: break
@@ -1313,6 +1381,8 @@ enum Snapshot {
                                  lines: ["Opening browser to sign in…\n", "If the browser didn't open, visit: https://claude.com/cai/oauth/authorize?code=true&client_id=…\n\n", "Paste code here if prompted > "],
                                  links: ["https://claude.ai/oauth/authorize?code=true"], state: .running)
             page = AnyView(s)
+        case "same":
+            page = AnyView(AddPlanSheet(store: store, close: {}, harness: "claude-code", label: "second", lines: ["Login successful.\n"], state: .done("Signed in: Claude · second"), sameAs: "personal"))
         case "key": page = AnyView(AddKeySheet(store: store, close: {}, kind: arg("--kind") ?? "openrouter", runsOn: "pi", pi: true, model: "anthropic/claude-sonnet-4.5", label: "team-key", key: "sk-or-hidden-in-the-picture",
                                                 models: [Pick(id: "anthropic/claude-sonnet-4.5", title: "Anthropic: Claude Sonnet 4.5", detail: "anthropic/claude-sonnet-4.5 · reads 1M tokens"),
                                                          Pick(id: "z-ai/glm-4.6", title: "Z.AI: GLM 4.6", detail: "z-ai/glm-4.6 · reads 200K tokens")], snapshotList: true))

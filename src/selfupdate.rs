@@ -5,7 +5,8 @@
 //! Two keys, each able to do one thing:
 //! - **the release key** says *what* to install: `release.json` (version, and each platform's file with its SHA-256 and
 //!   size), signed once per release by a key in `release/release-keys.json` (release_keys.rs): the owner's YubiKey as
-//!   `release.json.sig`, or, until it is retired, the minisign release key as `release.json.minisig`;
+//!   `release.json.sig`, or, until it is retired, the minisign release key as `release.json.minisig`; and, once the list
+//!   has a post-quantum key, `release.json.pq.sig` as well;
 //! - **the freshness key** (`release/freshness.pub`, signed monthly by a workflow) says *that it is still current*:
 //!   `freshness.json` names the exact release.json (version and SHA-256 of its bytes) and lasts at most 90 days. Stolen,
 //!   it can only keep a machine on an older release a while; it can never make one install anything.
@@ -152,7 +153,7 @@ pub struct Seen { pub version: Version, pub issued_at: u64, pub fresh_issued_at:
 pub struct Trust { pub release: Vec<ReleaseKey>, pub freshness: PublicKey }
 
 /// What was fetched: release.json, its signatures (either may be missing), freshness.json and its signature.
-pub struct Fetched<'a> { pub meta: &'a [u8], pub sig: Option<&'a [u8]>, pub minisig: Option<&'a str>, pub fresh: &'a [u8], pub fresh_sig: &'a str }
+pub struct Fetched<'a> { pub meta: &'a [u8], pub sig: Option<&'a [u8]>, pub minisig: Option<&'a str>, pub pq: Option<&'a [u8]>, pub fresh: &'a [u8], pub fresh_sig: &'a str }
 
 /// freshness.json, checked: signed by the freshness key, for pavilion-node, for exactly `meta` (version and the SHA-256
 /// of its bytes), lasting at most 90 days, current, and not older than the newest this machine has seen.
@@ -182,8 +183,8 @@ pub fn check_freshness(fresh: &[u8], sig: &str, fk: &PublicKey, meta: &[u8], ver
 pub fn check_update(got: &Fetched, trust: &Trust, seen: Option<Seen>, now_s: u64, platform: &str) -> Result<Release, String> {
     let meta = got.meta;
     if meta.len() > MAX_META { return Err("the release metadata is too long".into()); }
-    if got.sig.is_some_and(|s| s.len() > MAX_SMALL) || got.minisig.is_some_and(|s| s.len() > MAX_SMALL) { return Err("the release signature is too long".into()); }
-    let signer = release_keys::verify_release(&trust.release, meta, got.sig, got.minisig).map_err(|e| format!("release metadata refused: {e}"))?;
+    if got.sig.is_some_and(|s| s.len() > MAX_SMALL) || got.minisig.is_some_and(|s| s.len() > MAX_SMALL) || got.pq.is_some_and(|s| s.len() > release_keys::MAX_PQ_ENVELOPE) { return Err("the release signature is too long".into()); }
+    let signer = release_keys::verify_release(&trust.release, meta, got.sig, got.minisig, got.pq).map_err(|e| format!("release metadata refused: {e}"))?;
     let m: Value = serde_json::from_slice(meta).map_err(|_| "the release metadata isn't JSON")?;
     if m["v"] != 1 || m["product"] != "pavilion-node" { return Err("the signed metadata isn't for pavilion-node".into()); }
     let version = m["version"].as_str().and_then(parse_version).ok_or("the release has no version")?;
@@ -311,9 +312,11 @@ async fn fetch_checked(platform: &str) -> Result<Release, String> {
     let meta = get_required(&c, &url, MAX_META).await?;
     let sig = get_small(&c, &format!("{url}.sig"), MAX_SMALL).await?;
     let minisig = get_small(&c, &format!("{url}.minisig"), MAX_SMALL).await?.map(|b| text(b, "release.json.minisig")).transpose()?;
+    // Asked for only by a node whose keys include a post-quantum one (release_keys.rs); until then no release has it.
+    let pq = if release_keys::wants_pq(&trust.release) { get_small(&c, &format!("{url}.pq.sig"), release_keys::MAX_PQ_ENVELOPE).await? } else { None };
     let fresh = get_required(&c, &fresh_url, MAX_SMALL).await?;
     let fresh_sig = text(get_required(&c, &format!("{fresh_url}.minisig"), MAX_SMALL).await?, "freshness.json.minisig")?;
-    let got = Fetched { meta: &meta, sig: sig.as_deref(), minisig: minisig.as_deref(), fresh: &fresh, fresh_sig: &fresh_sig };
+    let got = Fetched { meta: &meta, sig: sig.as_deref(), minisig: minisig.as_deref(), pq: pq.as_deref(), fresh: &fresh, fresh_sig: &fresh_sig };
     check_update(&got, &trust, load_seen(), now_s(), platform)
 }
 
@@ -689,7 +692,7 @@ mod tests {
         (f, s)
     }
     fn check(w: &World, meta: &[u8], sig: Option<&[u8]>, minisig: Option<&str>, fresh: &(Vec<u8>, String), seen: Option<Seen>) -> Result<Release, String> {
-        check_update(&Fetched { meta, sig, minisig, fresh: &fresh.0, fresh_sig: &fresh.1 }, &w.trust, seen, NOW, PLATFORM)
+        check_update(&Fetched { meta, sig, minisig, pq: None, fresh: &fresh.0, fresh_sig: &fresh.1 }, &w.trust, seen, NOW, PLATFORM)
     }
     fn minisig(w: &World, meta: &[u8]) -> String { sign(&w.msk, w.mpk.key_id, meta, true, "pavilion-node 0.3.0 release metadata") }
 
@@ -739,6 +742,18 @@ mod tests {
     }
 
     #[test]
+    fn a_node_with_a_post_quantum_key_installs_nothing_without_its_signature() {
+        let mut w = world();
+        let (pq, e) = crate::release_keys::tests::ml_dsa(7);
+        w.trust.release.extend(release_keys::parse_keys(&Value::Array(vec![e.clone()]).to_string()).unwrap());
+        let m = meta(); let f = fresh_for(&w, &m); let sig = es256_envelope(&w.es, &m);
+        let go = |p: Option<&[u8]>| check_update(&Fetched { meta: &m, sig: Some(&sig), minisig: None, pq: p, fresh: &f.0, fresh_sig: &f.1 }, &w.trust, None, NOW, PLATFORM);
+        assert!(go(None).unwrap_err().contains("post-quantum"));
+        assert!(go(Some(b"{}")).is_err());
+        assert_eq!(go(Some(&crate::release_keys::tests::ml_dsa_envelope(&pq, &m))).unwrap().signer, format!("{} and {}", w.es_id, e["id"].as_str().unwrap()));
+    }
+
+    #[test]
     fn each_release_signer_works_with_current_freshness() {
         let w = world();
         let m = meta();
@@ -760,7 +775,7 @@ mod tests {
         // No signature at all.
         assert!(check(&w, &m, None, None, &f, None).unwrap_err().contains("no signature"));
         // No file for this platform.
-        assert!(check_update(&Fetched { meta: &m, sig: None, minisig: Some(&minisig(&w, &m)), fresh: &f.0, fresh_sig: &f.1 }, &w.trust, None, NOW, "linux-aarch64").unwrap_err().contains("no file"));
+        assert!(check_update(&Fetched { meta: &m, sig: None, minisig: Some(&minisig(&w, &m)), pq: None, fresh: &f.0, fresh_sig: &f.1 }, &w.trust, None, NOW, "linux-aarch64").unwrap_err().contains("no file"));
     }
 
     #[test]
@@ -863,9 +878,9 @@ mod tests {
         assert!(check(&w, &m, None, Some(&minisig(&w, &m)), &expired, replayed).unwrap_err().contains("freshness.json expired"));
         // 4. the release replay check, before the platform's file.
         let f = fresh_for(&w, &m);
-        assert!(check_update(&Fetched { meta: &m, sig: None, minisig: Some(&minisig(&w, &m)), fresh: &f.0, fresh_sig: &f.1 }, &w.trust, replayed, NOW, "linux-aarch64").unwrap_err().contains("replay"));
+        assert!(check_update(&Fetched { meta: &m, sig: None, minisig: Some(&minisig(&w, &m)), pq: None, fresh: &f.0, fresh_sig: &f.1 }, &w.trust, replayed, NOW, "linux-aarch64").unwrap_err().contains("replay"));
         // 5. the platform's file, last.
-        assert!(check_update(&Fetched { meta: &m, sig: None, minisig: Some(&minisig(&w, &m)), fresh: &f.0, fresh_sig: &f.1 }, &w.trust, None, NOW, "linux-aarch64").unwrap_err().contains("no file"));
+        assert!(check_update(&Fetched { meta: &m, sig: None, minisig: Some(&minisig(&w, &m)), pq: None, fresh: &f.0, fresh_sig: &f.1 }, &w.trust, None, NOW, "linux-aarch64").unwrap_err().contains("no file"));
         // Release replay on its own: an older version, or older metadata of the same version.
         assert!(check(&w, &m, None, Some(&minisig(&w, &m)), &f, Some(Seen { version: (0, 3, 0), issued_at: NOW, fresh_issued_at: 0 })).unwrap_err().contains("replay"));
         assert!(check(&w, &m, None, Some(&minisig(&w, &m)), &f, Some(Seen { version: (0, 3, 0), issued_at: parse_time(ISSUED).unwrap(), fresh_issued_at: 0 })).is_ok());
@@ -892,7 +907,7 @@ mod tests {
         let sig = include_str!("../testdata/release/release.json.minisig");
         let f = fresh_json(meta, "0.9.0", "2026-11-27T00:00:00Z", "2027-01-27T00:00:00Z");
         let fs = sign(&w.fsk, w.fpk.key_id, &f, true, "t");
-        let got = Fetched { meta, sig: None, minisig: Some(sig), fresh: &f, fresh_sig: &fs };
+        let got = Fetched { meta, sig: None, minisig: Some(sig), pq: None, fresh: &f, fresh_sig: &fs };
         let r = check_update(&got, &t, None, 1_795_780_800, "linux-x86_64").unwrap();
         assert_eq!(r.version, (0, 9, 0));
         // Its own expiry (2026-12-27) is sooner than the freshness, so it counts.

@@ -10,6 +10,11 @@
 //!   the YubiKey, checked as `release.json.minisig`. Its entry is removed from release-keys.json once a release carrying
 //!   the YubiKey's key has shipped (NODE-RELEASE.md "Retiring the minisign release key").
 //!
+//! - **The post-quantum key** (`alg: "ML-DSA-65"`, FIPS 204; docs/POST-QUANTUM.md §8): `release.json.pq.sig`, the same
+//!   envelope, over the same bytes, with the empty context. **It never stands alone beside the others:** a node whose list
+//!   has one takes a release only with that signature *and* one of the kinds above. The list is built into the binary, so
+//!   shipping the key is the cut-over: every release after the one that carries it needs both. None is listed yet.
+//!
 //! The freshness key (selfupdate.rs, `release/freshness.pub`) is not here and can't be: it only says "this release is
 //! still current", never "install this".
 use crate::minisign;
@@ -20,18 +25,22 @@ use sha2::{Digest, Sha256};
 /// The most keys the list may hold, and the longest envelope read.
 const MAX_KEYS: usize = 16;
 const MAX_ENVELOPE: usize = 4096;
+/// An ML-DSA-65 signature is 3309 bytes, 4412 in base64.
+pub const MAX_PQ_ENVELOPE: usize = 8192;
+const ML_DSA_65_KEY: usize = 1952;
+const ML_DSA_65_SIG: usize = 3309;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Alg { Es256, Ed25519, Minisign }
+pub enum Alg { Es256, Ed25519, Minisign, MlDsa65 }
 impl Alg {
-    pub fn word(self) -> &'static str { match self { Alg::Es256 => "ES256", Alg::Ed25519 => "Ed25519", Alg::Minisign => "minisign" } }
-    fn parse(s: &str) -> Option<Alg> { Some(match s { "ES256" => Alg::Es256, "Ed25519" => Alg::Ed25519, "minisign" => Alg::Minisign, _ => return None }) }
+    pub fn word(self) -> &'static str { match self { Alg::Es256 => "ES256", Alg::Ed25519 => "Ed25519", Alg::Minisign => "minisign", Alg::MlDsa65 => "ML-DSA-65" } }
+    fn parse(s: &str) -> Option<Alg> { Some(match s { "ES256" => Alg::Es256, "Ed25519" => Alg::Ed25519, "minisign" => Alg::Minisign, "ML-DSA-65" => Alg::MlDsa65, _ => return None }) }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReleaseKey { pub id: String, pub alg: Alg, pub key: Vec<u8>, pub note: String }
 
-/// A YubiKey key's id: the first 16 hex characters of the SHA-256 of its raw public key.
+/// A key's id (minisign's apart): the first 16 hex characters of the SHA-256 of its raw public key.
 pub fn key_id(raw: &[u8]) -> String { Sha256::digest(raw).iter().take(8).map(|b| format!("{b:02x}")).collect() }
 
 /// Reads release-keys.json: a list of `{id, alg, public_key, note}`. Every entry is checked (a key of the right shape, an
@@ -45,7 +54,7 @@ pub fn parse_keys(text: &str) -> Result<Vec<ReleaseKey>, String> {
         let o = e.as_object().ok_or("each release key is an object")?;
         if let Some(k) = o.keys().find(|k| !["id", "alg", "public_key", "note"].contains(&k.as_str())) { return Err(format!("a release key has an unknown field {k:?}")); }
         let id = o.get("id").and_then(Value::as_str).ok_or("a release key has no id")?;
-        let alg = o.get("alg").and_then(Value::as_str).and_then(Alg::parse).ok_or_else(|| format!("release key {id}: alg is ES256, Ed25519 or minisign"))?;
+        let alg = o.get("alg").and_then(Value::as_str).and_then(Alg::parse).ok_or_else(|| format!("release key {id}: alg is ES256, Ed25519, minisign or ML-DSA-65"))?;
         let b64 = o.get("public_key").and_then(Value::as_str).ok_or_else(|| format!("release key {id} has no public_key"))?;
         let key = STANDARD.decode(b64).map_err(|_| format!("release key {id}: public_key isn't base64"))?;
         let want = match alg {
@@ -59,6 +68,10 @@ pub fn parse_keys(text: &str) -> Result<Vec<ReleaseKey>, String> {
                 ed25519_dalek::VerifyingKey::from_bytes(&raw).map_err(|_| format!("release key {id}: not a valid Ed25519 key"))?;
                 key_id(&key)
             }
+            Alg::MlDsa65 => {
+                if key.len() != ML_DSA_65_KEY { return Err(format!("release key {id}: an ML-DSA-65 key is {ML_DSA_65_KEY} bytes")); }
+                key_id(&key)
+            }
             // The base64 line of a minisign public key file; its id is minisign's own (as `minisign -G` prints it).
             Alg::Minisign => minisign::parse_public_key(b64).map_err(|e| format!("release key {id}: {e}"))?.id_hex(),
         };
@@ -70,13 +83,21 @@ pub fn parse_keys(text: &str) -> Result<Vec<ReleaseKey>, String> {
 }
 
 /// Checks a `.sig` envelope over `message`. Ok: the id of the key that signed it.
-pub fn verify_envelope(keys: &[ReleaseKey], message: &[u8], envelope: &[u8]) -> Result<String, String> {
+pub fn verify_envelope(keys: &[ReleaseKey], message: &[u8], envelope: &[u8]) -> Result<String, String> { verify_in(keys, message, envelope, &[Alg::Es256, Alg::Ed25519], MAX_ENVELOPE) }
+/// Checks a `.pq.sig` envelope over `message`: ML-DSA-65 only, as `.sig` never is.
+pub fn verify_pq_envelope(keys: &[ReleaseKey], message: &[u8], envelope: &[u8]) -> Result<String, String> { verify_in(keys, message, envelope, &[Alg::MlDsa65], MAX_PQ_ENVELOPE) }
+
+/// Does this list ask for a post-quantum signature as well?
+pub fn wants_pq(keys: &[ReleaseKey]) -> bool { keys.iter().any(|k| k.alg == Alg::MlDsa65) }
+
+fn verify_in(keys: &[ReleaseKey], message: &[u8], envelope: &[u8], algs: &[Alg], max: usize) -> Result<String, String> {
     use ring::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_ASN1, ED25519};
-    if envelope.len() > MAX_ENVELOPE { return Err("the signature envelope is too long".into()); }
+    if envelope.len() > max { return Err("the signature envelope is too long".into()); }
     let v: Value = serde_json::from_slice(envelope).map_err(|_| "the signature envelope isn't JSON")?;
     let o = v.as_object().ok_or("the signature envelope isn't an object")?;
     if o.len() != 4 || o.get("v") != Some(&Value::from(1)) { return Err("not a version 1 signature envelope (v, alg, key, sig)".into()); }
-    let alg = o.get("alg").and_then(Value::as_str).and_then(Alg::parse).filter(|a| *a != Alg::Minisign).ok_or("the envelope's alg is ES256 or Ed25519")?;
+    let alg = o.get("alg").and_then(Value::as_str).and_then(Alg::parse).filter(|a| algs.contains(a))
+        .ok_or_else(|| format!("the envelope's alg is {}", algs.iter().map(|a| a.word()).collect::<Vec<_>>().join(" or ")))?;
     let id = o.get("key").and_then(Value::as_str).filter(|k| k.len() == 16 && k.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))).ok_or("the envelope's key is a 16-character key id")?;
     let sig = o.get("sig").and_then(Value::as_str).and_then(|s| STANDARD.decode(s).ok()).ok_or("the envelope's sig isn't base64")?;
     let k = keys.iter().find(|k| k.id == id).ok_or_else(|| format!("signed with key {id}, which isn't one of this node's release keys"))?;
@@ -85,6 +106,7 @@ pub fn verify_envelope(keys: &[ReleaseKey], message: &[u8], envelope: &[u8]) -> 
         // DER (ASN.1) ECDSA-Sig-Value, as yubico-piv-tool and OpenSSL write it: at most 72 bytes for P-256.
         Alg::Es256 => (8..=72).contains(&sig.len()) && UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &k.key).verify(message, &sig).is_ok(),
         Alg::Ed25519 => sig.len() == 64 && UnparsedPublicKey::new(&ED25519, &k.key).verify(message, &sig).is_ok(),
+        Alg::MlDsa65 => sig.len() == ML_DSA_65_SIG && aws_lc_rs::signature::UnparsedPublicKey::new(&aws_lc_rs::signature::ML_DSA_65, &k.key).verify(message, &sig).is_ok(),
         Alg::Minisign => false,
     };
     if !ok { return Err(format!("the signature doesn't match release.json: it isn't what release key {id} signed")); }
@@ -101,9 +123,17 @@ pub fn verify_minisig(keys: &[ReleaseKey], message: &[u8], sig: &str) -> Result<
     Err(why)
 }
 
-/// release.json's signature: the envelope (`.sig`) or the transition key's `.minisig`, whichever is there and good.
-/// Ok: the id of the key that signed it.
-pub fn verify_release(keys: &[ReleaseKey], message: &[u8], envelope: Option<&[u8]>, minisig: Option<&str>) -> Result<String, String> {
+/// release.json's signatures. One of today's kinds: the envelope (`.sig`) or the transition key's `.minisig`, whichever is
+/// there and good. And, when the list has a post-quantum key, `.pq.sig` as well: either alone would let the weaker one
+/// decide. Ok: the ids of the keys that signed it.
+pub fn verify_release(keys: &[ReleaseKey], message: &[u8], envelope: Option<&[u8]>, minisig: Option<&str>, pq: Option<&[u8]>) -> Result<String, String> {
+    let id = verify_classic(keys, message, envelope, minisig)?;
+    if !wants_pq(keys) { return Ok(id); }
+    let p = pq.ok_or("release.json has no post-quantum signature (release.json.pq.sig), and this node asks for one")?;
+    Ok(format!("{id} and {}", verify_pq_envelope(keys, message, p).map_err(|e| format!(".pq.sig: {e}"))?))
+}
+
+fn verify_classic(keys: &[ReleaseKey], message: &[u8], envelope: Option<&[u8]>, minisig: Option<&str>) -> Result<String, String> {
     let mut why = Vec::new();
     if let Some(e) = envelope { match verify_envelope(keys, message, e) { Ok(id) => return Ok(id), Err(e) => why.push(format!(".sig: {e}")) } }
     if let Some(m) = minisig { match verify_minisig(keys, message, m) { Ok(id) => return Ok(id), Err(e) => why.push(format!(".minisig: {e}")) } }
@@ -204,6 +234,59 @@ pub mod tests {
         }
     }
 
+    /// A throwaway ML-DSA-65 key and its release-keys.json entry.
+    pub fn ml_dsa(seed: u8) -> (aws_lc_rs::signature::PqdsaKeyPair, Value) {
+        use aws_lc_rs::signature::{KeyPair as _, PqdsaKeyPair, ML_DSA_65_SIGNING};
+        let kp = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[seed; 32]).unwrap();
+        let raw = kp.public_key().as_ref().to_vec();
+        (kp, serde_json::json!({ "id": key_id(&raw), "alg": "ML-DSA-65", "public_key": STANDARD.encode(&raw), "note": "test" }))
+    }
+    pub fn ml_dsa_envelope(kp: &aws_lc_rs::signature::PqdsaKeyPair, msg: &[u8]) -> Vec<u8> {
+        use aws_lc_rs::signature::KeyPair as _;
+        let mut sig = vec![0u8; ML_DSA_65_SIG];
+        assert_eq!(kp.sign(msg, &mut sig).unwrap(), ML_DSA_65_SIG);
+        serde_json::json!({ "v": 1, "alg": "ML-DSA-65", "key": key_id(kp.public_key().as_ref()), "sig": STANDARD.encode(sig) }).to_string().into_bytes()
+    }
+
+    #[test]
+    fn a_list_with_a_post_quantum_key_needs_both_signatures() {
+        let (sk, e) = ed25519(3);
+        let (pq, p) = ml_dsa(4);
+        let msg = b"release.json";
+        let (sig, pqs) = (ed25519_envelope(&sk, msg), ml_dsa_envelope(&pq, msg));
+        let both = parse_keys(&Value::Array(vec![e.clone(), p.clone()]).to_string()).unwrap();
+        let ids = format!("{} and {}", e["id"].as_str().unwrap(), p["id"].as_str().unwrap());
+        assert_eq!(verify_release(&both, msg, Some(&sig), None, Some(&pqs)).unwrap(), ids);
+        // Either alone, neither, or one of them over other bytes: refused.
+        assert!(verify_release(&both, msg, Some(&sig), None, None).unwrap_err().contains("asks for one"));
+        assert!(verify_release(&both, msg, None, None, Some(&pqs)).unwrap_err().contains("no signature"));
+        assert!(verify_release(&both, msg, Some(&sig), None, Some(&ml_dsa_envelope(&pq, b"other"))).unwrap_err().contains(".pq.sig"));
+        assert!(verify_release(&both, msg, Some(&ed25519_envelope(&sk, b"other")), None, Some(&pqs)).is_err());
+        // One can't stand in the other's place, nor another post-quantum key.
+        assert!(verify_release(&both, msg, Some(&pqs), None, Some(&pqs)).is_err());
+        assert!(verify_release(&both, msg, Some(&sig), None, Some(&sig)).unwrap_err().contains("alg is ML-DSA-65"));
+        assert!(verify_release(&both, msg, Some(&sig), None, Some(&ml_dsa_envelope(&ml_dsa(5).0, msg))).unwrap_err().contains("isn't one of"));
+        assert!(verify_pq_envelope(&both, msg, &vec![b' '; MAX_PQ_ENVELOPE + 1]).unwrap_err().contains("too long"));
+        // A list without one, as today's: the file is nothing to it, good or bad.
+        let today = parse_keys(&Value::Array(vec![e.clone()]).to_string()).unwrap();
+        for p in [None, Some(&pqs[..]), Some(&b"garbage"[..])] { assert_eq!(verify_release(&today, msg, Some(&sig), None, p).unwrap(), e["id"]); }
+        // A key of the wrong length isn't one.
+        let mut short = p.clone(); short["public_key"] = STANDARD.encode([1u8; 1951]).into();
+        assert!(parse_keys(&Value::Array(vec![short]).to_string()).unwrap_err().contains("1952"));
+        let mut other = p; other["alg"] = "Ed25519".into();
+        assert!(parse_keys(&Value::Array(vec![other]).to_string()).is_err());
+    }
+
+    #[test]
+    fn a_post_quantum_signature_made_by_go_verifies() {
+        // Made by Go's crypto/mldsa with a throwaway key (gate/sshproxy/setup_test.go writes it with PQ_FIXTURE=): two
+        // separate implementations agree.
+        let v: Value = serde_json::from_str(include_str!("../testdata/release/pq-by-go.json")).unwrap();
+        let keys = parse_keys(&v["keys"].to_string()).unwrap();
+        assert_eq!(verify_pq_envelope(&keys, v["message"].as_str().unwrap().as_bytes(), v["envelope"].to_string().as_bytes()).unwrap(), keys[0].id);
+        assert!(verify_pq_envelope(&keys, b"another", v["envelope"].to_string().as_bytes()).unwrap_err().contains("doesn't match"));
+    }
+
     #[test]
     fn the_key_list_is_checked() {
         let (_, e) = es256();
@@ -233,16 +316,16 @@ pub mod tests {
         let msg = b"release.json";
         let both = parse_keys(&Value::Array(vec![e.clone(), minisign_entry()]).to_string()).unwrap();
         let minisig = sign(&msk, mpk.key_id, msg, true, "pavilion-node release metadata");
-        assert_eq!(verify_release(&both, msg, None, Some(&minisig)).unwrap(), mpk.id_hex());
-        assert_eq!(verify_release(&both, msg, Some(&es256_envelope(&kp, msg)[..]), None).unwrap(), e["id"]);
+        assert_eq!(verify_release(&both, msg, None, Some(&minisig), None).unwrap(), mpk.id_hex());
+        assert_eq!(verify_release(&both, msg, Some(&es256_envelope(&kp, msg)[..]), None, None).unwrap(), e["id"]);
         // A stale or bad .sig beside a good .minisig (or the other way round): the good one counts.
-        assert!(verify_release(&both, msg, Some(&b"{}"[..]), Some(&minisig)).is_ok());
-        assert!(verify_release(&both, msg, Some(&es256_envelope(&kp, msg)[..]), Some("garbage")).is_ok());
+        assert!(verify_release(&both, msg, Some(&b"{}"[..]), Some(&minisig), None).is_ok());
+        assert!(verify_release(&both, msg, Some(&es256_envelope(&kp, msg)[..]), Some("garbage"), None).is_ok());
         // Neither good, or neither there: refused, saying why.
-        assert!(verify_release(&both, msg, Some(&b"{}"[..]), Some("garbage")).unwrap_err().contains(".sig:"));
-        assert!(verify_release(&both, msg, None, None).unwrap_err().contains("no signature"));
+        assert!(verify_release(&both, msg, Some(&b"{}"[..]), Some("garbage"), None).unwrap_err().contains(".sig:"));
+        assert!(verify_release(&both, msg, None, None, None).unwrap_err().contains("no signature"));
         // Once the transition key is removed from the list, its .minisig counts for nothing.
         let yubikey_only = parse_keys(&Value::Array(vec![e]).to_string()).unwrap();
-        assert!(verify_release(&yubikey_only, msg, None, Some(&minisig)).unwrap_err().contains("no minisign release key"));
+        assert!(verify_release(&yubikey_only, msg, None, Some(&minisig), None).unwrap_err().contains("no minisign release key"));
     }
 }

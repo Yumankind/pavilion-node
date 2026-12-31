@@ -91,8 +91,13 @@ pub struct Slot {
     pub disabled: bool,
     #[serde(default)]
     pub signed_out: bool,
+    /// The provider's own limit. The person's daily token budget rests a slot apart from it (`rest_until`).
     #[serde(default)]
     pub limited_until: Option<u64>,
+    /// Until when the slot rests because its day's token budget is used; 0: it doesn't. Missing in a file from before 30 Dec
+    /// 2026, when `limited_until` held both (`settle`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rest_until: Option<u64>,
     #[serde(default)]
     pub last_used_at: Option<u64>,
     #[serde(default)]
@@ -113,6 +118,16 @@ pub struct Slot {
     /// The plan's own usage as the provider's last answer said it (plan_usage.rs): percentages and reset times only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<crate::plan_usage::Reading>,
+    /// Which account a plan is signed in to, as a keyed digest (`login_mark`): only to notice the same account under two
+    /// labels, or another account under one. Never in a report. `-`: the tool didn't say. Empty: not asked yet.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub login: String,
+    /// Limit resets the plan has saved, as Codex last said (docs/SUBSCRIPTIONS.md S11). Never in a report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets: Option<crate::plan_usage::Resets>,
+    /// The key of a reset asked for whose answer never came: asked again with the same one, so it can't be spent twice.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reset_try: String,
 }
 
 /// A slot's token budgets for one job (WORK-ROUTING §12): per turn and per day (UTC); `None` for none.
@@ -193,7 +208,7 @@ pub fn service_key(service: &str, job: &str) -> Option<Zeroizing<String>> {
 
 /// What a slot is now, in the pavilion's words.
 pub fn state_of(s: &Slot, in_use: bool, now: u64) -> &'static str {
-    if s.disabled { "disabled" } else if s.signed_out || !has_credential(s) { "signed-out" } else if s.limited_until.is_some_and(|u| u > now) { "limited" } else if in_use { "in-use" } else { "ready" }
+    if s.disabled { "disabled" } else if s.signed_out || !has_credential(s) { "signed-out" } else if s.out_until(now).is_some() { "limited" } else if in_use { "in-use" } else { "ready" }
 }
 
 /// What the pavilion may know: the slot, its harness, the label, the state and three times. Never the token.
@@ -208,7 +223,7 @@ pub fn report(slots: &[Slot], in_use: &HashMap<String, String>, now: u64) -> Val
         "slot": s.id, "harness": s.harness, "label": s.label, "auth": auth_word(s), "state": state_of(s, in_use.contains_key(&s.id), now),
         // A general key's service and model; a custom service's address stays here.
         "provider": Some(s.provider.as_str()).filter(|p| !p.is_empty()), "model": Some(s.model.as_str()).filter(|m| !m.is_empty()),
-        "limited_until": s.limited_until.filter(|u| *u > now), "last_used_at": s.last_used_at, "last_limited_at": s.last_limited_at,
+        "limited_until": s.out_until(now), "last_used_at": s.last_used_at, "last_limited_at": s.last_limited_at,
         "used_today": if s.tokens_day == today { s.tokens_today } else { 0 }, "used_day": today,
         "plan": s.plan.as_ref().map(crate::plan_usage::report),
         // Who signed it in here (their key ids, never a credential): the pavilion lets a person's Steward use only a
@@ -262,7 +277,7 @@ pub fn load() -> Vec<Slot> {
     all
 }
 /// A pavilion's own slots, which only it may add to, turn off or remove.
-fn own() -> Vec<Slot> { load_in(&dir()) }
+pub fn own() -> Vec<Slot> { load_in(&dir()) }
 fn lent() -> Vec<Slot> {
     if crate::state::first() || !crate::pavilions::allows("plans") { return vec![]; }
     lendable(load_in(&root()), &crate::pavilions::lenders())
@@ -404,7 +419,7 @@ pub fn take(slot: &str, job: &str, harness: &str, askers: &[String], owner: &str
     match state_of(&s, map.contains_key(slot) || (is_plan(&s) && crate::plan_box::held_elsewhere(slot)), now_ms()) {
         "ready" => {}
         "in-use" => return Err(format!("the \"{}\" slot is in use by another job or a sign-in: one agent per account at a time", s.label)),
-        "limited" => return Err(format!("the \"{}\" slot is limited until {} (ms since 1970)", s.label, s.limited_until.unwrap_or(0))),
+        "limited" => return Err(format!("the \"{}\" slot is limited until {} (ms since 1970)", s.label, s.out_until(now_ms()).unwrap_or(0))),
         st => return Err(format!("the \"{}\" slot is {st} on this machine", s.label)),
     }
     map.insert(slot.to_string(), job.to_string());
@@ -539,7 +554,7 @@ pub fn count(d: &SlotDoor, n: u64) -> Vec<Value> {
     for (scope, used, limit, warn_bit, spent_bit) in [("turn", turn, d.budget.turn, 1u8, 2u8), ("day", day, d.budget.day, 4, 8)] {
         let Some(limit) = limit else { continue };
         if used >= limit {
-            if scope == "day" { limited(&d.slot, Some(next_day(now_ms()))); }
+            if scope == "day" { rested(&d.slot); }
             once(spent_bit, json!({ "t": "budget", "slot": d.slot, "scope": scope, "used": used, "limit": limit }));
         } else if used as f64 >= limit as f64 * WARN_AT {
             once(warn_bit, json!({ "t": "budget", "slot": d.slot, "scope": scope, "used": used, "limit": limit, "warn": true }));
@@ -555,12 +570,25 @@ pub fn limited(slot: &str, until_ms: Option<u64>) -> Option<u64> {
     let now = now_ms();
     let mut from_meters = None;
     note(slot, |s| {
+        settle(s);
         let stated = until_ms.filter(|u| *u > now);
         if stated.is_none() { from_meters = s.plan.as_ref().and_then(|p| full_window_reset(p, now)); }
         s.limited_until = Some(stated.or(from_meters).unwrap_or(now + UNKNOWN_RESET_MS));
         s.last_limited_at = Some(now);
     });
     from_meters
+}
+/// The slot's day of tokens is used (WORK-ROUTING §12): it rests until midnight UTC, whatever its provider's limit does.
+pub fn rested(slot: &str) {
+    let now = now_ms();
+    note(slot, |s| { settle(s); s.rest_until = Some(next_day(now)); s.last_limited_at = Some(now); });
+}
+/// A file from before says one time for both. A budget's rest always ended at midnight UTC sharp, so one that does may be
+/// it, and is kept as the rest it may be: nobody's budget is lifted by a guess.
+fn settle(s: &mut Slot) { if s.rest_until.is_none() { s.rest_until = Some(s.limited_until.filter(|u| u % 86_400_000 == 0).unwrap_or(0)); } }
+impl Slot {
+    /// When it can work again: its provider's limit or its budget's rest, whichever ends last. None: neither holds it now.
+    pub fn out_until(&self, now: u64) -> Option<u64> { self.limited_until.max(self.rest_until).filter(|u| *u > now) }
 }
 /// When a plan is back, by its own meters: the latest reset among windows read as full (99.5 % or more) that is still
 /// ahead, at most 8 days away. None when no window is full (the limit isn't one these meters show).
@@ -589,6 +617,69 @@ pub fn used(slot: &str) {
 /// The provider's answer said how much of the plan is used (plan_usage.rs): kept as the slot's latest reading.
 pub fn plan_read(slot: &str, r: crate::plan_usage::Reading) {
     note(slot, |s| s.plan = Some(crate::plan_usage::merge(s.plan.as_ref(), r)));
+}
+/// The saved resets its tool just told of (None: it told of none).
+pub fn resets_read(slot: &str, r: Option<crate::plan_usage::Resets>) { note(slot, |s| s.resets = r); }
+/// A plan whose saved resets can be spent here, by its provider's own tool: Codex only. Claude Code offers no command for
+/// it, and asking Anthropic without it would take the login out of its VM, which this node never does.
+fn can_reset(s: &Slot) -> bool { s.harness == "codex" && is_plan(s) && !s.signed_out }
+/// The saved resets to show with a slot: only where a press can spend one, so never on a plan another pavilion lends this
+/// one (`own`: this pavilion's own slots). It is spent where the plan was signed in.
+pub fn resets_to_use<'a>(s: &'a Slot, own: &[Slot]) -> Option<&'a crate::plan_usage::Resets> { s.resets.as_ref().filter(|r| r.left > 0 && can_reset(s) && own.iter().any(|o| o.id == s.id)) }
+/// The key for the next attempt: the one still open, else a new one, kept before it is used.
+fn reset_key(slot: &str) -> Result<String> {
+    let mut key = String::new();
+    change_in(&keeper(slot), |v| {
+        let s = v.iter_mut().find(|s| s.id == slot).ok_or_else(|| anyhow!("no such subscription on this computer"))?;
+        if s.reset_try.is_empty() {
+            let mut b: [u8; 16] = rand::random();
+            b[6] = b[6] & 0x0f | 0x40; b[8] = b[8] & 0x3f | 0x80;
+            let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+            s.reset_try = format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..]);
+        }
+        key = s.reset_try.clone(); Ok(())
+    })?;
+    Ok(key)
+}
+/// How an attempt went, kept. A reset ends the provider's limit at once: it counts as used now, which is what tells the pavilion its
+/// limit is over (gate/src/work-store.ts parks a plan until its reset, or until it was used after the limit). A day's token
+/// budget is the person's own, no limit of the provider's: its rest stays, and the slot stays `limited` until it ends.
+///
+/// `alreadyRedeemed` answers the key of an attempt whose own answer never came. The reset may be from days ago and its
+/// limits full again, so the plan is freed only when its meters, read just now, show room (`room`).
+fn reset_kept(slot: &str, outcome: &str, room: bool) {
+    let now = now_ms();
+    note(slot, |s| {
+        settle(s);
+        s.reset_try.clear();
+        match outcome {
+            "reset" | "alreadyRedeemed" => {
+                if outcome == "reset" || room { s.limited_until = None; s.last_used_at = Some(now); s.plan = None; }
+                if let Some(r) = s.resets.as_mut() { r.left = r.left.saturating_sub(1); }
+            }
+            "noCredit" => s.resets = None,
+            _ => {}
+        }
+    });
+}
+/// Whether a reading shows a plan that can work now: it has windows, and none of them is full.
+fn has_room(r: &crate::plan_usage::Reading) -> bool { !r.windows.is_empty() && r.windows.iter().all(|w| w.used_pct < 99.5) }
+/// Spends one saved reset of a plan here: only ever because the person at this computer pressed for it. What came of it.
+pub async fn spend_reset(harness: &str, label: &str) -> Result<&'static str> {
+    let s = own().into_iter().find(|s| s.harness == harness && s.label == label).ok_or_else(|| anyhow!("no such subscription on this computer"))?;
+    if !can_reset(&s) { bail!("only a Codex plan signed in here can use a saved reset"); }
+    let b = crate::plan_box::LoginBox::start(&s.id, "codex", None, 180).await?;
+    let went: Result<&'static str> = async {
+        let key = reset_key(&s.id)?;
+        let o = b.spend_reset(&key).await.ok_or_else(|| anyhow!("Codex didn't confirm the reset. Try again: the same reset is asked for, never a second one."))?;
+        let read = b.codex_limits().await;
+        let room = read.as_ref().is_some_and(|(r, _)| has_room(r));
+        reset_kept(&s.id, o, room);
+        if let Some((r, saved)) = read { plan_read(&s.id, r); resets_read(&s.id, saved); }
+        Ok(if o == "alreadyRedeemed" && room { "reset" } else { o })
+    }.await;
+    b.close().await;
+    went
 }
 /// The provider refused the token (401): signed out until the person signs in again here.
 pub fn signed_out(slot: &str) {
@@ -653,7 +744,8 @@ pub fn put_plan(id: &str, harness: &str, label: &str) -> Result<()> {
             // One that was signed out goes last, so plans signed in one after the other are used in that order.
             let was_out = v[i].signed_out || !has_credential(&v[i]);
             let mut s = v.remove(i);
-            s.boxed = true; s.signed_out = false; s.limited_until = None;
+            settle(&mut s); // `reset_try` stays: maybe the same account (`note_login`)
+            s.boxed = true; s.signed_out = false; s.limited_until = None; s.resets = None;
             if !who.is_empty() { s.people = who.clone(); }
             v.insert(if was_out { v.len() } else { i }, s);
             return Ok(());
@@ -665,6 +757,62 @@ pub fn put_plan(id: &str, harness: &str, label: &str) -> Result<()> {
     })?;
     unmark(id);
     Ok(())
+}
+/// The provider's tool says it is signed in: the slot is kept, and the account it named is compared with the other plans
+/// here. Returns one that is the same account: the person is told, and nothing else changes (SUBSCRIPTIONS S10).
+pub async fn keep_plan(b: &crate::plan_box::LoginBox, id: &str, harness: &str, label: &str) -> Result<Option<Same>> {
+    if !b.signed_in(harness).await { bail!("the sign-in didn't finish; nothing was kept"); }
+    put_plan(id, harness, label)?;
+    note_login(id, b.account(harness).await.as_ref());
+    Ok(same_login(&load(), id))
+}
+const LOGIN_KEY: &str = "login-key";
+/// A keyed digest of an account's name, with a key made on this computer: it can't be matched anywhere else, or guessed
+/// from an email without that key. None when the key can't be read or kept.
+fn login_mark(harness: &str, account: &str) -> Option<String> {
+    use base64::Engine;
+    use hmac::Mac;
+    let p = root().join(LOGIN_KEY);
+    let key = match std::fs::read(&p) {
+        Ok(k) if k.len() == 32 => k,
+        _ => { let k: [u8; 32] = rand::random(); std::fs::create_dir_all(root()).ok()?; crate::state::write_private(&p, &k).ok()?; k.to_vec() }
+    };
+    let mut m = hmac::Hmac::<sha2::Sha256>::new_from_slice(&key).ok()?;
+    m.update(harness.as_bytes()); m.update(b"\0"); m.update(account.as_bytes());
+    Some(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(m.finalize().into_bytes()))
+}
+/// The account a provider's tool named: whose (an email), which plan of theirs, and whether the two are sure to be one
+/// account. Nothing of it is kept, only digests.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Account { pub who: String, pub part: String, pub sure: bool }
+/// Writes down which account the slot is signed in to, as `<digest of whose>.<digest of whose and which plan>`, with `?`
+/// after it when another account could have the same; none when the tool didn't say, so an old one never stays.
+///
+/// An unanswered reset's key goes only when this is known to be somebody else's account. The same person's, on another plan
+/// maybe, or one nobody named, may be the one it was asked of: asked again with a new key, a second reset could be spent.
+pub fn note_login(slot: &str, account: Option<&Account>) {
+    let Some(harness) = load().into_iter().find(|s| s.id == slot).map(|s| s.harness) else { return };
+    let mark = account.and_then(|a| Some(format!("{}.{}{}", login_mark(&harness, &a.who)?, login_mark(&harness, &format!("{} {}", a.who, a.part))?, if a.sure { "" } else { "?" }))).unwrap_or_else(|| "-".into());
+    let who = |m: &str| m.split_once('.').map(|(w, _)| w.to_string());
+    note(slot, |s| {
+        if let (Some(was), Some(is)) = (who(&s.login), who(&mark)) { if was != is { s.reset_try.clear(); } }
+        s.login = mark;
+    });
+}
+/// Whether a plan's account hasn't been asked for yet: one signed in before this version.
+pub fn login_unknown(slot: &str) -> bool { load().iter().any(|s| s.id == slot && is_plan(s) && s.login.is_empty()) }
+/// Another plan here that is signed in to the same account; not `sure` when it may be another one of the same person's.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Same { pub label: String, pub sure: bool }
+pub fn same_login(slots: &[Slot], id: &str) -> Option<Same> {
+    let me = slots.iter().find(|s| s.id == id && s.login.len() > 1 && !s.signed_out)?;
+    slots.iter().find(|s| s.id != id && s.harness == me.harness && s.login == me.login && !s.signed_out).map(|s| Same { label: s.label.clone(), sure: !s.login.ends_with('?') })
+}
+/// The same, in words, for a terminal.
+pub fn same_words(provider: &str, label: &str, other: &Same) -> String {
+    let Same { label: other, sure } = other;
+    if !sure { return format!("\"{label}\" may be the same {provider} account as \"{other}\": both are the same person's place in a workspace, and {provider} doesn't say which one. If you meant another account, sign out of this one in your browser (or use a private window), then sign in to \"{label}\" again."); }
+    format!("\"{label}\" is the same {provider} account as \"{other}\", so together they have one plan's limits. To add another account, sign out of this one in your browser (or use a private window), then sign in to \"{label}\" again.")
 }
 /// Plan logins the node itself kept (0.4.0 and before) aren't used any more: deleted, and the slot asks to be signed in again.
 /// A Gemini plan slot goes: Google's terms don't allow that login through other software (docs/SUBSCRIPTIONS.md §4).
@@ -697,7 +845,7 @@ pub fn put_key(harness: &str, label: &str, key: &str) -> Result<String> {
         if let Some(s) = v.iter_mut().find(|s| s.harness == harness && s.label == label) {
             if !is_key(s) { bail!("\"{label}\" is a plan sign-in here; give the key another label, like {label}-key"); }
             // A new key is for the work of whoever adds it, not of whoever had this name before.
-            s.token = key.to_string(); s.signed_out = false; s.limited_until = None; s.people = adders(); id = s.id.clone();
+            settle(s); s.token = key.to_string(); s.signed_out = false; s.limited_until = None; s.people = adders(); id = s.id.clone();
             // The provider's own key now: whatever service it held before is gone with the old key.
             s.provider.clear(); s.base.clear(); s.api.clear(); s.model.clear();
         } else {
@@ -733,7 +881,7 @@ pub fn put_general(provider: &str, harness: &str, label: &str, key: &str, base: 
         if let Some(s) = v.iter_mut().find(|s| s.harness == harness && s.label == label) {
             if !is_key(s) { bail!("\"{label}\" is a plan sign-in here; give the key another label, like {label}-key"); }
             s.token = key.to_string(); s.provider = g.id.into(); s.base = base.clone(); s.api = api.into(); s.model = model.into();
-            s.signed_out = false; s.limited_until = None; s.people = adders(); id = s.id.clone();
+            settle(s); s.signed_out = false; s.limited_until = None; s.people = adders(); id = s.id.clone();
         } else {
             if v.len() >= MAX_SLOTS { bail!("at most {MAX_SLOTS} slots on one machine"); }
             id = new_id();
@@ -844,7 +992,7 @@ fn owners_order(whose: &[String]) -> Vec<Place> {
 pub fn own_usable(harness: &str, whose: &[String], owner: &str) -> (bool, Option<u64>) {
     let now = now_ms();
     let mine: Vec<Slot> = load().into_iter().filter(|s| s.harness == harness && s.provider.is_empty() && belongs(s, whose, owner) && !s.disabled && !s.signed_out && has_credential(s)).collect();
-    (!mine.is_empty(), mine.iter().filter_map(|s| s.limited_until.filter(|u| *u > now)).min())
+    (!mine.is_empty(), mine.iter().filter_map(|s| s.out_until(now)).min())
 }
 /// A slot's label, for the turn's report (`account: {harness, label}`): never its token.
 pub fn label_of(slot: &str) -> Option<String> { load().into_iter().find(|s| s.id == slot).map(|s| s.label) }
@@ -886,9 +1034,10 @@ async fn sign_in_here(harness: &'static str, label: &str) -> Result<String> {
     let b = crate::plan_box::LoginBox::start(&id, harness, None, 1200).await?;
     let (program, args) = b.sign_in(harness)?;
     let status = tokio::process::Command::new(program).args(&args).env("WSL_UTF8", "1").env_remove("WSLENV").stdin(std::process::Stdio::inherit()).stdout(std::process::Stdio::inherit()).stderr(std::process::Stdio::inherit()).status().await?;
-    let r = if status.success() && b.signed_in(harness).await { put_plan(&id, harness, label) } else { Err(anyhow!("the sign-in didn't finish; nothing was kept")) };
+    let r = if status.success() { keep_plan(&b, &id, harness, label).await } else { Err(anyhow!("the sign-in didn't finish; nothing was kept")) };
     b.close().await; // a new sign-in that wasn't kept is deleted here (`before_sign_in`)
-    r.map(|_| id)
+    if let Some(other) = r? { eprintln!("  Note: {}", same_words(crate::slot_auth::by_harness(harness).map_or(harness, |p| p.name), label, &other)); }
+    Ok(id)
 }
 
 /// The plans found signed in on this computer, offered in a terminal: none is taken unless the person types its number, and
@@ -929,7 +1078,7 @@ pub async fn cli(args: &[String]) -> Result<()> {
             let (now, held) = (now_ms(), in_use(&slots));
             for s in &slots {
                 let st = state_of(s, held.contains_key(&s.id), now);
-                println!("{:<12} {:<12} {:<11} {}", s.label, s.harness, st, s.limited_until.filter(|u| *u > now).map(|u| format!("until {} UTC", iso(u))).unwrap_or_default());
+                println!("{:<12} {:<12} {:<11} {}", s.label, s.harness, st, s.out_until(now).map(|u| format!("until {} UTC", iso(u))).unwrap_or_default());
             }
             Ok(())
         }
@@ -1040,6 +1189,142 @@ pub(crate) mod tests {
             // The file is the owner's alone.
             #[cfg(unix)]
             { use std::os::unix::fs::PermissionsExt; assert_eq!(std::fs::metadata(path()).unwrap().permissions().mode() & 0o777, 0o600); }
+        });
+    }
+
+    /// The same account under two labels is noticed, and nothing about the account leaves: not in the pavilion's report,
+    /// not in the file, and routing sees two ready slots as before.
+    #[test]
+    fn a_saved_reset_is_asked_for_once_and_frees_the_plan() {
+        with_home(|| {
+            let (codex, claude) = (plan("codex", "work"), plan("claude-code", "work"));
+            resets_read(&codex, Some(crate::plan_usage::Resets { left: 2, first_ends: None }));
+            limited(&codex, Some(now_ms() + 3_600_000));
+            let one = |id: &str| load().into_iter().find(|s| s.id == id).unwrap();
+            assert!(can_reset(&one(&codex)) && !can_reset(&one(&claude)));
+            let key = reset_key(&codex).unwrap();
+            assert_eq!((key.len(), &key[14..15]), (36, "4"));
+            assert_eq!(reset_key(&codex).unwrap(), key, "no answer came: the same reset is asked for again");
+            assert!(!current().to_string().contains("resets\"") && !current().to_string().contains(&key), "the pavilion isn't told");
+            reset_kept(&codex, "nothingToReset", true);
+            assert_eq!((one(&codex).resets.unwrap().left, one(&codex).limited_until.is_some()), (2, true), "nothing was spent, nothing is freed");
+            assert_ne!(reset_key(&codex).unwrap(), key, "settled: the next press is a new one");
+            // An attempt from before whose answer never came: with its limits full again, nothing is freed and the next press is new.
+            let old = reset_key(&codex).unwrap();
+            reset_kept(&codex, "alreadyRedeemed", false);
+            assert_eq!((one(&codex).resets.unwrap().left, one(&codex).limited_until.is_some()), (1, true));
+            assert_ne!(reset_key(&codex).unwrap(), old);
+            let r = |pct: &[f64]| crate::plan_usage::Reading { read_at: now_ms(), status: String::new(), windows: pct.iter().map(|p| crate::plan_usage::Window { used_pct: *p, ..Default::default() }).collect() };
+            assert_eq!([has_room(&r(&[3.0, 40.0])), has_room(&r(&[3.0, 100.0])), has_room(&r(&[]))], [true, false, false]);
+            resets_read(&codex, Some(crate::plan_usage::Resets { left: 2, first_ends: None }));
+            reset_kept(&codex, "reset", false);
+            let s = one(&codex);
+            assert_eq!((s.resets.unwrap().left, s.limited_until, s.reset_try.as_str()), (1, None, ""));
+            assert!(s.last_used_at >= s.last_limited_at);
+        });
+    }
+    /// A saved reset ends the provider's limit; the person's own daily token budget still rests the plan, or the work sent
+    /// to it would only fail (plan_box.rs `turn` stops at a used day).
+    #[test]
+    fn a_saved_reset_never_lifts_a_token_budgets_rest() {
+        with_home(|| {
+            let id = plan("codex", "work");
+            let one = || load().remove(0);
+            let day = next_day(now_ms());
+            set_budget("job_r", Budget { turn: None, day: Some(100) });
+            let d = door_for(&id, "job_r").unwrap();
+            count(&d, 100);
+            limited(&id, Some(day + 3_600_000));
+            assert_eq!(current()[0]["limited_until"].as_u64(), Some(day + 3_600_000), "whichever ends last");
+            reset_kept(&id, "reset", true);
+            let r = current();
+            assert_eq!((r[0]["state"].as_str(), r[0]["limited_until"].as_u64(), one().limited_until), (Some("limited"), Some(day), None));
+            assert!(over_budget(&d).is_some() && !r.to_string().contains("rest_until"));
+            // Signing in again is no way round it either: the day's count stays with the slot.
+            plan("codex", "work");
+            assert_eq!(current()[0]["state"], "limited");
+            // The rest over, a reset frees the plan as before; and a limit that ends at midnight sharp is a limit.
+            change(|v| { v[0].rest_until = Some(1); Ok(()) }).unwrap();
+            limited(&id, Some(day));
+            reset_kept(&id, "reset", true);
+            assert_eq!(current()[0]["state"], "ready");
+            clear_budget("job_r");
+            // A file from before has one time for both: midnight sharp may be a budget's rest and stays, any other can't be.
+            let before = |until: u64| {
+                let mut v: Vec<Value> = serde_json::from_slice(&std::fs::read(path()).unwrap()).unwrap();
+                v[0].as_object_mut().unwrap().remove("rest_until"); v[0]["limited_until"] = json!(until);
+                std::fs::write(path(), serde_json::to_vec(&v).unwrap()).unwrap();
+                assert_eq!((one().rest_until, current()[0]["state"].as_str()), (None, Some("limited")), "it still loads");
+                reset_kept(&id, "reset", true);
+                current()[0]["state"].as_str().unwrap().to_string()
+            };
+            assert_eq!([before(day), before(day + 1000)], ["limited", "ready"]);
+        });
+    }
+    /// S11: the key of an unanswered reset outlives a sign-in, unless that is known to be somebody else's account.
+    #[test]
+    fn signing_in_again_never_spends_a_second_reset() {
+        with_home(|| {
+            let id = plan("codex", "work");
+            let of = |who: &str, part: &str| Account { who: who.into(), part: part.into(), sure: true };
+            let again = |a: Option<&Account>| { plan("codex", "work"); note_login(&id, a); load().remove(0).reset_try };
+            // Asked for before the account was known, then the same person's, their plan moved up, one not named, theirs again.
+            let key = reset_key(&id).unwrap();
+            for a in [Some(&of("ana@example.com", "plus")), Some(&of("ana@example.com", "plus")), Some(&of("ana@example.com", "pro")), None, Some(&of("ana@example.com", "pro"))] { assert_eq!(again(a), key, "{a:?}"); }
+            assert_eq!(again(Some(&of("rui@example.com", "pro"))), "", "another account: that reset was never its own");
+        });
+    }
+    /// A plan lent by another pavilion shows no saved resets: `spend_reset` finds this pavilion's own only.
+    #[test]
+    fn a_lent_plan_offers_no_reset() {
+        let s = |id: &str| Slot { id: id.into(), harness: "codex".into(), label: "work".into(), boxed: true, resets: Some(crate::plan_usage::Resets { left: 2, first_ends: None }), ..Default::default() };
+        let own = vec![s("mine")];
+        let all = with_lent(own.clone(), vec![s("lent")], "key-b");
+        assert_eq!(all.iter().map(|s| resets_to_use(s, &own).map(|r| r.left)).collect::<Vec<_>>(), [Some(2), None]);
+        let (mut none, mut out) = (s("mine"), s("mine"));
+        none.resets = Some(Default::default()); out.signed_out = true;
+        assert!(resets_to_use(&none, &own).is_none() && resets_to_use(&out, &own).is_none());
+        assert!(include_str!("accounts_app.rs").contains("crate::accounts::resets_to_use(s, &own)"), "the list the app draws goes through it");
+    }
+    #[test]
+    fn the_same_account_twice_is_noticed_and_never_told() {
+        with_home(|| {
+            let (work, personal, codex) = (plan("claude-code", "work"), plan("claude-code", "personal"), plan("codex", "work"));
+            assert!(login_unknown(&work), "signed in before this version");
+            assert_eq!(same_login(&load(), &work), None, "two that weren't asked aren't the same");
+            let before = current();
+            let of = |who: &str, part: &str, sure| Account { who: who.into(), part: part.into(), sure };
+            let ana = &of("ana@example.com", "org-1", true);
+            for s in [&work, &personal, &codex] { note_login(s, Some(ana)); }
+            assert!(!login_unknown(&work));
+            let same = |id: &str| same_login(&load(), id).map(|s| (s.label, s.sure));
+            assert_eq!(same(&personal), Some(("work".into(), true)));
+            assert_eq!(same(&work), Some(("personal".into(), true)));
+            assert_eq!(same_login(&load(), &codex), None, "another provider's is another account");
+            assert_eq!(current(), before, "the pavilion is told nothing");
+            assert!(!std::fs::read_to_string(path()).unwrap().contains("ana@"));
+            let took = |s: &str| take(s, "job", "claude-code", &["me".into()], "me");
+            give(&work, &["me"]); give(&personal, &["me"]);
+            assert!(took(&work).is_ok() && took(&personal).is_ok(), "routing stays as it is");
+            release(&work, "job"); release(&personal, "job");
+            // Signed in again to another account, or to one the tool doesn't name.
+            note_login(&personal, Some(&of("ana@example.com", "org-2", true)));
+            assert_eq!(same_login(&load(), &personal), None);
+            note_login(&work, None); note_login(&personal, None);
+            assert!(same_login(&load(), &work).is_none() && !login_unknown(&work), "asked, and not said");
+            // A workspace that isn't named may be another one: said as a maybe, with no word of shared limits.
+            let team = &of("ana@example.com", "team", false);
+            let codex2 = plan("codex", "second");
+            for s in [&codex, &codex2] { note_login(s, Some(team)); }
+            assert_eq!(same(&codex2), Some(("work".into(), false)));
+            let (maybe, sure) = (same_words("Codex", "second", &Same { label: "work".into(), sure: false }), same_words("Claude", "second", &Same { label: "work".into(), sure: true }));
+            assert!(maybe.contains("may be the same Codex account") && !maybe.contains("limits") && sure.contains("one plan's limits"), "{maybe}\n{sure}");
+            assert!(!std::fs::read_to_string(path()).unwrap().contains("team"), "no plan name is kept");
+            // One that is signed out shares nothing.
+            note_login(&work, Some(ana)); note_login(&personal, Some(ana)); signed_out(&work);
+            assert_eq!(same_login(&load(), &personal), None);
+            #[cfg(unix)]
+            { use std::os::unix::fs::PermissionsExt; assert_eq!(std::fs::metadata(root().join(LOGIN_KEY)).unwrap().permissions().mode() & 0o777, 0o600); }
         });
     }
 

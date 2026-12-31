@@ -252,6 +252,7 @@ fn capabilities(gpus: &Value, tools: &Value, models: &Value, sandboxes: &Value, 
     if agent_jobs { c.push("agent-jobs".into()); c.push("agent-jobs:scratch".into());
         // `agent-jobs:merge`: two runs of one task may push its branch at once (agent.rs, the rescue branch).
         c.push("agent-jobs:merge".into());
+        c.push("broker:fetch".into()); // its broker takes Node's own fetch, so Wrangler (broker.rs from_a_browser)
         // `agent-jobs:sources`: a job may have several code sources side by side (job_sources.rs).
         c.push("agent-jobs:sources".into()); }
     // `jobs:keep`: the files of a job without a repository go back to the pavilion (keep.rs).

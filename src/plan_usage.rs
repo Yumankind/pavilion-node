@@ -46,6 +46,17 @@ pub struct Reading {
     pub status: String,
     pub windows: Vec<Window>,
 }
+/// Limit resets a plan has saved up, which its person can spend, and when the first of them runs out (ms since 1970). For
+/// the person at this computer: no reading or report to the pavilion has it.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Resets { pub left: u64, #[serde(default)] pub first_ends: Option<u64> }
+
+/// Codex's `rateLimitResetCredits`, beside its windows in the same answer. None when it says nothing of them.
+pub fn resets_in(c: &Value, now: u64) -> Option<Resets> {
+    let left = c["availableCount"].as_u64()?.min(1000);
+    let first_ends = c["credits"].as_array().into_iter().flatten().filter(|x| x["status"] == "available").filter_map(|x| x["expiresAt"].as_u64()).map(|s| s.saturating_mul(1000)).filter(|t| *t > now).min();
+    Some(Resets { left, first_ends })
+}
 
 fn pct(f: f64) -> Option<f64> { f.is_finite().then(|| (f.clamp(0.0, 100.0) * 10.0).round() / 10.0) }
 fn reset(ms: u64, now: u64) -> Option<u64> { (ms + 86_400_000 > now && ms < now + MAX_AHEAD_MS).then_some(ms) }

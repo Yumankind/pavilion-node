@@ -52,7 +52,7 @@ else
   case "$V" in [0-9]*.[0-9]*.[0-9]*) ;; *) die "no latest release found" ;; esac
   out=$work/release; mkdir "$out"
   gh release download "v$V" -R "$PUB" -D "$out" -p release.json >/dev/null || die "release v$V has no release.json"
-  for s in release.json.sig release.json.minisig; do gh release download "v$V" -R "$PUB" -D "$out" -p "$s" >/dev/null 2>&1 || true; done
+  for s in release.json.sig release.json.minisig release.json.pq.sig; do gh release download "v$V" -R "$PUB" -D "$out" -p "$s" >/dev/null 2>&1 || true; done
 fi
 
 "$here/verify-release.sh" "$out/release.json" || die "release.json doesn't verify with the release keys; nothing signed"
